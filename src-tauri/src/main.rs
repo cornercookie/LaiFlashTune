@@ -14,6 +14,7 @@ mod transport;
 mod tools;
 mod next_track;
 mod playback_pipeline;
+mod cue;
 
 use crate::commands::{
     add_music_folder_cmd, add_song_to_playlist_cmd, app_paths, create_playlist_cmd,

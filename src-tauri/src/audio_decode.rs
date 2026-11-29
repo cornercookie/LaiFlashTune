@@ -526,13 +526,25 @@ impl Clone for FfmpegStream {
 }
 
 impl FfmpegStream {
-    /// 建立新的 FfmpegStream
+    /// 建立新的 FfmpegStream，從檔案起點播放。
     pub fn new(
         ffmpeg_path: &Path,
         file_path: &str,
         sample_rate: u32,
         channels: u16,
         duration_ms: i64,
+    ) -> Result<Self, String> {
+        Self::new_with_seek(ffmpeg_path, file_path, sample_rate, channels, duration_ms, 0)
+    }
+
+    /// 建立新的 FfmpegStream，並以來源檔的絕對位置開流。
+    pub fn new_with_seek(
+        ffmpeg_path: &Path,
+        file_path: &str,
+        sample_rate: u32,
+        _channels: u16,
+        duration_ms: i64,
+        start_ms: i64,
     ) -> Result<Self, String> {
         // 先用 ffprobe 讀取精確資訊（經過 locate，不繞過；SE6：64 KB / 10 秒上限）
         let ffprobe_path = locate("ffprobe.exe")
@@ -573,7 +585,7 @@ impl FfmpegStream {
                                 "-nostdin",
                                 "-v", "error",
                                 "-protocol_whitelist", "file,pipe", // SE11：本機 ffmpeg 只允許 file/pipe
-                                "-ss", "0",
+                                "-ss", &format!("{:.3}", start_ms.max(0) as f64 / 1000.0),
                                 "-i", &file_path_owned,
                                 "-map", "0:a:0",
                                 "-f", "f32le",

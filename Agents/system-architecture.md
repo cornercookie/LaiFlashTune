@@ -88,6 +88,36 @@ flowchart LR
 - 四個 `SymStream::open` 入口（`player.rs:405`、`playback_pipeline.rs:1586`、`next_track.rs:92,298`）均先呼叫 `precheck_packet_budget(path)`，超標則拒絕不呼叫 `open()`。
 - 解碼錯誤 `decode_errors` 欄位跨封包累計（`refill()` 迴圈內），超過 10 次即 `finished = true` 回傳 `false`；錯誤與成功封包交錯時仍繼續累計，不歸零。
 
+
+## CUE 整軌分軌（P1-4）
+
+| command | 註冊位置 | 權限（capabilities/default.json） | 職責 |
+|---|---|---|---|
+| `player_load`（複用既有） | `main.rs` invoke handler、`build.rs` COMMANDS 陣列 | 既有 | 載入虛擬曲目：查 `songs` 取 `file_path`、`start_ms`、`end_ms` 組裝 `PrepareRequest`，傳給 `load_at`；虛擬曲目 `path` 格式 `實體檔#曲號`，前端依此區分。 |
+| `player_prepare`（複用既有） | 同上 | 既有 | 準備虛擬曲目：同 `player_load` 但不自動播放，供工作階段恢復使用。 |
+
+**新增檔案與模組**：
+- `src-tauri/src/cue.rs`：CUE 解析器，支援 UTF-8/BOM/Big5/GBK/Shift-JIS，有界讀取、單軌錯誤隔離、99 軌上限、編碼嘗試順序。
+- `scanner.rs`：CUE 掃描整合，解析結果直接 upsert 虛擬曲目，實體檔略過、建立排除集合、大小寫解析、缺檔 `missing=1`、重掃 diff 同步。
+- `playback_pipeline.rs`：`TrackChainItem` 新增 `cue_start_ms`/`cue_end_ms`/`file_path`/`cue_duration_ms`，`TrackChain` 支援同檔相鄰延續解碼（`try_continue_adjacent`），無停頓交接、不重建重取樣器、維護 `source_position_ms`。
+- `player.rs`：`load_at` 接受 `CueIdentity`（含 `file_path`/`start_ms`/`end_ms`/`cue_duration_ms`/RG 四欄），相對時間 seek、FFmpeg 分軌 `ffmpeg_track_paths` 分離虛擬識別與實體路徑、延續交接 `retarget_current_metadata`。
+
+**音訊管線擴充**：
+- `TrackChainItem` 的 `cue_start_ms`/`cue_end_ms` 定義虛擬曲目在實體檔內的播放區間；`end_ms=0` 表檔尾。
+- 同檔相鄰分軌（`end_ms > 0` 且等於下一軌 `start_ms`）交接時：不加停頓、不建淡入段、不重建 `RateStage`，直接延續解碼；`source_position_ms` 由 TrackResampler 累計，不受變速影響，進度條與 seek 正確對應歌曲時間。
+- 停頓（`gap_ms`）僅在非相鄰或跨檔時套用。
+
+**資料庫遷移**：`ensure_song_columns` 新增 `cue_path`、`start_ms`、`end_ms`、`file_path` 四欄；`upsert_song` 參數順序同步；`song_from_row` 索引對齊；曲庫查詢統一加 `WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)` 排除被 CUE 引用的整軌；`get_song(id)` 單筆查詢不套用排除。
+
+**歌詞快取同步**：重掃修改虛擬曲目邊界（`start_ms`/`end_ms`）時，同交易只清除同一 `song_id` 的 `source='file'` 歌詞快取內容並保留 `offset_ms`，`paste` 原樣保留。
+
+**安全性**：
+- CUE `FILE` 路徑字串先檢查（UNC/裝置命名空間/替代資料流），再元件前綴界線比對（不 `canonicalize`），再逐層以不跟隨 handle 取最終路徑查磁碟類型，重解析點目標同樣驗證；任一層非本機固定/可移除即拒絕。
+- FFmpeg 分軌開流持有 handle 到子程序啟動，用 `GetFinalPathNameByHandleW` 取最終路徑，`\\?\C:\...` 形式正確處理。
+- 回收佇列 `reclaim_inflight` 上限 4，滿載時暫停新預載、tick 補發，音訊執行緒不阻塞。
+
+**驗收條件**：見任務 Design.md 第 8 節（AC1–AC6）。
+
 ## 外部相依
 
 | 相依 | 用途 | 找不到時 |

@@ -23,6 +23,7 @@ import { FX_DEFAULT, parseAuto, pickAutoPreset, sceneFx, type AutoEq, type Fx, t
 import { sessionRestoreActions } from './openWithRestore';
 import { emptySession, parseSession, type Session } from './session';
 import { decideNext, PLAY_MODE, type DecideNextInput, type DecideNextOutput } from './nextTrack';
+import { allocateToken, commitEnqueueIfCurrent, resendPendingIfNeeded, shouldHandleTrackChange } from './nextResend';
 
 type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'radio' | 'tags' | 'convert' | 'settings';
 
@@ -195,6 +196,7 @@ export default function Shell() {
   const queueRef = useRef<Song[]>([]);
   const sessionRef = useRef<Session>(emptySession());
   const hydratedRef = useRef(false);
+  const lastIssuedTokenRef = useRef(0);                        // 工作階段內發出過的最大 token，只增不減
   const resumeToken = useRef(0);
   const lastFlushRef = useRef(0);
   const flushNowRef = useRef<() => Promise<void>>(async () => {});
@@ -209,13 +211,22 @@ export default function Shell() {
 
   // SP3：新流程的狀態
   const nextRequestedRef = useRef<{ songId: number; token: number; fromQueue: boolean } | null>(null);
-  const requestedTokenRef = useRef<number | null>(null);      // 上一次送出 set_next 的 token（不論引擎是否準備好）
+  const requestedTokenRef = useRef<number | null>(null);      // 最後發出的 token；null 表示目前沒有已要求的待播
   const nextClearEpochRef = useRef(0);                         // 引擎自行清除下一首的 epoch
   const tokenSongRef = useRef<Map<number, { songId: number; fromQueue: boolean }>>(new Map());
   const failedRef = useRef<Set<number>>(new Set());            // 這階段解碼/播放失敗的歌曲 id
   const consecutiveFailuresRef = useRef(0);
   const stopEnqueueingRef = useRef(false);
   const playSeqRef = useRef<number | null>(null);              // 上一次處理過的 play_seq（避免重複副作用）
+  const manualLoadTokenRef = useRef<number | null>(null);       // 手動載入的 token；用來讓同曲點播也觸發副作用
+  const pollBusyRef = useRef(false);                           // 狀態輪詢不重疊：上一輪未結束就跳過
+
+  // 所有新的載入／排入都從這裡取「工作階段已發出最大 token + 1」。
+  const issueLoadToken = () => {
+    resumeToken.current = allocateToken(lastIssuedTokenRef.current, resumeToken.current);
+    lastIssuedTokenRef.current = resumeToken.current;
+    return resumeToken.current;
+  };
 
   const snapshot = (): Session => ({
     volume: volRef.current,
@@ -590,7 +601,11 @@ export default function Shell() {
       setPlaying(false);
       return;
     }
-    resumeToken.current += 1;
+    const token = issueLoadToken();
+    manualLoadTokenRef.current = token;
+    // 手動載入讓舊待播失效：epoch 變化時不得重送前一首留下的待播。
+    nextRequestedRef.current = null;
+    requestedTokenRef.current = token;
     setOrder(list);
     orderRef.current = list;
     activeRef.current = song.id;
@@ -600,9 +615,8 @@ export default function Shell() {
     setRadioTitle('');
     endedRef.current = false;
     // SP3：不提前記歷史/消耗佇列；副作用改在新 play_seq 出現時統一處理
-    const token = resumeToken.current;
     const songId = song.id > 0 ? song.id : 0;
-    requestedTokenRef.current = token;
+    lastIssuedTokenRef.current = Math.max(lastIssuedTokenRef.current, token);
     tokenSongRef.current.set(token, { songId, fromQueue: false });
     try {
       await playerLoad(song.path, songId, token); // C1：帶 token
@@ -620,7 +634,10 @@ export default function Shell() {
 
   useEffect(() => {
     const open = async (path: string) => {
-      resumeToken.current += 1;
+      const token = issueLoadToken();
+      manualLoadTokenRef.current = token;
+      nextRequestedRef.current = null;
+      requestedTokenRef.current = token;
       try {
         let found: Song | null = null;
         try {
@@ -633,7 +650,7 @@ export default function Shell() {
           return;
         }
         const title = path.split(/[/\\]/).pop() || path;
-        const ghost: Song = { id: 0, path, title, duration_ms: 0, file_mtime: 0, play_count: 0 };
+        const ghost: Song = { id: 0, path, title, duration_ms: 0, file_mtime: 0, play_count: 0, start_ms: 0, end_ms: 0 };
         setOrder([ghost]);
         orderRef.current = [ghost];
         activeRef.current = 0;
@@ -641,7 +658,7 @@ export default function Shell() {
         setPlaying(true);
         setRadioTitle('');
         setEngineError('');
-        await playerLoad(path, 0, resumeToken.current);
+        await playerLoad(path, 0, token);
         await playerPlay().catch(() => {});
         await playerSetVolume(volRef.current || 0.7);
       } catch (e) {
@@ -713,7 +730,8 @@ export default function Shell() {
   }, []);
 
   useEffect(() => {
-    const enqueueNext = async (current: Song, status: EngineSnapshot) => {
+    const enqueueNext = async (current: Song, status: EngineSnapshot, gen = resumeToken.current) => {
+      if (resumeToken.current !== gen) return;
       const input: DecideNextInput = {
         reason: status.playback_state === 'Finished' ? 'ended' : 'user',
         playlist: orderRef.current.map((s) => String(s.id)),
@@ -735,7 +753,8 @@ export default function Shell() {
 
       if (result.song == null || stopEnqueueingRef.current) {
         await playerClearNext().catch(() => {});
-        requestedTokenRef.current = 0;
+        if (resumeToken.current !== gen) return;
+        requestedTokenRef.current = null;
         nextClearEpochRef.current = status.next_clear_epoch;
         nextRequestedRef.current = null;
         return;
@@ -747,14 +766,26 @@ export default function Shell() {
         orderRef.current.find((x) => x.id === songId) ?? queueRef.current.find((x) => x.id === songId);
       if (!nextSong) return;
 
-      const nextToken = (requestedTokenRef.current ?? 0) + 1;
+      const nextToken = allocateToken(lastIssuedTokenRef.current, resumeToken.current);
+      lastIssuedTokenRef.current = nextToken;
       requestedTokenRef.current = nextToken;
       tokenSongRef.current.set(nextToken, { songId, fromQueue });
-      await playerSetNext(nextSong.path, songId, nextToken).catch(() => {});
-      nextRequestedRef.current = { songId, token: nextToken, fromQueue };
+      const committed = await commitEnqueueIfCurrent({
+        generation: gen,
+        getGeneration: () => resumeToken.current,
+        setNext: () => playerSetNext(nextSong.path, songId, nextToken),
+        commit: () => {
+          nextClearEpochRef.current = status.next_clear_epoch;
+          nextRequestedRef.current = { songId, token: nextToken, fromQueue };
+        },
+      });
+      // 等待期間若有手動載入，舊待播已被清掉，不能讓舊 Promise 把它寫回。
+      if (committed === 'stale') return;
     };
 
     const t = setInterval(async () => {
+      if (pollBusyRef.current) return;
+      pollBusyRef.current = true;
       try {
               const s = await playerStatus();
               setPosition(s.position_ms);
@@ -792,13 +823,21 @@ export default function Shell() {
 
         // SP3：以 play_seq 變動為唯一副作用觸發點（歷史、佇列消耗、下一首一次到位）；不再輪詢 ended 重載
         if (
-          s.kind !== 'radio' &&
-          s.song_id &&
-          s.song_id !== activeRef.current &&
-          s.play_seq != null &&
-          s.play_seq !== playSeqRef.current
+          shouldHandleTrackChange({
+            kind: s.kind,
+            songId: s.song_id,
+            activeId: activeRef.current,
+            playSeq: s.play_seq,
+            lastPlaySeq: playSeqRef.current,
+            nowToken: s.now_token,
+            manualLoadToken: manualLoadTokenRef.current,
+            loadedToken: s.loaded_token,
+          })
         ) {
+          // IC3#1：世代在第一個 await 之前取樣；後續每個非同步點都要核對。
+          const gen = resumeToken.current;
           playSeqRef.current = s.play_seq;
+          manualLoadTokenRef.current = null;
           const found =
             orderRef.current.find((x) => x.id === s.song_id) ??
             queueRef.current.find((x) => x.id === s.song_id) ??
@@ -808,55 +847,55 @@ export default function Shell() {
             setActiveId(s.song_id);
             setOrder([found, ...orderRef.current.filter((x) => x.id !== s.song_id)]);
             setDuration(found.duration_ms || 0);
-            // 記播放（只一次）；歌詞若已過期則丟棄
-            await songPlayed(s.song_id).catch(() => {});
-            const lyric = await getLyrics(s.song_id);
-            setLines(lyric?.lines ?? []);
-            setLyricOffset(lyric?.offset_ms ?? 0);
-            // 佇列來的歌：此時才消耗佇列
-            if (nextRequestedRef.current?.songId === s.song_id) {
-              const head = queueRef.current[0];
-              if (head && head.id === s.song_id) {
-                queueRef.current = queueRef.current.slice(1);
-                setQueue(queueRef.current);
-              }
-              nextRequestedRef.current = null;
-            }
-            await enqueueNext(found, s);
-
-            // SP3：引擎自行清除了下一首（seek/換裝置/player_load）會遞增 next_clear_epoch。
-            // 若前端仍有「已要求的 token」且尚未成歌，就重新送出一次 set_next；
-            // 比對對象是「已要求的 token」，不是快照的 next_token（可能還在準備中）。
-            if (
-              s.next_clear_epoch !== nextClearEpochRef.current &&
-              requestedTokenRef.current !== null
-            ) {
-              const pending = nextRequestedRef.current;
-              if (pending) {
-                const nextSong =
-                  orderRef.current.find((x) => x.id === pending.songId) ??
-                  queueRef.current.find((x) => x.id === pending.songId);
-                if (nextSong) {
-                  const nextToken = (requestedTokenRef.current ?? 0) + 1;
-                  requestedTokenRef.current = nextToken;
-                  tokenSongRef.current.set(nextToken, {
-                    songId: pending.songId,
-                    fromQueue: pending.fromQueue,
-                  });
-                  await playerSetNext(nextSong.path, pending.songId, nextToken).catch(() => {});
-                  nextRequestedRef.current = {
-                    songId: pending.songId,
-                    token: nextToken,
-                    fromQueue: pending.fromQueue,
-                  };
+            await (async () => {
+              // 記播放（只一次）；歌詞若已過期則丟棄
+              await songPlayed(s.song_id).catch(() => {});
+              if (resumeToken.current !== gen) return;
+              const lyric = await getLyrics(s.song_id);
+              if (resumeToken.current !== gen) return;
+              setLines(lyric?.lines ?? []);
+              setLyricOffset(lyric?.offset_ms ?? 0);
+              // 佇列來的歌：此時才消耗佇列
+              if (nextRequestedRef.current?.songId === s.song_id) {
+                const head = queueRef.current[0];
+                if (head && head.id === s.song_id) {
+                  queueRef.current = queueRef.current.slice(1);
+                  setQueue(queueRef.current);
                 }
+                nextRequestedRef.current = null;
               }
-              nextClearEpochRef.current = s.next_clear_epoch;
-            }
+              await enqueueNext(found, s, gen);
+            })();
           }
+        }
+
+        // SP3：引擎自行清除了下一首（seek/換裝置/player_load）會遞增 next_clear_epoch。
+        // 每次輪詢（非電台）都在換歌與 enqueueNext 之後檢查；重送沿用原待播 token，不發新 token。
+        if (s.kind !== 'radio') {
+          const pendingForResend = nextRequestedRef.current;
+          if (pendingForResend) {
+            tokenSongRef.current.set(pendingForResend.token, {
+              songId: pendingForResend.songId,
+              fromQueue: pendingForResend.fromQueue,
+            });
+          }
+          await resendPendingIfNeeded({
+            snapshotEpoch: s.next_clear_epoch,
+            getAckedEpoch: () => nextClearEpochRef.current,
+            setAckedEpoch: (e) => { nextClearEpochRef.current = e; },
+            getPending: () => nextRequestedRef.current,
+            findPath: (songId) => {
+              const nextSong =
+                orderRef.current.find((x) => x.id === songId) ??
+                queueRef.current.find((x) => x.id === songId);
+              return nextSong?.path ?? null;
+            },
+            setNext: (path, songId, token) => playerSetNext(path, songId, token),
+          });
         }
         if (!s.ended) endedRef.current = false;
       } catch { /* 視窗還沒接上後端時不刷錯誤 */ }
+      finally { pollBusyRef.current = false; }
     }, 250);
     return () => clearInterval(t);
   }, [queue]);
@@ -1171,7 +1210,7 @@ export default function Shell() {
         await playSong(found, [found]);
       } else {
         const title = first.split(/[/\\]/).pop() || first;
-        const ghost: Song = { id: 0, path: first, title, duration_ms: 0, file_mtime: 0, play_count: 0 };
+        const ghost: Song = { id: 0, path: first, title, duration_ms: 0, file_mtime: 0, play_count: 0, start_ms: 0, end_ms: 0 };
         setOrder([ghost]);
         orderRef.current = [ghost];
         activeRef.current = 0;
@@ -1179,7 +1218,12 @@ export default function Shell() {
         setPlaying(true);
         setRadioTitle('');
         setEngineError('');
-        await playerLoad(first, 0, resumeToken.current);
+        const token = issueLoadToken();
+        manualLoadTokenRef.current = token;
+        nextRequestedRef.current = null;
+        requestedTokenRef.current = token;
+        tokenSongRef.current.set(token, { songId: 0, fromQueue: false });
+        await playerLoad(first, 0, token);
         await playerSetVolume(mutedRef.current ? 0 : volRef.current);
       }
       for (let i = 1; i < filePaths.length; i++) {

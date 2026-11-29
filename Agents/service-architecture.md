@@ -50,6 +50,7 @@ flowchart TB
 | 檔案關聯與拖放 | 收到 `open-file` 事件或輪詢 `take_opened_file_cmd` 後播放；拖放後依分類處理 | HKCU 關聯、argv 解析、單一實例轉交、`classify_drop_cmd` |
 | 系統整合 | 收到 `transport` 事件後執行動作；`smtc_update_cmd` 更新曲名 | 系統匣選單、SMTC |
 | 迷你模式、睡眠計時 | 全在前端（視窗 API、計時器），只在視窗開著時有效 | — |
+| CUE 整軌分軌 | 顯示虛擬曲目清單、處理手動點播排下一首、歌詞偏移與點選、工作階段恢復虛擬曲目 | `cue.rs` 解析、掃描建立虛擬曲目、`commands.rs` 查 DB 組裝 `PrepareRequest`、`player.rs` `load_at` 以相對時間 seek、`playback_pipeline.rs` 同檔相鄰延續解碼、無停頓交接、歌詞快取同步清除 |
 
 ## 介面約定
 

@@ -28,6 +28,9 @@ lofty = "0.9"
 image = { version = "0.25", features = ["jpeg", "png", "bmp"] }
 pinyin = { version = "0.11", features = ["plain"] }
 
+# CUE 解析編碼支援
+encoding_rs = "0.8"
+
 # 並發通道
 crossbeam-channel = "0.5"
 

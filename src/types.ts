@@ -25,6 +25,10 @@ export interface Song {
   sample_rate?: number | null;
   channels?: number | null;
   missing?: number | null;
+  file_path?: string | null;
+  cue_path?: string | null;
+  start_ms: number;
+  end_ms: number;
 }
 
 export interface Playlist {
@@ -149,6 +153,8 @@ export interface EngineSnapshot {
   mode: PlayMode;
   play_seq: number;
   now_token: number;
+  /** 最後一次成功完成 Load／Prepare／SwitchLoad／晚到相鄰載入的 token。 */
+  loaded_token: number;
   next_token: number;
   next_clear_epoch: number;
   playback_state: string;

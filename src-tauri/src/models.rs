@@ -36,6 +36,14 @@ pub struct Song {
     pub replaygain_track_peak: Option<f32>,
     pub replaygain_album_gain: Option<f32>,
     pub replaygain_album_peak: Option<f32>,
+    /// 虛擬曲目對應的實體檔路徑
+    pub file_path: Option<String>,
+    /// 來源 .cue 檔路徑
+    pub cue_path: Option<String>,
+    /// 虛擬曲目起始毫秒
+    pub start_ms: i64,
+    /// 虛擬曲目結束毫秒（0 表檔案結尾）
+    pub end_ms: i64,
 }
 
 /// 新增/更新歌曲的輸入（掃描時使用）
@@ -66,6 +74,16 @@ pub struct NewSong {
     pub replaygain_track_peak: Option<f32>,
     pub replaygain_album_gain: Option<f32>,
     pub replaygain_album_peak: Option<f32>,
+    /// 掃描階段根據實體檔存在性決定：0=存在、1=缺檔
+    pub missing: i32,
+    /// 虛擬曲目對應的實體檔路徑
+    pub file_path: Option<String>,
+    /// 來源 .cue 檔路徑
+    pub cue_path: Option<String>,
+    /// 虛擬曲目起始毫秒
+    pub start_ms: i64,
+    /// 虛擬曲目結束毫秒（0 表檔案結尾）
+    pub end_ms: i64,
 }
 
 /// 歌單
@@ -309,6 +327,8 @@ pub struct EngineSnapshot {
     pub play_seq: u64,
     /// 當前軌 token
     pub now_token: u64,
+    /// 最後一次成功完成載入的 token；開檔／解碼失敗時不更新。
+    pub loaded_token: u64,
     /// 下一首 token（已排入待播槽）
     pub next_token: u64,
     /// 播放狀態機
@@ -368,6 +388,7 @@ impl Default for EngineSnapshot {
             rg_source: "Unknown".to_string(),
             play_seq: 0,
             now_token: 0,
+            loaded_token: 0,
             next_token: 0,
             playback_state: "Finished".into(),
             next_clear_epoch: 0,
@@ -414,6 +435,185 @@ pub struct FadeSegment {
     pub consumed_samples: u64,    // 已輸出的樣本數
 }
 
+/// 分軌播放中繼資料：由命令執行緒查 DB 取得，音訊執行緒不得再查 DB。
+#[derive(Debug, Clone, Default)]
+pub struct CuePlaybackInfo {
+    /// 實體音檔路徑。None 表示一般歌曲，直接使用傳入的 path。
+    pub file_path: Option<String>,
+    /// 來源 .cue 檔路徑；一般歌曲為 None。
+    pub cue_path: Option<String>,
+    /// 分軌在實體檔中的起點（ms）；一般歌曲為 0。
+    pub cue_start_ms: i64,
+    /// 分軌在實體檔中的終點（ms）；0 表示播到檔尾。
+    pub cue_end_ms: i64,
+    /// 分軌時長（ms）；末軌由 DB 的 duration_ms 帶入，未知或一般歌曲為 0。
+    pub track_duration_ms: i64,
+}
+
+impl CuePlaybackInfo {
+    /// 回傳實際開檔用的實體路徑；一般歌曲退回傳入的顯示 path。
+    pub fn physical_path<'a>(&'a self, fallback: &'a str) -> &'a str {
+        self.file_path.as_deref().unwrap_or(fallback)
+    }
+
+    /// 曲內相對位置轉為解碼器使用的絕對位置，並限制在分軌範圍內。
+    pub fn absolute_position_ms(&self, relative_ms: i64) -> i64 {
+        cue_absolute_position_ms(self.cue_start_ms, self.cue_end_ms, self.track_duration_ms, relative_ms)
+    }
+}
+
+/// 播放交接用曲目身分：帶判斷相鄰分軌與延續交接所需的欄位，不碰資料庫。
+/// 身分比對一律只比 (token, song_id)，不可用 PartialEq 比較整個結構。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CueIdentity {
+    pub song_id: i64,
+    pub token: u64,
+    /// 引擎播放序號；由呼叫端指定，與對外 play_seq 一致。
+    pub seq: u64,
+    /// 虛擬 path（含 #曲號）；一般歌曲為實際路徑。
+    pub path: String,
+    pub file_path: Option<String>,
+    /// CUE 檔路徑；供晚到相鄰待播直接載入時還原完整曲目資訊。
+    pub cue_path: Option<String>,
+    pub cue_start_ms: i64,
+    pub cue_end_ms: i64,
+    pub is_cue: bool,
+    /// 對外時長（ms）；未知為 0。
+    pub duration_ms: i64,
+    pub rg_track_gain: Option<f32>,
+    pub rg_track_peak: Option<f32>,
+    pub rg_album_gain: Option<f32>,
+    pub rg_album_peak: Option<f32>,
+}
+
+impl CueIdentity {
+    /// 以既有分軌資料建立身分；一般歌曲的 file_path 統一存成 None。
+    /// 延續所需欄位預設為空值，呼叫端須再以 with_playback 填入。
+    pub fn new(
+        song_id: i64,
+        token: u64,
+        path: &str,
+        file_path: Option<String>,
+        cue_path: Option<String>,
+        cue_start_ms: i64,
+        cue_end_ms: i64,
+    ) -> Self {
+        let is_cue = Self::is_cue_track(
+            path,
+            file_path.as_deref(),
+            cue_path.as_deref(),
+            cue_start_ms,
+            cue_end_ms,
+        );
+        Self {
+            song_id,
+            token,
+            seq: 0,
+            path: path.to_string(),
+            file_path: if is_cue { file_path } else { None },
+            cue_path,
+            cue_start_ms,
+            cue_end_ms,
+            is_cue,
+            duration_ms: 0,
+            rg_track_gain: None,
+            rg_track_peak: None,
+            rg_album_gain: None,
+            rg_album_peak: None,
+        }
+    }
+
+    /// 補上延續交接所需的播放資料。
+    pub fn with_playback(
+        mut self,
+        seq: u64,
+        duration_ms: i64,
+        rg: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
+    ) -> Self {
+        self.seq = seq;
+        self.duration_ms = duration_ms;
+        self.rg_track_gain = rg.0;
+        self.rg_track_peak = rg.1;
+        self.rg_album_gain = rg.2;
+        self.rg_album_peak = rg.3;
+        self
+    }
+
+    /// 與播放器其他路徑共用的虛擬曲目判定，避免各處條件不一致。
+    pub fn is_cue_track(
+        path: &str,
+        file_path: Option<&str>,
+        cue_path: Option<&str>,
+        cue_start_ms: i64,
+        cue_end_ms: i64,
+    ) -> bool {
+        cue_path.is_some()
+            || cue_start_ms > 0
+            || cue_end_ms > 0
+            || file_path.is_some_and(|p| p != path)
+    }
+
+    /// Q6：同一實體檔、目前軌有明確終點、且下一軌起點接上終點才算相鄰分軌。
+    pub fn is_adjacent_next(&self, next: &Self) -> bool {
+        self.is_cue
+            && next.is_cue
+            && self.file_path.is_some()
+            && self.file_path == next.file_path
+            && self.cue_end_ms > 0
+            && next.cue_start_ms == self.cue_end_ms
+    }
+
+    /// 身分比對：只比 (token, song_id)，供待播去重與忽略同身分命令使用。
+    pub fn matches_token_song(&self, token: u64, song_id: i64) -> bool {
+        self.token == token && self.song_id == song_id
+    }
+}
+
+/// 曲內相對位置轉絕對解碼位置：只在開解碼器時加一次分軌起點。
+/// track_duration_ms 為已知的分軌長度；未知時傳 0，此時僅以 cue_end_ms 限制上界。
+pub fn cue_absolute_position_ms(
+    cue_start_ms: i64,
+    cue_end_ms: i64,
+    track_duration_ms: i64,
+    relative_ms: i64,
+) -> i64 {
+    let start = cue_start_ms.max(0);
+    let relative = relative_ms.max(0);
+    let length = if cue_end_ms > start {
+        cue_end_ms - start
+    } else {
+        track_duration_ms.max(0)
+    };
+    let clamped = if length > 0 { relative.min(length) } else { relative };
+    start.saturating_add(clamped).max(0)
+}
+
+/// 來源絕對位置轉曲內進度；分軌起點之前的來源位置一律顯示為 0。
+pub fn cue_relative_position_ms(source_position_ms: i64, cue_start_ms: i64) -> i64 {
+    (source_position_ms - cue_start_ms.max(0)).max(0)
+}
+
+/// 對外顯示的分軌時長；cue_end_ms <= 0 時退回「檔案總長 − 起點」。
+pub fn cue_duration_ms(cue_start_ms: i64, cue_end_ms: i64, file_total_ms: i64) -> i64 {
+    let start = cue_start_ms.max(0);
+    let total = file_total_ms.max(0);
+    if cue_end_ms > start {
+        (cue_end_ms - start).max(0)
+    } else {
+        (total - start).max(0)
+    }
+}
+
+/// 已知分軌長度時的時長換算：末軌（cue_end_ms <= start）直接沿用分軌長度，不再扣起點。
+pub fn cue_track_duration_ms(cue_start_ms: i64, cue_end_ms: i64, track_duration_ms: i64) -> i64 {
+    let start = cue_start_ms.max(0);
+    if cue_end_ms > start {
+        (cue_end_ms - start).max(0)
+    } else {
+        track_duration_ms.max(0)
+    }
+}
+
 /// 待載入資料（SwitchLoad 淡出歸零後由命令迴圈執行 Load）
 #[derive(Debug, Clone)]
 pub struct PendingLoad {
@@ -421,6 +621,11 @@ pub struct PendingLoad {
     pub song_id: i64,
     pub token: u64,
     pub rg: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
+    pub cue_file_path: Option<String>,
+    pub cue_path: Option<String>,
+    pub cue_start_ms: i64,
+    pub cue_end_ms: i64,
+    pub cue_duration_ms: i64,
 }
 
 /// 待安裝的串流來源（已由命令執行緒背景開流完成，等候曲終/gap 耗盡安裝）
@@ -434,6 +639,13 @@ pub struct StreamMeta {
     pub decoder: String,
     pub position_ms: i64,
     pub gen: u64,                 // 開流啟動時攜帶的世代，交付與安裝前均與 stream_gen 比對
+    /// 實際開檔用的實體路徑；一般歌曲與 path 相同。
+    pub file_path: String,
+    pub cue_path: Option<String>,
+    pub cue_start_ms: i64,
+    pub cue_end_ms: i64,
+    /// 解碼器開流所用的絕對位置（含分軌起點）。
+    pub source_start_ms: i64,
 }
 
 /// FadeGate 淡入淡出狀態機
@@ -448,14 +660,73 @@ pub struct FadeGate {
     pub stream_install_ready: Option<u64>,   // 由 next() 在回呼中設定，攜帶當時的 stream_gen；命令執行緒 tick 在同一同步區段核對世代、交接狀態及 gap，再取出來源並消費 ready（僅消費一次）
     pub done_target: Option<(FadeTarget, u64)>, // (動作, 完成世代)，命令迴圈處理
     pub gap_remaining: u64,          // 曲間停頓剩餘樣本數（固定 48 kHz 雙聲道交錯樣本），不累計 played_out_frames
+    /// 待播、目前軌的交接身分；只在 fade_gate 鎖內讀寫。
+    pub next_identity: Option<CueIdentity>,
+    pub current_identity: Option<CueIdentity>,
+    /// 已判定過的 (目前 token, 待播 token)；換待播才重新判定相鄰。
+    pub gap_decided_for: Option<(u64, u64)>,
+    /// 目前 next_identity 是否由 register_next 判定為相鄰不預載。
+    /// 任何清除或替換 next_identity 的地方都必須同步更新。
+    pub next_is_adjacent_no_preload: bool,
+}
+
+impl Default for FadeGate {
+    fn default() -> Self {
+        Self {
+            active: None,
+            base_gain: 1.0,
+            fade_gen: 0,
+            pending_load: None,
+            pending_stream_source: None,
+            pending_stream_meta: None,
+            stream_gen: 0,
+            stream_install_ready: None,
+            done_target: None,
+            gap_remaining: 0,
+            next_identity: None,
+            current_identity: None,
+            gap_decided_for: None,
+            next_is_adjacent_no_preload: false,
+        }
+    }
 }
 
 /// 播放控制命令（音訊執行緒透過 mpsc 接收，避免在 UI 執行緒解碼）
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
-    Load { path: String, song_id: i64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32> },
+    Load {
+        path: String,
+        song_id: i64,
+        token: u64,
+        rg_track_gain: Option<f32>,
+        rg_track_peak: Option<f32>,
+        rg_album_gain: Option<f32>,
+        rg_album_peak: Option<f32>,
+        /// DB 查得的實體音檔路徑；一般歌曲為 None。
+        cue_file_path: Option<String>,
+        cue_path: Option<String>,
+        cue_start_ms: i64,
+        cue_end_ms: i64,
+        /// DB 的分軌長度；末軌 seek／prepare 的上界依據。
+        cue_duration_ms: i64,
+    },
     /// 載入並停在指定位置，不開始播放。重新開啟時接進度用。
-    Prepare { path: String, song_id: i64, position_ms: i64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32> },
+    Prepare {
+        path: String,
+        song_id: i64,
+        /// 曲內相對位置（ms），不是整軌絕對位置。
+        position_ms: i64,
+        token: u64,
+        rg_track_gain: Option<f32>,
+        rg_track_peak: Option<f32>,
+        rg_album_gain: Option<f32>,
+        rg_album_peak: Option<f32>,
+        cue_file_path: Option<String>,
+        cue_path: Option<String>,
+        cue_start_ms: i64,
+        cue_end_ms: i64,
+        cue_duration_ms: i64,
+    },
     Play,
     Pause,
     Toggle,
@@ -463,7 +734,20 @@ pub enum PlayerCommand {
     Next,
     Prev,
     /// 設定下一首（立即回傳，背景準備）
-    SetNext { path: String, song_id: i64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32> },
+    SetNext {
+        path: String,
+        song_id: i64,
+        token: u64,
+        rg_track_gain: Option<f32>,
+        rg_track_peak: Option<f32>,
+        rg_album_gain: Option<f32>,
+        rg_album_peak: Option<f32>,
+        cue_file_path: Option<String>,
+        cue_path: Option<String>,
+        cue_start_ms: i64,
+        cue_end_ms: i64,
+        cue_duration_ms: i64,
+    },
     /// 清除下一首
     ClearNext,
     Seek { position_ms: i64 },
@@ -606,4 +890,48 @@ pub struct ConvertRequest {
     pub output_dir: String,
     #[serde(default)]
     pub bitrate_kbps: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 測試案例 e：曲內相對時間轉絕對時間時，只加一次起點並限制在分軌範圍內；
+    /// 負值與起點之前的來源位置一律顯示為 0。
+    #[test]
+    fn cue_position_conversion_clamps_and_adds_start_once() {
+        // 1000..2000 ms 的分軌：500 ms 曲內位置 → 1500 ms 絕對位置。
+        assert_eq!(cue_absolute_position_ms(1000, 2000, 1000, 500), 1500);
+        // 超出分軌長度時，限制在終點，不讀界外資料。
+        assert_eq!(cue_absolute_position_ms(1000, 2000, 1000, 9000), 2000);
+        // 負的曲內位置視為 0，絕對位置仍是起點，不會變成負數。
+        assert_eq!(cue_absolute_position_ms(1000, 2000, 1000, -500), 1000);
+        // 首軌起點為 0 時不得重複加起點。
+        assert_eq!(cue_absolute_position_ms(0, 2000, 2000, 500), 500);
+
+        // 來源位置早於分軌起點時，對外進度為 0。
+        assert_eq!(cue_relative_position_ms(900, 1000), 0);
+        assert_eq!(cue_relative_position_ms(1500, 1000), 500);
+
+        // 終點為 0 時，時長退回「檔案總長 − 起點」。
+        assert_eq!(cue_duration_ms(1000, 0, 5000), 4000);
+        assert_eq!(cue_duration_ms(1000, 2000, 5000), 1000);
+    }
+
+    /// 已知分軌長度時，末軌（end_ms=0）直接沿用分軌長度，不可再扣起點。
+    #[test]
+    fn cue_track_duration_ms_uses_track_duration_for_last_track() {
+        assert_eq!(cue_track_duration_ms(180_000, 0, 60_000), 60_000);
+        assert_eq!(cue_track_duration_ms(1000, 2000, 0), 1000);
+        assert_eq!(cue_track_duration_ms(0, 0, 0), 0);
+    }
+
+    /// 末軌沒有 cue_end_ms 時，以 DB 帶入的分軌長度限制 seek／prepare 上界；
+    /// 長度未知（0）時退回只限制下界的舊行為。
+    #[test]
+    fn cue_absolute_position_ms_last_track_uses_track_duration_when_known() {
+        assert_eq!(cue_absolute_position_ms(1000, 0, 5000, 9000), 6000);
+        assert_eq!(cue_absolute_position_ms(1000, 0, 5000, 3000), 4000);
+        assert_eq!(cue_absolute_position_ms(1000, 0, 0, 9000), 10000);
+    }
 }

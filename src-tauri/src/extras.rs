@@ -13,7 +13,8 @@ const SONG_COLS: &str = "id, path, title, artist, album, album_artist, genre, ye
     file_mtime, file_size, cover_path, title_pinyin, artist_pinyin, title_pinyin_initial, \
     artist_pinyin_initial, added_at, play_count, last_played_at, track_number, disc_number, \
     format, bitrate, sample_rate, channels, missing, replaygain_track_gain, replaygain_track_peak, \
-    replaygain_album_gain, replaygain_album_peak";
+    replaygain_album_gain, replaygain_album_peak, \
+    file_path, cue_path, start_ms, end_ms";
 
 fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
     Ok(Song {
@@ -47,6 +48,10 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
         replaygain_track_peak: row.get(27)?,
         replaygain_album_gain: row.get(28)?,
         replaygain_album_peak: row.get(29)?,
+        file_path: row.get(30)?,
+        cue_path: row.get(31)?,
+        start_ms: row.get(32)?,
+        end_ms: row.get(33)?,
     })
 }
 
@@ -68,7 +73,7 @@ fn facet_column(field: &str) -> Result<&'static str, String> {
     }
 }
 
-/// 演出者 / 專輯 / 曲風計數。空值併成「未知」。
+/// 演出者 / 專輯 / 曲風計數。空值併成「未知」。排除被虛擬曲目引用的實體檔。
 pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>, String> {
     if field == "folder" {
         return folder_facets(state);
@@ -76,7 +81,7 @@ pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>,
     let col = facet_column(field)?;
     let conn = db_lock(state);
     let sql = format!(
-        "SELECT COALESCE(NULLIF({col}, ''), '未知'), COUNT(*) FROM songs GROUP BY 1 ORDER BY 1"
+        "SELECT COALESCE(NULLIF({col}, ''), '未知'), COUNT(*) FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL) GROUP BY 1 ORDER BY 1"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -87,7 +92,8 @@ pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>,
 
 fn folder_facets(state: &DbState) -> Result<Vec<LibraryFacet>, String> {
     let conn = db_lock(state);
-    let mut stmt = conn.prepare("SELECT path FROM songs").map_err(|e| e.to_string())?;
+    let sql = "SELECT path FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)";
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let paths = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?
@@ -101,7 +107,7 @@ fn folder_facets(state: &DbState) -> Result<Vec<LibraryFacet>, String> {
     Ok(map.into_iter().map(|(key, count)| LibraryFacet { key, count }).collect())
 }
 
-/// 依欄位取出歌曲。folder 用路徑前綴，其餘用等值。
+/// 依欄位取出歌曲。folder 用路徑前綴，其餘用等值。排除被虛擬曲目引用的實體檔。
 pub fn songs_by_field(
     state: &DbState,
     field: &str,
@@ -117,13 +123,14 @@ pub fn songs_by_field(
     } else {
         order_sql(order_by, order_dir)
     };
+    let exclude_clause = "WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)";
     let (sql, param) = if field == "folder" {
         let prefix = if value.ends_with('\\') || value.ends_with('/') { value.to_string() } else { format!("{value}\\") };
-        (format!("SELECT {SONG_COLS} FROM songs WHERE substr(path, 1, length(?1)) = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), prefix)
+        (format!("SELECT {SONG_COLS} FROM songs {exclude_clause} AND substr(path, 1, length(?1)) = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), prefix)
     } else {
         let col = facet_column(field)?;
         let stored = if value == "未知" { String::new() } else { value.to_string() };
-        (format!("SELECT {SONG_COLS} FROM songs WHERE COALESCE({col}, '') = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), stored)
+        (format!("SELECT {SONG_COLS} FROM songs {exclude_clause} AND COALESCE({col}, '') = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), stored)
     };
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -411,6 +418,36 @@ mod tests {
         f.insert_tag(tag);
         f.save_to_path(&path).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// 資料夾分類計數必須排除被虛擬曲目引用的整軌實體檔，只算虛擬曲目與一般歌曲。
+    #[test]
+    fn library_facets_folder_excludes_physical_file_referenced_by_cue_tracks() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO songs (path, duration_ms, file_mtime, file_path, cue_path, start_ms, end_ms) \
+             VALUES (?1, 10000, 1, NULL, NULL, 0, 0)",
+            [r"C:\m\disc.flac"],
+        ).unwrap();
+        for (path, start_ms) in [(r"C:\m\disc.flac#1", 0), (r"C:\m\disc.flac#2", 5000)] {
+            conn.execute(
+                "INSERT INTO songs (path, duration_ms, file_mtime, file_path, cue_path, start_ms, end_ms) \
+                 VALUES (?1, 1000, 1, ?2, ?3, ?4, 0)",
+                rusqlite::params![path, r"C:\m\disc.flac", r"C:\m\disc.cue", start_ms],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO songs (path, duration_ms, file_mtime, file_path, cue_path, start_ms, end_ms) \
+             VALUES (?1, 1000, 1, NULL, NULL, 0, 0)",
+            [r"C:\other\song.mp3"],
+        ).unwrap();
+
+        let state = DbState { conn: std::sync::Mutex::new(conn) };
+        let facets = library_facets(&state, "folder").unwrap();
+        let folder_m = facets.iter().find(|f| f.key == r"C:\m").expect("C:\\m facet must exist");
+        assert_eq!(folder_m.count, 2, "實體整軌不得重複計入資料夾分類");
     }
 
     #[test]
