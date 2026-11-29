@@ -25,6 +25,10 @@ export interface Song {
   sample_rate?: number | null;
   channels?: number | null;
   missing?: number | null;
+  file_path?: string | null;
+  cue_path?: string | null;
+  start_ms: number;
+  end_ms: number;
 }
 
 export interface Playlist {

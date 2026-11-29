@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -180,6 +182,7 @@ fn spawn_radio(
     req: &Request,
 ) -> std::io::Result<(OwnedChild, OwnedChild, std::process::ChildStdout)> {
     let curl = std::process::Command::new(system_curl()?)
+        .creation_flags(0x0800_0000)
         .args([
             "-q",
             "--globoff",
@@ -208,6 +211,7 @@ fn spawn_radio(
         .take()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "curl stdout"))?;
     let ffmpeg = std::process::Command::new(&req.ffmpeg)
+        .creation_flags(0x0800_0000)
         .args([
             "-nostdin",
             "-protocol_whitelist",

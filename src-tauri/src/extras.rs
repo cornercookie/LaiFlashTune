@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use crate::db::{db_lock, get_song};
 use crate::models::{ConvertRequest, DbState, LibraryFacet, Song, TagEdit};
 use crate::open_with::sanitize_log;
@@ -13,7 +15,7 @@ const SONG_COLS: &str = "id, path, title, artist, album, album_artist, genre, ye
     file_mtime, file_size, cover_path, title_pinyin, artist_pinyin, title_pinyin_initial, \
     artist_pinyin_initial, added_at, play_count, last_played_at, track_number, disc_number, \
     format, bitrate, sample_rate, channels, missing, replaygain_track_gain, replaygain_track_peak, \
-    replaygain_album_gain, replaygain_album_peak";
+    replaygain_album_gain, replaygain_album_peak, file_path, cue_path, start_ms, end_ms";
 
 fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
     Ok(Song {
@@ -47,6 +49,10 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
         replaygain_track_peak: row.get(27)?,
         replaygain_album_gain: row.get(28)?,
         replaygain_album_peak: row.get(29)?,
+        file_path: row.get(30)?,
+        cue_path: row.get(31)?,
+        start_ms: row.get(32)?,
+        end_ms: row.get(33)?,
     })
 }
 
@@ -76,7 +82,7 @@ pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>,
     let col = facet_column(field)?;
     let conn = db_lock(state);
     let sql = format!(
-        "SELECT COALESCE(NULLIF({col}, ''), '未知'), COUNT(*) FROM songs GROUP BY 1 ORDER BY 1"
+        "SELECT COALESCE(NULLIF({col}, ''), '未知'), COUNT(*) FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL) GROUP BY 1 ORDER BY 1"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -87,7 +93,7 @@ pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>,
 
 fn folder_facets(state: &DbState) -> Result<Vec<LibraryFacet>, String> {
     let conn = db_lock(state);
-    let mut stmt = conn.prepare("SELECT path FROM songs").map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT path FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)").map_err(|e| e.to_string())?;
     let paths = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?
@@ -117,13 +123,14 @@ pub fn songs_by_field(
     } else {
         order_sql(order_by, order_dir)
     };
+    let exclude_clause = "WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)";
     let (sql, param) = if field == "folder" {
         let prefix = if value.ends_with('\\') || value.ends_with('/') { value.to_string() } else { format!("{value}\\") };
-        (format!("SELECT {SONG_COLS} FROM songs WHERE substr(path, 1, length(?1)) = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), prefix)
+        (format!("SELECT {SONG_COLS} FROM songs {exclude_clause} AND substr(path, 1, length(?1)) = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), prefix)
     } else {
         let col = facet_column(field)?;
         let stored = if value == "未知" { String::new() } else { value.to_string() };
-        (format!("SELECT {SONG_COLS} FROM songs WHERE COALESCE({col}, '') = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), stored)
+        (format!("SELECT {SONG_COLS} FROM songs {exclude_clause} AND COALESCE({col}, '') = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"), stored)
     };
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -222,10 +229,15 @@ pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, St
     let output = dir.join(format!("{safe}.{ext}"));
     let kbps = req.bitrate_kbps.unwrap_or(320).clamp(64, 320);
     let rate = format!("{kbps}k");
+    let input_path = PathBuf::from(&song.path);
+    let source_handle = crate::open_with::open_validated_file(&input_path)?;
+    let input = crate::open_with::get_final_path_from_handle(&source_handle)?;
+
     let mut cmd = Command::new(&ffmpeg_path);
-    cmd.arg("-y").arg("-i").arg(&song.path).arg("-vn");
-    // SE11：本機轉檔只允許 file/pipe 協議
-    cmd.args(["-protocol_whitelist", "file,pipe"]);
+    cmd.creation_flags(0x0800_0000);
+    // SE11：本機轉檔只允許 file/pipe 協議，且白名單必須在 -i 之前。
+    cmd.args(["-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i"]);
+    cmd.arg(&input).arg("-vn");
     match ext {
         "mp3" => { cmd.args(["-c:a", "libmp3lame", "-b:a", &rate]); }
         "flac" => { cmd.args(["-c:a", "flac"]); }
@@ -234,9 +246,13 @@ pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, St
         _ => {}
     }
     cmd.arg(&output);
-    
+
     // SE3-1: 使用獨立 stderr 讀取執行緒與持久化 Sanitizer，避免 ffmpeg 因 stderr 緩衝區滿而阻塞
-    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("無法執行 ffmpeg: {e}"))?;
 
     let stderr = child.stderr.take().ok_or("ffmpeg 無 stderr")?;
@@ -244,7 +260,8 @@ pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, St
 
     let status = child.wait().map_err(|e| format!("ffmpeg 等待失敗: {e}"))?;
     let _ = stderr_thread.join();
-    
+    drop(source_handle);
+
     if !status.success() {
         // stderr 已在執行緒中清洗並記錄，這裡只回傳通用錯誤
         return Err("轉檔失敗（詳細錯誤請見 open-with.log）".into());
@@ -275,6 +292,7 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
     }
     Command::new("explorer")
         .arg(format!("/select,{path}"))
+        .creation_flags(0x0800_0000)
         .spawn()
         .map_err(|e| format!("無法開啟檔案總管: {e}"))?;
     Ok(())
@@ -411,6 +429,36 @@ mod tests {
         f.insert_tag(tag);
         f.save_to_path(&path).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// 資料夾分類計數必須排除被虛擬曲目引用的整軌實體檔，只算虛擬曲目與一般歌曲。
+    #[test]
+    fn library_facets_folder_excludes_physical_file_referenced_by_cue_tracks() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO songs (path, duration_ms, file_mtime, file_path, cue_path, start_ms, end_ms) \
+             VALUES (?1, 10000, 1, NULL, NULL, 0, 0)",
+            [r"C:\m\disc.flac"],
+        ).unwrap();
+        for (path, start_ms) in [(r"C:\m\disc.flac#1", 0), (r"C:\m\disc.flac#2", 5000)] {
+            conn.execute(
+                "INSERT INTO songs (path, duration_ms, file_mtime, file_path, cue_path, start_ms, end_ms) \
+                 VALUES (?1, 1000, 1, ?2, ?3, ?4, 0)",
+                rusqlite::params![path, r"C:\m\disc.flac", r"C:\m\disc.cue", start_ms],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO songs (path, duration_ms, file_mtime, file_path, cue_path, start_ms, end_ms) \
+             VALUES (?1, 1000, 1, NULL, NULL, 0, 0)",
+            [r"C:\other\song.mp3"],
+        ).unwrap();
+
+        let state = DbState { conn: std::sync::Mutex::new(conn) };
+        let facets = library_facets(&state, "folder").unwrap();
+        let folder_m = facets.iter().find(|f| f.key == r"C:\m").expect("C:\\m facet must exist");
+        assert_eq!(folder_m.count, 2, "實體整軌不得重複計入資料夾分類");
     }
 
     #[test]

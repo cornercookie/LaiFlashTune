@@ -40,6 +40,10 @@ erDiagram
     int sample_rate
     int channels
     int missing "1 = 檔案不見了，列保留"
+    text cue_path "被 CUE 引用時的 CUE 檔絕對路徑；非虛擬曲目為 NULL"
+    int start_ms "虛擬曲目在實體檔內的起始毫秒；實體曲目為 0"
+    int end_ms "虛擬曲目在實體檔內的結束毫秒；0 表示檔尾；實體曲目為 0"
+    text file_path "虛擬曲目對應的實體檔絕對路徑（不含 #曲號）；實體曲目同 path"
   }
   playlists {
     int id PK

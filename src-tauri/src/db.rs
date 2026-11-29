@@ -8,6 +8,18 @@ use rusqlite::params;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
+/// upsert_song 的回傳結果，區分正常寫入與來源衝突
+#[derive(Debug, Clone)]
+pub enum UpsertOutcome {
+    /// 新增成功，回傳 song_id
+    Inserted(i64),
+    /// 更新成功，回傳 song_id
+    Updated(i64),
+    /// 來源衝突：既有列的 cue_path 與待寫入不同，保留既有列不變更
+    /// 回傳 (既有 song_id, 既有 cue_path, 待寫入 cue_path)
+    SourceConflict { song_id: i64, existing_cue_path: String, incoming_cue_path: String },
+}
+
 /// 取得可攜式資料庫路徑：<執行檔所在目錄>/data/app.db
 /// 隨身碟盤符變更 (D:/E:/F:) 不影響，因為相對於執行檔所在目錄。
 pub fn db_path() -> PathBuf {
@@ -256,6 +268,10 @@ fn ensure_song_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         ("replaygain_track_peak", "REAL"),
         ("replaygain_album_gain", "REAL"),
         ("replaygain_album_peak", "REAL"),
+        ("file_path", "TEXT"),
+        ("cue_path", "TEXT"),
+        ("start_ms", "INTEGER DEFAULT 0"),
+        ("end_ms", "INTEGER DEFAULT 0"),
     ] {
         if !names.iter().any(|n| n == name) {
             conn.execute(&format!("ALTER TABLE songs ADD COLUMN {name} {decl}"), [])?;
@@ -265,8 +281,31 @@ fn ensure_song_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 /// 將 Song 資料寫入資料庫（掃描使用）。若 path 已存在則更新。
-pub fn upsert_song(conn: &rusqlite::Connection, song: &NewSong) -> rusqlite::Result<i64> {
+/// 虛擬曲目以 path 保持歌曲 ID；來源衝突時保留既有列。
+/// 邊界變更時，同交易清空 source='file' 的歌詞快取（保留 offset_ms）。
+pub fn upsert_song(conn: &rusqlite::Connection, song: &NewSong) -> rusqlite::Result<UpsertOutcome> {
     let now = Utc::now().to_rfc3339();
+
+    // 先查詢既有列（邊界變更與 cue_path 來源衝突檢查）
+    let existing: Option<(i64, Option<i64>, Option<i64>, Option<String>)> = conn.query_row(
+        "SELECT id, start_ms, end_ms, cue_path FROM songs WHERE path = ?1",
+        [&song.path],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).ok();
+
+    // 既有列的 cue_path 與待寫入不同時拒絕覆寫，保留既有歌曲 ID 與內容
+    if let Some((existing_id, _old_start, _old_end, existing_cue_path)) = &existing {
+        if let Some(ref new_cue_path) = song.cue_path {
+            if existing_cue_path.as_ref() != Some(new_cue_path) {
+                return Ok(UpsertOutcome::SourceConflict {
+                    song_id: *existing_id,
+                    existing_cue_path: existing_cue_path.clone().unwrap_or_default(),
+                    incoming_cue_path: new_cue_path.clone(),
+                });
+            }
+        }
+    }
+
     // 嘗試更新，若無列受影響則插入
     let changed = conn.execute(
         r#"
@@ -295,7 +334,11 @@ pub fn upsert_song(conn: &rusqlite::Connection, song: &NewSong) -> rusqlite::Res
             replaygain_track_peak = ?23,
             replaygain_album_gain = ?24,
             replaygain_album_peak = ?25,
-            missing = 0
+            missing = 0,
+            file_path = COALESCE(?26, file_path),
+            cue_path = COALESCE(?27, cue_path),
+            start_ms = ?28,
+            end_ms = ?29
         WHERE path = ?1
         "#,
         rusqlite::params![
@@ -324,11 +367,23 @@ pub fn upsert_song(conn: &rusqlite::Connection, song: &NewSong) -> rusqlite::Res
             song.replaygain_track_peak,
             song.replaygain_album_gain,
             song.replaygain_album_peak,
+            song.file_path,
+            song.cue_path,
+            song.start_ms,
+            song.end_ms,
         ],
     )?;
     if changed > 0 {
         let id: i64 = conn.query_row("SELECT id FROM songs WHERE path = ?1", [&song.path], |r| r.get(0))?;
-        return Ok(id);
+        if let Some((_id, old_start, old_end, _)) = existing {
+            if old_start != Some(song.start_ms) || old_end != Some(song.end_ms) {
+                conn.execute(
+                    "UPDATE lyrics SET raw_lrc = '[]' WHERE song_id = ?1 AND source = 'file'",
+                    [id],
+                )?;
+            }
+        }
+        return Ok(UpsertOutcome::Updated(id));
     }
 
     conn.execute(
@@ -337,8 +392,9 @@ pub fn upsert_song(conn: &rusqlite::Connection, song: &NewSong) -> rusqlite::Res
             (path, title, artist, album, album_artist, genre, year, duration_ms, file_mtime, file_size,
              cover_path, title_pinyin, artist_pinyin, title_pinyin_initial, artist_pinyin_initial, added_at,
              track_number, disc_number, format, bitrate, sample_rate, channels,
-             replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak, missing)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,0)
+             replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
+             missing, file_path, cue_path, start_ms, end_ms)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,0,?27,?28,?29,?30)
         "#,
         rusqlite::params![
             song.path,
@@ -367,9 +423,13 @@ pub fn upsert_song(conn: &rusqlite::Connection, song: &NewSong) -> rusqlite::Res
             song.replaygain_track_peak,
             song.replaygain_album_gain,
             song.replaygain_album_peak,
+            song.file_path,
+            song.cue_path,
+            song.start_ms,
+            song.end_ms,
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    Ok(UpsertOutcome::Inserted(conn.last_insert_rowid()))
 }
 
 /// 從資料庫刪除歌曲（連同 FTS 與歌詞）
@@ -413,7 +473,7 @@ pub fn diff_songs(
     Ok((need_rescan, missing))
 }
 
-/// 取得歌曲列表（分頁、排序）
+/// 取得歌曲列表（分頁、排序）——排除被虛擬曲目引用的實體檔
 pub fn list_songs(
     conn: &rusqlite::Connection,
     limit: i64,
@@ -431,8 +491,11 @@ pub fn list_songs(
          file_mtime, file_size, cover_path, title_pinyin, artist_pinyin,
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
-         replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak
-         FROM songs ORDER BY {} {} LIMIT ?1 OFFSET ?2",
+         replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
+         file_path, cue_path, start_ms, end_ms
+         FROM songs
+         WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)
+         ORDER BY {} {} LIMIT ?1 OFFSET ?2",
         col, order
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -442,6 +505,7 @@ pub fn list_songs(
 
 /// 透過 FTS5 全文搜尋（10 萬首下應在 50ms 內回傳，限 50 筆）。
 /// 支援中文、拼音、拼音首字母、片段搜尋（關鍵字* 前綴比對）。
+/// 排除被虛擬曲目引用的實體檔（總數與列表一致）。
 pub fn search_songs(
     conn: &rusqlite::Connection,
     query: &str,
@@ -449,7 +513,11 @@ pub fn search_songs(
 ) -> rusqlite::Result<SearchResult> {
     let terms: Vec<&str> = query.split_whitespace().collect();
     if terms.is_empty() {
-        let total: i64 = conn.query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
         let songs = list_songs(conn, limit, 0, "added_at", "desc")?;
         return Ok(SearchResult { songs, total });
     }
@@ -476,8 +544,11 @@ pub fn search_songs(
         ));
     }
     let where_sql = clauses.join(" AND ");
+    // 總數查詢也加上實體檔排除條件
     let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM songs_fts_content f WHERE {where_sql}"),
+        &format!(
+            "SELECT COUNT(*) FROM songs_fts_content f JOIN songs s ON s.id = f.rowid WHERE {where_sql} AND s.path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)"
+        ),
         rusqlite::params_from_iter(params.iter()),
         |r| r.get(0),
     )?;
@@ -487,10 +558,11 @@ pub fn search_songs(
          s.duration_ms, s.file_mtime, s.file_size, s.cover_path, s.title_pinyin, s.artist_pinyin,
          s.title_pinyin_initial, s.artist_pinyin_initial, s.added_at, s.play_count, s.last_played_at,
          s.track_number, s.disc_number, s.format, s.bitrate, s.sample_rate, s.channels, s.missing,
-         s.replaygain_track_gain, s.replaygain_track_peak, s.replaygain_album_gain, s.replaygain_album_peak
+         s.replaygain_track_gain, s.replaygain_track_peak, s.replaygain_album_gain, s.replaygain_album_peak,
+         s.file_path, s.cue_path, s.start_ms, s.end_ms
          FROM songs_fts_content f
          JOIN songs s ON s.id = f.rowid
-         WHERE {where_sql}
+         WHERE {where_sql} AND s.path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)
          ORDER BY s.play_count DESC, s.added_at DESC
          LIMIT CAST(?{} AS INTEGER)",
         params.len()
@@ -501,14 +573,15 @@ pub fn search_songs(
     Ok(SearchResult { songs, total })
 }
 
-/// 取得單首歌曲
+/// 取得單首歌曲（不套用實體檔排除過濾）
 pub fn get_song(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Song>> {
     let mut stmt = conn.prepare(
         "SELECT id, path, title, artist, album, album_artist, genre, year, duration_ms,
          file_mtime, file_size, cover_path, title_pinyin, artist_pinyin,
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
-         replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak
+         replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
+         file_path, cue_path, start_ms, end_ms
          FROM songs WHERE id = ?1",
     )?;
     let mut rows = stmt.query_map(rusqlite::params![id], |row| song_from_row(row))?;
@@ -575,6 +648,10 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
         replaygain_track_peak: row.get(27)?,
         replaygain_album_gain: row.get(28)?,
         replaygain_album_peak: row.get(29)?,
+        file_path: row.get(30)?,
+        cue_path: row.get(31)?,
+        start_ms: row.get(32)?,
+        end_ms: row.get(33)?,
     })
 }
 
@@ -706,7 +783,8 @@ pub fn query_smart_playlist_songs(
          file_mtime, file_size, cover_path, title_pinyin, artist_pinyin,
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
-         replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak
+         replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
+         file_path, cue_path, start_ms, end_ms
          FROM songs {where_sql} ORDER BY {order} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     );
     let mut bound: Vec<rusqlite::types::Value> = params.into_iter().map(rusqlite::types::Value::Text).collect();
@@ -992,6 +1070,10 @@ mod tests {
             replaygain_track_peak: None,
             replaygain_album_gain: None,
             replaygain_album_peak: None,
+            file_path: None,
+            cue_path: None,
+            start_ms: 0,
+            end_ms: 0,
         };
         upsert_song(&conn, &song).unwrap();
 
@@ -1032,5 +1114,200 @@ mod tests {
         assert_eq!(search_songs(&conn, "稻香", 50).unwrap().total, 1, "existing library becomes searchable after upgrade");
         init_db(&conn).unwrap();
         assert_eq!(search_songs(&conn, "周杰倫", 50).unwrap().total, 1, "second launch does not duplicate rows");
+    }
+
+    fn cue_song(
+        path: &str,
+        title: &str,
+        cue_path: Option<&str>,
+        file_path: Option<&str>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> NewSong {
+        NewSong {
+            path: path.to_string(),
+            title: Some(title.to_string()),
+            artist: Some("Artist".to_string()),
+            album: None,
+            album_artist: None,
+            genre: None,
+            year: None,
+            duration_ms: 1_800_000,
+            file_mtime: 1,
+            file_size: Some(1_000_000),
+            cover_path: None,
+            title_pinyin: None,
+            artist_pinyin: None,
+            title_pinyin_initial: None,
+            artist_pinyin_initial: None,
+            track_number: Some(1),
+            disc_number: None,
+            format: Some("flac".to_string()),
+            bitrate: None,
+            sample_rate: None,
+            channels: None,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            file_path: file_path.map(str::to_string),
+            cue_path: cue_path.map(str::to_string),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    fn outcome_id(outcome: UpsertOutcome) -> i64 {
+        match outcome {
+            UpsertOutcome::Inserted(id) | UpsertOutcome::Updated(id) => id,
+            UpsertOutcome::SourceConflict { song_id, .. } => song_id,
+        }
+    }
+
+    #[test]
+    fn test_cue_virtual_track_exclusion_from_list_songs() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let physical_song = cue_song(
+            r"C:\Music\Album.flac",
+            "Album (Whole)",
+            None,
+            None,
+            0,
+            0,
+        );
+        let physical_id = outcome_id(upsert_song(&conn, &physical_song).unwrap());
+
+        let virtual_song = cue_song(
+            r"C:\Music\Album.flac#1",
+            "Track 1",
+            Some(r"C:\Music\Album.cue"),
+            Some(r"C:\Music\Album.flac"),
+            0,
+            1_800_000,
+        );
+        let virtual_id = outcome_id(upsert_song(&conn, &virtual_song).unwrap());
+
+        let songs = list_songs(&conn, 100, 0, "title", "asc").unwrap();
+        assert_eq!(songs.len(), 1, "list_songs 應只回傳虛擬曲目，排除被引用的整軌");
+        assert_eq!(songs[0].id, virtual_id);
+        assert_eq!(songs[0].file_path.as_deref(), Some(r"C:\Music\Album.flac"));
+        assert_eq!(songs[0].cue_path.as_deref(), Some(r"C:\Music\Album.cue"));
+        assert_eq!(songs[0].start_ms, 0);
+        assert_eq!(songs[0].end_ms, 1_800_000);
+
+        let physical = get_song(&conn, physical_id).unwrap();
+        assert!(physical.is_some(), "get_song 應能取得整軌實體檔");
+        assert_eq!(physical.unwrap().id, physical_id);
+    }
+
+    #[test]
+    fn test_cue_upsert_preserves_id_on_title_change() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let song = cue_song(
+            r"C:\Music\Album.flac#1",
+            "Original Title",
+            Some(r"C:\Music\Album.cue"),
+            Some(r"C:\Music\Album.flac"),
+            0,
+            1_800_000,
+        );
+        let id1 = outcome_id(upsert_song(&conn, &song).unwrap());
+
+        let mut changed = song.clone();
+        changed.title = Some("New Title".to_string());
+        let id2 = outcome_id(upsert_song(&conn, &changed).unwrap());
+
+        assert_eq!(id1, id2, "upsert 更新時 song_id 應保持不變");
+        let stored = get_song(&conn, id1).unwrap().unwrap();
+        assert_eq!(stored.title, Some("New Title".to_string()));
+        assert_eq!(stored.file_path.as_deref(), Some(r"C:\Music\Album.flac"));
+        assert_eq!(stored.cue_path.as_deref(), Some(r"C:\Music\Album.cue"));
+    }
+
+    #[test]
+    fn test_cue_lyrics_cache_cleared_on_boundary_change() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let song1 = cue_song(
+            r"C:\Music\Album.flac#1",
+            "Track 1",
+            Some(r"C:\Music\Album.cue"),
+            Some(r"C:\Music\Album.flac"),
+            0,
+            1_800_000,
+        );
+        let id1 = outcome_id(upsert_song(&conn, &song1).unwrap());
+        conn.execute(
+            "INSERT INTO lyrics (song_id, source, raw_lrc, offset_ms) VALUES (?1, 'file', '[{\"time_ms\":1000,\"text\":\"line1\"}]', 500)",
+            [id1],
+        ).unwrap();
+
+        let song2 = cue_song(
+            r"C:\Music\Album.flac#2",
+            "Track 2",
+            Some(r"C:\Music\Album.cue"),
+            Some(r"C:\Music\Album.flac"),
+            1_800_000,
+            3_600_000,
+        );
+        let id2 = outcome_id(upsert_song(&conn, &song2).unwrap());
+        conn.execute(
+            "INSERT INTO lyrics (song_id, source, raw_lrc, offset_ms) VALUES (?1, 'paste', '[{\"time_ms\":2000,\"text\":\"pasted\"}]', 1000)",
+            [id2],
+        ).unwrap();
+
+        let mut changed = song1.clone();
+        changed.start_ms = 1000;
+        changed.end_ms = 1_801_000;
+        upsert_song(&conn, &changed).unwrap();
+
+        let lyrics1 = get_lyrics(&conn, id1).unwrap().unwrap();
+        assert!(lyrics1.lines.is_empty(), "source='file' 歌詞內容應被清空");
+        assert_eq!(lyrics1.offset_ms, 500, "source='file' 歌詞 offset_ms 應保留");
+
+        let lyrics2 = get_lyrics(&conn, id2).unwrap().unwrap();
+        assert_eq!(lyrics2.lines.len(), 1, "source='paste' 歌詞不應被清空");
+        assert_eq!(lyrics2.lines[0].time_ms, 2000);
+        assert_eq!(lyrics2.lines[0].text, "pasted");
+        assert_eq!(lyrics2.offset_ms, 1000, "source='paste' 歌詞 offset_ms 應保留");
+    }
+
+    #[test]
+    fn test_cue_source_conflict_rejects_different_cue_path() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let song1 = cue_song(
+            r"C:\Music\Album.flac#1",
+            "Track 1 from CUE1",
+            Some(r"C:\Music\CUE1.cue"),
+            Some(r"C:\Music\Album.flac"),
+            0,
+            1_800_000,
+        );
+        let id1 = outcome_id(upsert_song(&conn, &song1).unwrap());
+
+        let mut song2 = song1.clone();
+        song2.cue_path = Some(r"C:\Music\CUE2.cue".to_string());
+        song2.title = Some("Track 1 from CUE2".to_string());
+        let result2 = upsert_song(&conn, &song2).unwrap();
+
+        match result2 {
+            UpsertOutcome::SourceConflict { song_id, existing_cue_path, incoming_cue_path } => {
+                assert_eq!(song_id, id1);
+                assert_eq!(existing_cue_path, r"C:\Music\CUE1.cue");
+                assert_eq!(incoming_cue_path, r"C:\Music\CUE2.cue");
+            }
+            _ => panic!("預期 SourceConflict，實際得到 {:?}", result2),
+        }
+
+        let stored = get_song(&conn, id1).unwrap().unwrap();
+        assert_eq!(stored.title, Some("Track 1 from CUE1".to_string()));
+        assert_eq!(stored.cue_path, Some(r"C:\Music\CUE1.cue".to_string()));
     }
 }

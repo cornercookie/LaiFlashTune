@@ -5,6 +5,8 @@
 //! `set_next`：worker 從「待處理請求」槽取出最新請求，產出 `PreparedTrack`，連同自己的世代送進完成通道。
 //! 引擎迴圈收到完成通知時，世代不是最新的就丟給回收執行緒；是最新的才放進待播槽，快照的 `next_token` 變成這個 token。
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use crate::audio_decode::{SymStream, FfmpegStream, precheck_packet_budget};
 use crate::open_with::{validate_local_path, log_line, get_final_path_from_handle, spawn_stderr_sanitizer};
 use crate::playback_pipeline::CancelHandle;
@@ -140,6 +142,7 @@ fn open_ffmpeg_deferred(
     // stdout 讀取執行緒
     let stdout_thread = thread::spawn(move || {
         let mut child = match Command::new(&ffmpeg_path_owned)
+            .creation_flags(0x0800_0000)
                     .args([
                         "-nostdin",
                         "-v", "error",
@@ -657,6 +660,7 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, ext: &str, file: std::fs::File,
     
         // SE3-1: 使用獨立 stderr 讀取執行緒與持久化 Sanitizer
         let mut child = std::process::Command::new(&ffmpeg_path)
+            .creation_flags(0x0800_0000)
             .args(["-nostdin", "-v", "error", "-i", path, "-f", "f32le", "-ac", &channels.to_string(), "-ar", &sample_rate.to_string(), "-"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

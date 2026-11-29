@@ -80,6 +80,7 @@ Windows 本地音樂播放器，對標 參考播放器 的日常播放能力。�
 - Tag：lofty；掃描：rayon + walkdir；拼音：pinyin
 - 媒體鍵／SMTC：souvlaki
 - 轉檔與電台串流：外部 ffmpeg（PATH 上有才啟用）
+- ffmpeg 是選用的：mp3、flac、wav、aiff、ogg、aac／m4a／alac 的播放與 CUE 整軌分軌不需要 ffmpeg；ape、wv、tta、opus、wma、dsf 等格式的播放、以及格式轉換與網路電台需要。程式依序在 exe 旁邊、`bin\`、PATH 找 ffmpeg，找不到時這些功能會停用並在畫面上提示
 
 ## 專案結構
 

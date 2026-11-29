@@ -4261,6 +4261,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossbeam-channel",
+ "encoding_rs",
  "image",
  "lofty",
  "pinyin",

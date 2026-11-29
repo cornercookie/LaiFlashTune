@@ -9,7 +9,7 @@
 //! - DeviceConverter：把 DSP 的 48kHz 雙聲道輸出，重取樣成裝置的取樣率與雙聲道
 //! - Sink：rodio 的音訊輸出端，只看到單一長駐的 DspSource
 
-use crate::models::FadeTarget;
+use crate::models::{CuePlaybackInfo, FadeTarget};
 use crate::dsp::{DspSource, FxChain, FxParams, RateStage};
 use crate::eq::{EqProcessor, EqShared};
 use crate::open_with::{log_line, open_validated_file, get_final_path_from_handle};
@@ -105,6 +105,10 @@ enum RetiredHandoff {
         _resampler: Option<TrackResampler>,
         _rate_stage: Option<RateStage>,
     },
+    /// 去重時從待播槽取出的重複成品；只在命令端析構，避免音訊端釋放來源配額。
+    DuplicateTrack {
+        _track: PreparedTrack,
+    },
 }
 
 enum PlaybackSample {
@@ -183,6 +187,8 @@ pub struct PlaybackCore {
     buffered_handoff_notification: Mutex<Option<TrackChainItem>>,
     retired_handoff_tx: Sender<RetiredHandoff>,
     retired_handoff_rx: Receiver<RetiredHandoff>,
+    /// 回收佇列滿時暫存的重複成品，由命令端 reap 時析構。
+    discarded_tracks: Mutex<Vec<PreparedTrack>>,
     /// 響度補償擱架濾波器（本機歌曲路徑，EQ 後、FxChain 前）
     loudness_shelves: Mutex<LoudnessShelves>,
     /// FadeGate 淡入淡出狀態機（樣本-based，實際輸出時推進）
@@ -203,6 +209,9 @@ pub struct PlaybackCore {
     stream_seek_origin_ms: AtomicU64,
     /// 換軌發布版本，奇數表示新來源尚未提交。
     handoff_publication_version: AtomicU64,
+    /// 測試用：在身分已提交但尚未完整發布時觸發，確認對外快照被暫停。
+    #[cfg(test)]
+    handoff_guard_probe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// B1 修正：明確的活動收尾階段（獨立於 gap_remaining，消除 finite-gap 狀態歧義）：
     /// EOF 尾端排空轉場時建立，暫停/恢復不變更，新軌接手（sync_identity 發布新身分）
     /// 或 abort_handoff 明確邊界才結束。gap 只在第一次進入收尾階段的轉場初始化一次。
@@ -254,6 +263,7 @@ impl PlaybackCore {
             buffered_handoff_notification: Mutex::new(None),
             retired_handoff_tx,
             retired_handoff_rx,
+            discarded_tracks: Mutex::new(Vec::new()),
             loudness_shelves: Mutex::new(LoudnessShelves::new(INTERNAL_CHANNELS as usize)),
             fade_gate: Arc::new(Mutex::new(crate::models::FadeGate {
                 active: None,
@@ -266,6 +276,11 @@ impl PlaybackCore {
                 stream_install_ready: None,
                 done_target: None,
                 gap_remaining: 0,
+                current_identity: None,
+                next_identity: None,
+                next_is_adjacent_no_preload: false,
+                gap_decided_for: None,
+                next_request_generation: None,
             })),
             fade_gen: AtomicU64::new(0),
             pending_stream_source: Mutex::new(None),
@@ -275,6 +290,8 @@ impl PlaybackCore {
             stream_duration_ms: AtomicI64::new(0),
             stream_seek_origin_ms: AtomicU64::new(0),
             handoff_publication_version: AtomicU64::new(0),
+            #[cfg(test)]
+            handoff_guard_probe: Mutex::new(None),
             handoff_ending_active: AtomicBool::new(false),
             state_gen: AtomicU64::new(0),
         }
@@ -387,6 +404,248 @@ impl PlaybackCore {
         self.now_token.store(token, Ordering::Release);
     }
 
+    /// 對外發布用：在交接鎖內一次取出目前身分的 (song_id, seq, token)。
+    pub fn published_identity(&self) -> Option<(i64, u64, u64)> {
+        self.fade_gate.lock().unwrap().current_identity.as_ref()
+            .map(|id| (id.song_id, id.seq, id.token))
+    }
+
+    /// 來源絕對位置（TrackResampler 輸入端）；尚未建軌時退回 seek 基準。
+    pub fn source_position_ms(&self) -> i64 {
+        self.track_resampler.lock().unwrap().as_ref()
+            .map(|r| r.source_position_ms())
+            .unwrap_or_else(|| self.seek_origin_ms() as i64)
+    }
+
+    /// 設定來源絕對位置起點（載入／seek／延續後呼叫）。
+    pub fn set_source_position_ms(&self, ms: i64) {
+        if let Some(r) = self.track_resampler.lock().unwrap().as_mut() {
+            r.set_source_position_ms(ms);
+        }
+    }
+
+    /// 在交接鎖內取目前身分快照；對外歌曲 ID／序號的單一來源。
+    pub fn current_identity_snapshot(&self) -> Option<crate::models::CueIdentity> {
+        self.fade_gate.lock().unwrap().current_identity.clone()
+    }
+
+    /// 在交接鎖內比對目前身分；SetNext 同身分忽略用。
+    pub fn is_current_identity(&self, token: u64, song_id: i64) -> bool {
+        self.fade_gate.lock().unwrap().current_identity.as_ref()
+            .is_some_and(|current| current.matches_token_song(token, song_id))
+    }
+
+    /// 直接登記目前身分（測試與初次載入用）。
+    pub fn set_current_identity(&self, identity: crate::models::CueIdentity) {
+        self.fade_gate.lock().unwrap().current_identity = Some(identity);
+    }
+
+    /// 登記待播身分；直接設定時沒有相鄰判定結果，旗標與回執一併重置。
+    pub fn set_next_identity(&self, identity: crate::models::CueIdentity) {
+        let mut fg = self.fade_gate.lock().unwrap();
+        fg.next_identity = Some(identity);
+        fg.next_is_adjacent_no_preload = false;
+        fg.next_request_generation = None;
+    }
+
+    /// 清除待播身分與已判定結果。
+    pub fn clear_next_identity(&self) {
+        let mut fg = self.fade_gate.lock().unwrap();
+        fg.next_identity = None;
+        fg.gap_decided_for = None;
+        fg.next_is_adjacent_no_preload = false;
+        fg.next_request_generation = None;
+    }
+
+    /// 從待播槽取出重複成品，交命令端回收；滿佇列時暫存，不在音訊端析構。
+    fn defer_track(&self, track: PreparedTrack) {
+        match self.retired_handoff_tx.try_send(RetiredHandoff::DuplicateTrack { _track: track }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(RetiredHandoff::DuplicateTrack { _track })) => {
+                self.discarded_tracks.lock().unwrap().push(_track);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// 提交新目前身分；回傳被結案的待播回执 (generation, token)，供延續寫 ready。
+    pub fn commit_current_identity(
+        &self,
+        identity: crate::models::CueIdentity,
+        mode: crate::models::IdentityCommitMode,
+    ) -> Option<(u64, u64)> {
+        use crate::models::IdentityCommitMode;
+
+        let token = identity.token;
+        let song_id = identity.song_id;
+        let (old_current, removed_next, removed_receipt, consumed) = {
+            let mut fg = self.fade_gate.lock().unwrap();
+            let next_matches = fg.next_identity.as_ref()
+                .is_some_and(|next| next.matches_token_song(token, song_id));
+            let old_current = fg.current_identity.replace(identity);
+            let mut removed_next = None;
+            let mut removed_receipt = None;
+            let mut consumed = None;
+            match mode {
+                IdentityCommitMode::Cancel => {
+                    removed_next = fg.next_identity.take();
+                    removed_receipt = fg.next_request_generation.take();
+                    fg.gap_decided_for = None;
+                    fg.next_is_adjacent_no_preload = false;
+                }
+                IdentityCommitMode::Consumed => {
+                    if next_matches {
+                        removed_next = fg.next_identity.take();
+                        removed_receipt = fg.next_request_generation.take();
+                        fg.gap_decided_for = None;
+                        fg.next_is_adjacent_no_preload = false;
+                    }
+                    // 鎖序固定「交接鎖 → 槽鎖」；即使待播已換成較新候選，
+                    // 槽內同身分的重送成品仍須取出。
+                    if let Ok(mut slot) = self.next_coordinator.slot.lock() {
+                        if slot.as_ref().is_some_and(|t| t.token == token && t.song_id == song_id) {
+                            consumed = slot.take();
+                        }
+                    }
+                }
+            }
+            (old_current, removed_next, removed_receipt, consumed)
+        };
+        if let Some(track) = consumed {
+            self.defer_track(track);
+        }
+        drop(old_current);
+        drop(removed_next);
+        removed_receipt
+    }
+
+    /// 在交接鎖內登記待播並判定是否需預載；同身分忽略且不取 seq。
+    pub fn register_next<F>(&self, token: u64, song_id: i64, make_identity: F)
+        -> crate::models::NextRegistrationOutcome
+    where
+        F: FnOnce() -> (u64, crate::models::CueIdentity),
+    {
+        use crate::models::{NextRegistration, NextRegistrationOutcome};
+
+        let mut fg = self.fade_gate.lock().unwrap();
+        if fg.current_identity.as_ref()
+            .is_some_and(|current| current.matches_token_song(token, song_id))
+        {
+            return NextRegistrationOutcome { registration: NextRegistration::Ignored, seq: 0 };
+        }
+        let (seq, identity) = make_identity();
+        let adjacent = fg.current_identity.as_ref()
+            .is_some_and(|current| current.is_adjacent_next(&identity));
+        fg.next_identity = Some(identity);
+        fg.next_is_adjacent_no_preload = adjacent;
+        fg.next_request_generation = None;
+        NextRegistrationOutcome {
+            registration: if adjacent { NextRegistration::AdjacentNoPreload } else { NextRegistration::Preload },
+            seq,
+        }
+    }
+
+    /// 命令端每次 tick 檢查「相鄰待播晚到」：來源還沒開始排尾且槽内無可安裝項目。
+    pub fn take_late_adjacent_load(&self) -> Option<crate::models::CueIdentity> {
+        if self.playback_state() != PlaybackState::WaitingForNext {
+            return None;
+        }
+        let identity = {
+            let fg = self.fade_gate.lock().unwrap();
+            if !fg.next_is_adjacent_no_preload { return None; }
+            fg.next_identity.clone()?
+        };
+        if self.next_coordinator.has_next() { return None; }
+        Some(identity)
+    }
+
+    /// 目前軌是否已到分軌終點；檢查在拉取上游樣本之前，不讀界外資料。
+    /// 終點一旦觸發便進入收尾階段，期間不得重複判定，否則新軌即使已安裝，
+    /// 舊中繼資料仍會讓來源被當成結束而永遠不讀到新軌的第一個樣本。
+    fn cue_boundary_reached(&self) -> bool {
+        if self.handoff_ending_active() {
+            return false;
+        }
+        self.track_resampler.lock().unwrap().as_ref()
+            .map(|r| r.cue_end_ms() > 0 && r.source_position_ms() >= r.cue_end_ms())
+            .unwrap_or(false)
+    }
+
+    /// 同檔相鄰分軌延續：只切換身分與中繼資料，保留來源、游標、重取樣器與緩衝。
+    /// 回 true 時 caller 直接 continue。
+    fn try_continue_adjacent(&self, entry_generation: u64) -> bool {
+        use crate::models::{IdentityCommitMode, NextRequestState};
+
+        // 與 sync_identity 相同：先鎖播放狀態並核對控制世代。
+        // seek／取消後世代已變，舊的延續不得再提交身分。
+        let state = self.playback_state.lock().unwrap();
+        if *state != PlaybackState::Playing
+            || self.state_gen.load(Ordering::Acquire) != entry_generation
+        {
+            return false;
+        }
+
+        let (old_token, next) = {
+            let mut fg = self.fade_gate.lock().unwrap();
+            let Some((old_token, next)) = fg.current_identity.as_ref().and_then(|current| {
+                fg.next_identity.as_ref()
+                    .filter(|candidate| current.is_adjacent_next(candidate))
+                    .map(|candidate| (current.token, candidate.clone()))
+            }) else { return false; };
+            fg.gap_remaining = 0;
+            (old_token, next)
+        };
+
+        let seq = if next.seq > 0 { next.seq } else { self.next_id.fetch_add(1, Ordering::AcqRel) + 1 };
+        let mut published = next.clone();
+        published.seq = seq;
+
+        // 與 sync_identity 相同的發布保護必須在任何身分修改前建立，
+        // 快照不得讀到「新 song_id + 舊 seq/token」的混合身分。
+        self.begin_handoff_publication();
+        let receipt = self.commit_current_identity(published.clone(), IdentityCommitMode::Consumed);
+
+        let decoder = self.current_track_meta().map(|t| t.decoder.clone()).unwrap_or_default();
+        if let Ok(mut chain) = self.track_chain.lock() {
+            if let Some(chain) = chain.as_mut() {
+                chain.retarget_current_metadata(&published);
+            }
+        }
+        if let Ok(mut resampler) = self.track_resampler.lock() {
+            if let Some(resampler) = resampler.as_mut() {
+                resampler.retarget_metadata(&published);
+            }
+        }
+        self.apply_eq_rg_gain(
+            published.replaygain_track_gain,
+            published.replaygain_track_peak,
+            published.replaygain_album_gain,
+            published.replaygain_album_peak,
+            f32::from_bits(self.current_norm_gain_bits.load(Ordering::Acquire) as u32),
+        );
+
+        // 測試探針：此時 fade_gate 已是新身分，但 now_seq/now_token/串流中繼尚未更新；
+        // 發布保護必須讓 read_handoff_snapshot() 在此時回傳 None。
+        #[cfg(test)]
+        self.run_handoff_guard_probe();
+        self.set_now_identity(seq, published.token);
+        self.set_stream_song_id(published.song_id);
+        self.set_stream_duration_ms(published.duration_ms);
+        self.set_handoff_ending_active(false);
+        self.increment_play_seq();
+        self.finish_handoff_publication();
+        drop(state);
+
+        if let Some((generation, token)) = receipt {
+            self.next_coordinator.finish_next_request(generation, token, NextRequestState::Ready);
+        }
+        if let Some(cb) = self.on_track_change.lock().unwrap().as_ref() {
+            cb(seq, published.token, &published.path, &decoder);
+        }
+        log_line(&format!("CUE_CONTINUE from token={} to token={}", old_token, published.token));
+        true
+    }
+
     /// 取得實際播放事件序號（從 0 開始；與內部 now_seq 分離）
     pub fn play_seq(&self) -> u64 {
         self.play_seq.load(Ordering::Acquire)
@@ -485,6 +744,8 @@ impl PlaybackCore {
                     decoder: next_track.decoder.clone(),
                     position_ms: 0,
                     gen: self.stream_gen.load(Ordering::Acquire),
+                    cue: next_track.cue.clone(),
+                    source_start_ms: next_track.cue.absolute_position_ms(0),
                 };
                 *self.pending_stream_meta.lock().unwrap() = Some(meta);
             }
@@ -879,6 +1140,8 @@ impl PlaybackCore {
             }
             drop(retired);
         }
+        let dropped = std::mem::take(&mut *self.discarded_tracks.lock().unwrap());
+        drop(dropped);
     }
 
     fn notify_buffered_handoff(&self) {
@@ -1010,14 +1273,24 @@ impl PlaybackCore {
                 }
             }
 
+            // 3.5 分軌終點：在拉取上游樣本前判定，避免讀到界外資料。
+            // 同檔相鄰直接延續；其餘把終點視為本曲來源結束，走原有排尾／停頓／安裝入口。
+            let at_cue_end = self.cue_boundary_reached();
+            if at_cue_end && self.try_continue_adjacent(entry_gen) {
+                continue;
+            }
             // 4. track_out 不足兩個樣本，拉上游（優先串流軌，然後 TrackChain 軌）
-            let sample = match self.next_stream(entry_gen) {
-                crate::prefetch_stream::StreamRead::Sample(sample) => Some(sample),
-                crate::prefetch_stream::StreamRead::Pending => return PlaybackSample::Pending,
-                crate::prefetch_stream::StreamRead::Failed(_) => None,
-                crate::prefetch_stream::StreamRead::End => {
-                    let mut chain = self.track_chain.lock().unwrap();
-                    chain.as_mut().and_then(|c| c.next())
+            let sample = if at_cue_end {
+                None
+            } else {
+                match self.next_stream(entry_gen) {
+                    crate::prefetch_stream::StreamRead::Sample(sample) => Some(sample),
+                    crate::prefetch_stream::StreamRead::Pending => return PlaybackSample::Pending,
+                    crate::prefetch_stream::StreamRead::Failed(_) => None,
+                    crate::prefetch_stream::StreamRead::End => {
+                        let mut chain = self.track_chain.lock().unwrap();
+                        chain.as_mut().and_then(|c| c.next())
+                    }
                 }
             };
             // 若從 TrackChain 取得樣本，檢查並處理軌切換（sync_identity 會建立新 RateStage 並清空佇列）
@@ -1234,13 +1507,34 @@ impl PlaybackCore {
 
         // Reset frames and origins for the new source
         self.reset_played_out_frames();
-        let start_ms = native_frame_to_ms(item.leading_silence_samples, item.sample_rate);
+        // seek_origin 是來源絕對位置；分軌起點必須包含在內，對外進度才會從 0 起算。
+        // 一般歌曲沿用原有的前導靜音偏移。
+        let start_ms = if item.cue.is_cue() {
+            item.cue.absolute_position_ms(0).max(0) as u64
+        } else {
+            native_frame_to_ms(item.leading_silence_samples, item.sample_rate)
+        };
         self.set_seek_origin_ms(start_ms);
         self.set_stream_seek_origin_ms(start_ms);
 
         // Update identities and counters
         self.set_current_boundary_in_start(boundary_in_48k);
         self.set_now_identity(seq, token);
+        self.commit_current_identity(
+            crate::models::CueIdentity {
+                song_id: item.song_id,
+                token,
+                seq,
+                path: item.path.clone(),
+                duration_ms: item.duration_ms,
+                cue: item.cue.clone(),
+                replaygain_track_gain: item.replaygain_track_gain,
+                replaygain_track_peak: item.replaygain_track_peak,
+                replaygain_album_gain: item.replaygain_album_gain,
+                replaygain_album_peak: item.replaygain_album_peak,
+            },
+            crate::models::IdentityCommitMode::Consumed,
+        );
         self.set_handoff_ending_active(false);
         self.increment_play_seq();
 
@@ -1265,6 +1559,18 @@ impl PlaybackCore {
 
     fn begin_handoff_publication(&self) {
         self.handoff_publication_version.fetch_or(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_handoff_guard_probe(&self, probe: Box<dyn Fn() + Send + Sync>) {
+        *self.handoff_guard_probe.lock().unwrap() = Some(probe);
+    }
+
+    #[cfg(test)]
+    fn run_handoff_guard_probe(&self) {
+        if let Some(probe) = self.handoff_guard_probe.lock().unwrap().as_ref() {
+            probe();
+        }
     }
 
     fn finish_handoff_publication(&self) {
@@ -1612,11 +1918,29 @@ pub(crate) struct TrackChainItem {
     pub(crate) path: String,
     /// 解碼後端（用於 seek 重建，交接後更新）
     pub(crate) decoder: String,
+    /// 分軌播放資料；path 保留含 #曲號的虛擬識別，實體檔路徑放在 cue.file_path。
+    pub(crate) cue: CuePlaybackInfo,
     /// 開頭靜音樣本數（silence_removal 開啟時）
     pub(crate) leading_silence_samples: usize,
     /// 結尾靜音樣本數（silence_removal 開啟時）
     pub(crate) trailing_silence_samples: usize,
     pub(crate) effective_end_frame: Option<usize>,
+}
+
+impl TrackChainItem {
+    /// 延續交接：只換歌曲身分與分軌中繼資料，保留樣本、游標與解碼後端。
+    pub(crate) fn retarget_metadata(&mut self, identity: &crate::models::CueIdentity) {
+        self.song_id = identity.song_id;
+        self.seq = identity.seq;
+        self.token = identity.token;
+        self.path = identity.path.clone();
+        self.duration_ms = identity.duration_ms;
+        self.cue = identity.cue.clone();
+        self.replaygain_track_gain = identity.replaygain_track_gain;
+        self.replaygain_track_peak = identity.replaygain_track_peak;
+        self.replaygain_album_gain = identity.replaygain_album_gain;
+        self.replaygain_album_peak = identity.replaygain_album_peak;
+    }
 }
 
 pub(crate) fn native_frame_at_ms(milliseconds: i64, sample_rate: u32) -> usize {
@@ -1707,6 +2031,13 @@ impl TrackChain {
         }
     }
 
+    /// 同檔相鄰延續：只改目前軌中繼資料，保留樣本、游標、取樣率與聲道。
+    pub(crate) fn retarget_current_metadata(&mut self, identity: &crate::models::CueIdentity) {
+        if let Some(item) = self.tracks.get_mut(self.current_index) {
+            item.retarget_metadata(identity);
+        }
+    }
+
     /// 是否結束
     pub fn is_finished(&self) -> bool {
         self.finished && (self.tracks.is_empty() || self.current_index >= self.tracks.len() - 1)
@@ -1775,6 +2106,7 @@ fn trackchain_item(prepared: &PreparedTrack, samples: Arc<Vec<f32>>) -> TrackCha
         seq: prepared.seq,
         native_frame_pos: 0,
         path: prepared.path.clone(),
+        cue: prepared.cue.clone(),
         decoder: prepared.decoder.clone(),
         leading_silence_samples: prepared.leading_silence_samples,
         trailing_silence_samples: prepared.trailing_silence_samples,
@@ -1807,10 +2139,16 @@ pub struct TrackResampler {
     boundary_in_48k_accum: u64,
     /// flush_tail 是否已經執行過（避免 EOF 後持續補零產出）
     tail_flushed: bool,
+    /// 來源絕對起點（含分軌起點）；只由 set_source_position_ms／set_track 設定一次。
+    source_start_ms: i64,
+    /// 自起點起已消費的原生 frame 數；與下游 RateStage 速度無關。
+    consumed_native_frames: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackResamplerTrack {
+    /// 分軌播放資料；交接後 seek／快照以此還原曲內時間與實體檔路徑。
+    pub(crate) cue: CuePlaybackInfo,
     pub(crate) leading_silence_samples: usize,
     pub(crate) effective_end_frame: Option<usize>,
     pub(crate) sample_rate: u32,
@@ -1842,12 +2180,49 @@ impl TrackResampler {
             output_frames: 0,
             boundary_in_48k_accum: 0,
             tail_flushed: false,
+            source_start_ms: 0,
+            consumed_native_frames: 0,
+        }
+    }
+
+    /// 設定來源絕對位置起點；只加一次分軌起點，不重設重取樣器或輸出緩衝。
+    pub fn set_source_position_ms(&mut self, absolute_ms: i64) {
+        self.source_start_ms = absolute_ms.max(0);
+        self.consumed_native_frames = 0;
+    }
+
+    /// 來源絕對位置：原生 frame 依原生取樣率換算，不受 RateStage 影響。
+    pub fn source_position_ms(&self) -> i64 {
+        let rate = self.current_track.as_ref().map(|t| t.sample_rate.max(1) as i64).unwrap_or(1);
+        let elapsed = (self.consumed_native_frames as i64).saturating_mul(1000) / rate;
+        self.source_start_ms.saturating_add(elapsed)
+    }
+
+    /// 目前軌的分軌終點；0 表示播到檔尾。
+    pub fn cue_end_ms(&self) -> i64 {
+        self.current_track.as_ref().map(|t| t.cue.cue_end_ms).unwrap_or(0)
+    }
+
+    /// 延續交接：只改中繼資料，不清游標、緩衝或重取樣器。
+    pub fn retarget_metadata(&mut self, identity: &crate::models::CueIdentity) {
+        if let Some(track) = self.current_track.as_mut() {
+            track.song_id = identity.song_id;
+            track.seq = identity.seq;
+            track.token = identity.token;
+            track.path = identity.path.clone();
+            track.duration_ms = identity.duration_ms;
+            track.cue = identity.cue.clone();
+            track.replaygain_track_gain = identity.replaygain_track_gain;
+            track.replaygain_track_peak = identity.replaygain_track_peak;
+            track.replaygain_album_gain = identity.replaygain_album_gain;
+            track.replaygain_album_peak = identity.replaygain_album_peak;
         }
     }
 
     /// 切換到新軌（由 TrackChain 呼叫）。呼叫者應在切換前先自行 `flush_tail()` 排出舊軌尾端。
     pub fn set_track(&mut self, track: Option<TrackChainItem>) {
         self.current_track = track.map(|t| TrackResamplerTrack {
+            cue: t.cue.clone(),
             leading_silence_samples: t.leading_silence_samples,
             effective_end_frame: t.effective_end_frame,
             sample_rate: t.sample_rate,
@@ -1873,6 +2248,10 @@ impl TrackResampler {
         self.input_frames = 0;
         self.output_frames = 0;
         self.tail_flushed = false;
+        self.source_start_ms = self.current_track.as_ref()
+            .map(|t| t.cue.cue_start_ms.max(0))
+            .unwrap_or(0);
+        self.consumed_native_frames = 0;
 
         if let Some(ref ct) = self.current_track {
             use crate::scanner::{CHANNELS_MAX, CHANNELS_MIN, SAMPLE_RATE_MAX, SAMPLE_RATE_MIN};
@@ -2004,6 +2383,8 @@ impl TrackResampler {
             return self.pop_output();
         }
         self.frames_in_buffer += 1;
+        // 來源位置在輸入端以原生 frame 累計，與下游 RateStage 無關。
+        self.consumed_native_frames = self.consumed_native_frames.saturating_add(1);
 
         // 累積到滿一個 rubato 區塊再處理；不足時回傳已緩衝的輸出（若有）
         if self.frames_in_buffer < BLOCK_FRAMES {
@@ -2325,6 +2706,8 @@ pub struct PreparedTrack {
     pub replaygain_track_peak: Option<f32>,
     pub replaygain_album_gain: Option<f32>,
     pub replaygain_album_peak: Option<f32>,
+    /// 分軌播放資料；path 仍為虛擬識別，實體檔路徑放在 cue.file_path。
+    pub cue: CuePlaybackInfo,
     pub data: TrackData,
     source_slot: Option<Arc<crate::player::PcmCaptureSlot>>,
     staged_memory: Option<Arc<Mutex<Option<PreparedHandoff>>>>,
@@ -2519,6 +2902,8 @@ pub struct NextCoordinator {
 #[derive(Clone, Debug)]
 struct PrepareRequest {
     path: String,
+    /// 分軌播放資料；一般歌曲為預設值。
+    cue: CuePlaybackInfo,
     song_id: i64,
     generation: u64,
     seq: u64,
@@ -2573,7 +2958,7 @@ impl NextCoordinator {
 
     fn prepare_source(request: &PrepareRequest) -> Result<PreparedTrack, String> {
         prepare_track_for_request(
-            &request.path, request.song_id, request.seq, request.token,
+            &request.path, request.cue.clone(), request.song_id, request.seq, request.token,
             request.rg_track_gain, request.rg_track_peak, request.rg_album_gain,
             request.rg_album_peak, request.silence_removal, crate::player::PCM_MAX_BYTES,
             Some(&request.cancelled), Some(request.source_slot.clone()),
@@ -2647,9 +3032,28 @@ impl NextCoordinator {
         })
     }
 
+    /// 向後相容的預載入口：一般歌曲沒有分軌資料。
     pub fn set_next(
         &self,
         path: String,
+        song_id: i64,
+        token: u64,
+        rg_track_gain: Option<f32>,
+        rg_track_peak: Option<f32>,
+        rg_album_gain: Option<f32>,
+        rg_album_peak: Option<f32>,
+        silence_removal: bool,
+    ) -> u64 {
+        self.set_next_with_cue(
+            path, CuePlaybackInfo::default(), song_id, token, rg_track_gain,
+            rg_track_peak, rg_album_gain, rg_album_peak, silence_removal,
+        )
+    }
+
+    pub fn set_next_with_cue(
+        &self,
+        path: String,
+        cue: CuePlaybackInfo,
         song_id: i64,
         token: u64,
         rg_track_gain: Option<f32>,
@@ -2681,6 +3085,7 @@ impl NextCoordinator {
         let watchdog = Arc::downgrade(&source_slot);
         let request = PrepareRequest {
             path,
+            cue,
             song_id,
             generation,
             seq: 0,
@@ -2726,7 +3131,41 @@ impl NextCoordinator {
         generation
     }
 
+    /// 相鄰候選刻意不預載：只換代、清舊來源並記 accepted 回執，等待延續或晚到結案。
+    pub fn record_adjacent_request(&self, token: u64) -> u64 {
+        let mut submission = self.submission.lock().unwrap();
+        self.discard_previous_sources(&mut submission);
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.record_next_request(token, crate::models::NextRequestState::Accepted);
+        generation
+    }
+
+    /// 在交接鎖 → 槽鎖的固定鎖序下核對完成結果；與目前軌同身分的結果不入槽。
+    fn accept_completion(&self, track: &PreparedTrack, fade_gate: &Mutex<crate::models::FadeGate>) -> bool {
+        let (accepted, old) = {
+            let fg = fade_gate.lock().unwrap();
+            if fg.current_identity.as_ref()
+                .is_some_and(|cur| cur.matches_token_song(track.token, track.song_id))
+            {
+                (false, None)
+            } else {
+                let old = self.slot.lock().ok().and_then(|mut slot| slot.replace(track.clone()));
+                (true, old)
+            }
+        };
+        drop(old);
+        accepted
+    }
+
     pub fn poll_completion(&self, current_gen: u64) -> Option<Result<PreparedTrack, String>> {
+        self.poll_completion_filtered(current_gen, None)
+    }
+
+    pub fn poll_completion_filtered(
+        &self,
+        current_gen: u64,
+        fade_gate: Option<&Mutex<crate::models::FadeGate>>,
+    ) -> Option<Result<PreparedTrack, String>> {
         let submission = self.submission.lock().unwrap();
         if current_gen != self.current_generation() {
             return None;
@@ -2736,7 +3175,16 @@ impl NextCoordinator {
                 if gen == current_gen {
                     self.watchdog_slot.lock().unwrap().take();
                     if let Ok(track) = &result {
-                        if let Ok(mut slot) = self.slot.lock() {
+                        if let Some(gate) = fade_gate {
+                            if !self.accept_completion(track, gate) {
+                                crate::open_with::log_line(&format!(
+                                    "NEXT_COORD discard completed same identity token={} song_id={}",
+                                    track.token, track.song_id
+                                ));
+                                return None;
+                            }
+                        } else if let Ok(mut slot) = self.slot.lock() {
+                            // 向後相容入口：一般 TrackChain 軌仍舊經由待播槽交接。
                             *slot = Some(track.clone());
                         }
                     }
@@ -2829,6 +3277,18 @@ impl NextCoordinator {
         self.record_next_request(token, crate::models::NextRequestState::Rejected);
     }
 
+    /// 晚到相鄰直接載入：載入入口換代後重建 Accepted 回執，讓完成時能寫入終態。
+    pub(crate) fn restore_adjacent_request(&self, token: u64) {
+        let _submission = self.submission.lock().unwrap();
+        self.record_next_request(token, crate::models::NextRequestState::Accepted);
+    }
+
+    /// 直接寫入最終狀態，不受載入失敗時清除要求的影響。
+    pub(crate) fn record_final_next_request(&self, token: u64, state: crate::models::NextRequestState) {
+        let _submission = self.submission.lock().unwrap();
+        self.record_next_request(token, state);
+    }
+
     pub fn finish_next_request(&self, generation: u64, token: u64, state: crate::models::NextRequestState) {
         let _submission = self.submission.lock().unwrap();
         
@@ -2888,8 +3348,8 @@ impl Drop for NextCoordinator {
 
 /// 測試一般預載入口。
 #[cfg(test)]
-fn prepare_track(path: &str, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool) -> Result<PreparedTrack, String> {
-    prepare_track_with_pcm_limit(path, song_id, seq, token, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, silence_removal, crate::player::PCM_MAX_BYTES)
+fn prepare_track(path: &str, cue: CuePlaybackInfo, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool) -> Result<PreparedTrack, String> {
+    prepare_track_with_pcm_limit(path, cue, song_id, seq, token, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, silence_removal, crate::player::PCM_MAX_BYTES)
 }
 
 struct BufferedTrackFormat {
@@ -2912,11 +3372,14 @@ fn prepare_buffered_sym_track(
     silence_removal: bool,
     cancelled: Option<&Arc<AtomicBool>>,
     reserved_slot: Option<Arc<crate::player::PcmCaptureSlot>>,
+    cue: CuePlaybackInfo,
 ) -> Result<PreparedTrack, String> {
+    // 與直接載入共用分軌時長換算：串流保存的是整檔時長，不能直接當成分軌長度。
+    let duration_ms = crate::player::playback_duration_ms(&cue, stream.duration_ms().unwrap_or(0));
     let mut format = BufferedTrackFormat {
         rate: stream.sample_rate(),
         channels: stream.channels(),
-        duration_ms: stream.duration_ms().unwrap_or(0),
+        duration_ms,
         decoder: "stream",
         leading_frames: 0,
     };
@@ -2925,7 +3388,7 @@ fn prepare_buffered_sym_track(
     )?;
     let source = source.ok_or_else(|| "下一首串流沒有音訊樣本".to_string())?;
     format.leading_frames = leading;
-    Ok(stage_buffered_track(path, seq, token, song_id, gain, format, source))
+    Ok(stage_buffered_track(path, seq, token, song_id, gain, format, source, cue))
 }
 
 fn stage_buffered_track(
@@ -2936,11 +3399,12 @@ fn stage_buffered_track(
     gain: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
     format: BufferedTrackFormat,
     source: crate::prefetch_stream::PreparedStream,
+    cue: CuePlaybackInfo,
 ) -> PreparedTrack {
     let BufferedTrackFormat { rate, channels, duration_ms, decoder, leading_frames } = format;
     let empty = Arc::new(Vec::new());
     let mut track = PreparedTrack {
-        seq, token, song_id, path, rate, channels, duration_ms,
+        seq, token, song_id, path, rate, channels, duration_ms, cue,
         decoder: decoder.to_string(),
         norm_gain: 1.0,
         replaygain_track_gain: gain.0,
@@ -2974,12 +3438,12 @@ fn prepare_handoff(
 }
 
 #[cfg(test)]
-fn prepare_track_with_pcm_limit(path: &str, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize) -> Result<PreparedTrack, String> {
-    prepare_track_for_request(path, song_id, seq, token, rg_track_gain, rg_track_peak,
+fn prepare_track_with_pcm_limit(path: &str, cue: CuePlaybackInfo, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize) -> Result<PreparedTrack, String> {
+    prepare_track_for_request(path, cue, song_id, seq, token, rg_track_gain, rg_track_peak,
         rg_album_gain, rg_album_peak, silence_removal, pcm_limit, None, None)
 }
 
-fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize, cancelled: Option<&Arc<AtomicBool>>, reserved_slot: Option<Arc<crate::player::PcmCaptureSlot>>) -> Result<PreparedTrack, String> {
+fn prepare_track_for_request(path: &str, cue: CuePlaybackInfo, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize, cancelled: Option<&Arc<AtomicBool>>, reserved_slot: Option<Arc<crate::player::PcmCaptureSlot>>) -> Result<PreparedTrack, String> {
     if let Some(slot) = &reserved_slot {
         slot.begin_native_preparation(Instant::now());
     }
@@ -2987,17 +3451,23 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
         return Err("待播準備已撤銷".to_string());
     }
 
+    // CUE 分軌一律不裁靜音，避免來源游標與分界錯位；一般歌曲沿用原設定。
+    let is_cue = cue.is_cue();
+    let effective_silence = crate::player::effective_silence_removal(silence_removal, is_cue);
+    // 虛擬識別只供快照與 seek 重建；開檔、ffprobe／ffmpeg 一律用 DB 的實體路徑。
+    let source_path = cue.physical_path(path);
+    let absolute_ms = cue.absolute_position_ms(0);
+    let path_buf = std::path::PathBuf::from(source_path);
 
-    let path_buf = std::path::PathBuf::from(path);
-    
     // 使用 handle 持有機制：開啟並驗證檔案，回傳持有的 handle
     let mut file = open_validated_file(&path_buf)?;
-        let final_path = get_final_path_from_handle(&file)?;
-    
-        // 複製 handle 供長檔延後串流使用（若需要）
-        let file_for_stream = file.try_clone().map_err(|e| format!("複製 handle 失敗: {e}"))?;
-    
-        let ext = path_buf
+    let final_path = get_final_path_from_handle(&file)?;
+    let identity_path = if is_cue { path.to_string() } else { final_path.clone() };
+
+    // 複製 handle 供長檔延後串流使用（若需要）
+    let file_for_stream = file.try_clone().map_err(|e| format!("複製 handle 失敗: {e}"))?;
+
+    let ext = path_buf
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
@@ -3012,7 +3482,7 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
                     return Err(format!("封包上限預檢失敗：{reason}"));
                 }
                 // 嘗試用 symphonia 開啟（傳入 handle 與原始路徑）
-                match crate::audio_decode::SymStream::open_checked(&mut file, &path_buf, 0) {
+                match crate::audio_decode::SymStream::open_checked(&mut file, &path_buf, absolute_ms) {
                 Ok(mut stream) => {
                     stream.observe_preparation(reserved_slot.as_ref());
                     let duration_ms = stream.duration_ms().unwrap_or(0);
@@ -3020,9 +3490,9 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
 
                     if is_long {
                         prepare_buffered_sym_track(
-                            stream, &mut file, &path_buf, final_path, seq, token, song_id,
+                            stream, &mut file, &path_buf, identity_path.clone(), seq, token, song_id,
                             (rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak),
-                            silence_removal, cancelled, reserved_slot,
+                            effective_silence, cancelled, reserved_slot, cue.clone(),
                         )
                     } else {
                         // 短檔：整首解碼進記憶體，以 PcmCollector 封頂 PCM_MAX_BYTES（400 MB）。
@@ -3036,9 +3506,13 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
                             Ok(()) => {
                                 let mut samples = collector.finish();
                                 let original_frames = samples.len() / usize::from(channels);
-                                let duration_ms = (original_frames as u64 * 1000 / u64::from(sample_rate)) as i64;
+                                let decoded_ms = (original_frames as u64 * 1000 / u64::from(sample_rate)) as i64;
+                                // 解碼從 absolute_ms 開始，decoded_ms 只是「起點至檔尾」；
+                                // 補回起點後再走與直接載入相同的分軌換算，避免交接後時過長。
+                                let source_duration_ms = decoded_ms.saturating_add(absolute_ms);
+                                let duration_ms = crate::player::playback_duration_ms(&cue, source_duration_ms);
                                 let (leading_silence, trailing_silence) =
-                                    crate::player::trim_silence(&mut samples, channels, silence_removal);
+                                    crate::player::trim_silence(&mut samples, channels, effective_silence);
                                 let peak = samples.iter().map(|s| s.abs()).fold(0f32, f32::max);
                                 let norm_gain = if peak > 0.0001 { (0.89 / peak).clamp(0.05, 6.0) } else { 1.0 };
 
@@ -3046,7 +3520,8 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
                                     seq,
                                     token,
                                     song_id,
-                                    path: final_path,
+                                    path: identity_path.clone(),
+                                    cue: cue.clone(),
                                     decoder: "symphonia".to_string(),
                                     rate: sample_rate,
                                     channels,
@@ -3070,12 +3545,12 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
                                     return Err(crate::player::SymPcmError::Cancelled.to_string());
                                 }
                                 let mut file_for_stream = file_for_stream;
-                                let restarted = crate::audio_decode::SymStream::open_checked(&mut file_for_stream, &path_buf, 0)
+                                let restarted = crate::audio_decode::SymStream::open_checked(&mut file_for_stream, &path_buf, absolute_ms)
                                     .map_err(|error| error.to_string())?;
                                 prepare_buffered_sym_track(
-                                    restarted, &mut file_for_stream, &path_buf, final_path, seq, token, song_id,
+                                    restarted, &mut file_for_stream, &path_buf, identity_path, seq, token, song_id,
                                     (rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak),
-                                    silence_removal, cancelled, reserved_slot,
+                                    effective_silence, cancelled, reserved_slot, cue,
                                 )
                             }
                             Err(error) => return Err(error.to_string()),
@@ -3087,13 +3562,13 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
                         return Err(error.to_string());
                     }
                     drop(file_for_stream);
-                    prepare_with_ffmpeg(&final_path, song_id, &ext, seq, token, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, silence_removal, pcm_limit, cancelled, reserved_slot)
+                    prepare_with_ffmpeg(&final_path, identity_path, absolute_ms, cue, song_id, &ext, seq, token, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, effective_silence, pcm_limit, cancelled, reserved_slot, file.try_clone().map_err(|e| format!("複製 handle 失敗: {e}"))?)
                 }
             }
         }
         Some(crate::scanner::Backend::Ffmpeg) => {
-            // ffmpeg 路徑：傳遞 final_path
-            prepare_with_ffmpeg(&final_path, song_id, &ext, seq, token, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, silence_removal, pcm_limit, cancelled, reserved_slot)
+            // ffmpeg 路徑：子程序用 final_path，快照／seek 用 identity_path。
+            prepare_with_ffmpeg(&final_path, identity_path, absolute_ms, cue, song_id, &ext, seq, token, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, effective_silence, pcm_limit, cancelled, reserved_slot, file.try_clone().map_err(|e| format!("複製 handle 失敗: {e}"))?)
         }
         None => {
             Err(format!("這個格式尚未支援: {}", ext))
@@ -3101,7 +3576,7 @@ fn prepare_track_for_request(path: &str, song_id: i64, seq: u64, token: u64, rg_
     }
 }
 
-fn prepare_with_ffmpeg(path: &str, song_id: i64, _ext: &str, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize, cancelled: Option<&Arc<AtomicBool>>, reserved_slot: Option<Arc<crate::player::PcmCaptureSlot>>) -> Result<PreparedTrack, String> {
+fn prepare_with_ffmpeg(path: &str, identity_path: String, source_start_ms: i64, cue: CuePlaybackInfo, song_id: i64, _ext: &str, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize, cancelled: Option<&Arc<AtomicBool>>, reserved_slot: Option<Arc<crate::player::PcmCaptureSlot>>, source_handle: std::fs::File) -> Result<PreparedTrack, String> {
     if let Some(slot) = &reserved_slot {
         slot.end_native_preparation();
     }
@@ -3109,7 +3584,7 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, _ext: &str, seq: u64, token: u6
         .map(|(p, _, _)| p)
         .ok_or("找不到 ffprobe")?;
     // SE6：ffprobe 64 KB / 10 秒上限
-    let value = crate::audio_decode::ffprobe_playback_json_for_request(&ffprobe_path, path, cancelled)?;
+    let value = crate::audio_decode::ffprobe_playback_json_for_request_with_handle(&ffprobe_path, path, cancelled, source_handle.try_clone().map_err(|e| e.to_string())?)?;
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err("待播準備已撤銷".to_string());
     }
@@ -3120,16 +3595,18 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, _ext: &str, seq: u64, token: u6
     let sample_rate = audio_stream["sample_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
     let channels = audio_stream["channels"].as_u64().unwrap_or(0) as u16;
     let duration = value["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok());
-    let duration_ms = duration.map(|d| (d * 1000.0) as i64).unwrap_or(0);
+    let source_duration_ms = duration.map(|d| (d * 1000.0) as i64).unwrap_or(0);
+    // 與直接載入一致：預載也必須以分軌長度對外顯示，不可整檔或起點至檔尾。
+    let duration_ms = crate::player::playback_duration_ms(&cue, source_duration_ms);
 
-    let is_long = duration_ms > 15 * 60 * 1000 || duration_ms == 0;
+    let is_long = source_duration_ms > 15 * 60 * 1000 || source_duration_ms == 0;
 
     let ffmpeg_path = crate::tools::locate("ffmpeg.exe").map(|(p, _, _)| p).ok_or("找不到 ffmpeg")?;
     let memory = if is_long {
         None
     } else {
         match crate::player::collect_ffmpeg_pcm_with_slot(
-            &ffmpeg_path, path, sample_rate, channels, 0, silence_removal, pcm_limit, cancelled, reserved_slot.clone(),
+            &ffmpeg_path, path, sample_rate, channels, source_start_ms, silence_removal, pcm_limit, cancelled, reserved_slot.clone(), Some(source_handle.try_clone().map_err(|e| e.to_string())?),
         ) {
             Ok(pcm) => Some(pcm),
             Err(crate::player::FfmpegPcmError::BudgetExceeded) => None,
@@ -3150,7 +3627,7 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, _ext: &str, seq: u64, token: u6
             return Err("FFmpeg 音訊格式資訊無效".to_string());
         }
         let (source, leading_frames) = crate::player::buffer_ffmpeg_stream_with_slot(
-            &ffmpeg_path, path, rate, stream_channels, 0, silence_removal, BLOCK_FRAMES, cancelled, reserved_slot,
+            &ffmpeg_path, path, rate, stream_channels, source_start_ms, silence_removal, BLOCK_FRAMES, cancelled, reserved_slot,
         )?;
         let source = source.ok_or_else(|| "下一首 FFmpeg 串流沒有音訊樣本".to_string())?;
         let format = BufferedTrackFormat {
@@ -3161,9 +3638,9 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, _ext: &str, seq: u64, token: u6
             leading_frames,
         };
         Ok(stage_buffered_track(
-            path.to_string(), seq, token, song_id,
+            identity_path, seq, token, song_id,
             (rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak),
-            format, source,
+            format, source, cue,
         ))
     } else {
         let (samples, leading_silence, trailing_silence) = memory.expect("checked PCM result");
@@ -3174,7 +3651,8 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, _ext: &str, seq: u64, token: u6
                     seq,
                     token,
                     song_id,
-                    path: path.to_string(),
+                    path: identity_path,
+                    cue,
                     decoder: "ffmpeg".to_string(),
                     rate: sample_rate,
                     channels,
@@ -3332,6 +3810,8 @@ mod tests {
             decoder: "pcm".to_string(),
             position_ms: 0,
             gen: core.stream_gen(),
+            cue: CuePlaybackInfo::default(),
+            source_start_ms: 0,
         };
 
         assert!(core.deliver_stream_result_for_request(gen, Box::new([0.25_f32, 0.5].into_iter()), meta.clone()));
@@ -3365,6 +3845,8 @@ mod tests {
             decoder: "wav".to_string(),
             position_ms: 0,
             gen: source_gen,
+            cue: CuePlaybackInfo::default(),
+            source_start_ms: 0,
         };
 
         assert!(!core.deliver_stream_result_for_request(generation, Box::new([0.125_f32, -0.25].into_iter()), meta));
@@ -3396,6 +3878,7 @@ mod tests {
             seq,
             native_frame_pos: 0,
             path: "test".into(),
+            cue: CuePlaybackInfo::default(),
             decoder: "synth".into(),
             leading_silence_samples: 0,
             trailing_silence_samples: 0,
@@ -3410,6 +3893,7 @@ mod tests {
             token,
             song_id,
             path: "test".into(),
+            cue: CuePlaybackInfo::default(),
             decoder: "symphonia".into(),
             rate,
             channels: ch,
@@ -3907,6 +4391,7 @@ mod tests {
                             token: 20,
                             song_id: 2,
                             path: "test".into(),
+                            cue: CuePlaybackInfo::default(),
                             decoder: "symphonia".into(),
                             rate: 48000,
                             channels: 2,
@@ -4111,6 +4596,8 @@ mod tests {
             decoder: "stream".into(),
             position_ms: 0,
             gen: 5,
+            cue: CuePlaybackInfo::default(),
+            source_start_ms: 0,
         };
         let source: Box<dyn Iterator<Item = f32> + Send> =
             Box::new(std::iter::repeat(0.5f32).take(100));
@@ -4183,7 +4670,7 @@ mod tests {
         std::fs::write(&path, b"RIFF....").unwrap();
 
         let path_str = path.to_string_lossy().to_string();
-        let result = prepare_track(&path_str, 1, 1, 10, None, None, None, None, false);
+        let result = prepare_track(&path_str, CuePlaybackInfo::default(), 1, 1, 10, None, None, None, None, false);
 
         assert!(result.is_err(), "預檢失敗應直接回傳 Err，實際：{result:?}");
         let err = result.unwrap_err();
@@ -4203,7 +4690,7 @@ mod tests {
         let path = write_temp_wav(&dir);
         let path_str = path.to_string_lossy().to_string();
 
-        let result = prepare_track(&path_str, 1, 1, 10, None, None, None, None, false);
+        let result = prepare_track(&path_str, CuePlaybackInfo::default(), 1, 1, 10, None, None, None, None, false);
         assert!(result.is_ok(), "一般 WAV 應在 400 MB 上限內整首解碼進記憶體，實際：{result:?}");
         let track = result.unwrap();
 
@@ -4249,7 +4736,7 @@ mod tests {
         }
         std::fs::write(&path, wav).unwrap();
 
-        let track = prepare_track(path.to_str().unwrap(), 1, 2, 3, None, None, None, None, true).unwrap();
+        let track = prepare_track(path.to_str().unwrap(), CuePlaybackInfo::default(), 1, 2, 3, None, None, None, None, true).unwrap();
         assert_eq!(track.duration_ms, 100);
         assert_eq!(track.leading_silence_samples, 441);
         assert_eq!(track.trailing_silence_samples, 882);
@@ -4264,7 +4751,7 @@ mod tests {
     fn test_short_wav_pcm_budget_prepares_buffered_stream() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_temp_wav(&dir);
-        let track = prepare_track_with_pcm_limit(path.to_str().unwrap(), 1, 2, 3, Some(-3.0), Some(0.9), Some(-2.0), Some(0.8), false, 4usize).unwrap();
+        let track = prepare_track_with_pcm_limit(path.to_str().unwrap(), CuePlaybackInfo::default(), 1, 2, 3, Some(-3.0), Some(0.9), Some(-2.0), Some(0.8), false, 4usize).unwrap();
         assert_eq!(track.song_id, 1);
         assert_eq!(track.seq, 2);
         assert_eq!(track.token, 3);
@@ -4294,7 +4781,7 @@ mod tests {
     #[test]
     fn test_buffered_wav_handoff_outputs_exact_gap_and_audible_next_track() {
         assert_buffered_wav_handoff("stream", |path| {
-            prepare_track_with_pcm_limit(path, 2, 2, 20, None, None, None, None, false, 4)
+            prepare_track_with_pcm_limit(path, CuePlaybackInfo::default(), 2, 2, 20, None, None, None, None, false, 4)
         });
     }
 
@@ -4302,7 +4789,7 @@ mod tests {
     #[ignore = "requires ffprobe and ffmpeg"]
     fn test_ffmpeg_buffered_wav_handoff_after_pcm_overflow() {
         assert_buffered_wav_handoff("ffmpeg-stream", |path| {
-            prepare_with_ffmpeg(path, 2, "wav", 2, 20, None, None, None, None, false, 4, None, None)
+            prepare_with_ffmpeg(path, path.to_string(), 0, CuePlaybackInfo::default(), 2, "wav", 2, 20, None, None, None, None, false, 4, None, None, std::fs::File::open(path).unwrap())
         });
     }
 
@@ -4760,6 +5247,7 @@ mod tests {
             seq,
             native_frame_pos: 0,
             path: "test".into(),
+            cue: CuePlaybackInfo::default(),
             decoder: "synth".into(),
             leading_silence_samples: 0,
             trailing_silence_samples: 0,
@@ -4775,6 +5263,7 @@ mod tests {
             token,
             song_id,
             path: "test".into(),
+            cue: CuePlaybackInfo::default(),
             decoder: "symphonia".into(),
             rate,
             channels: 2,
@@ -4960,5 +5449,899 @@ mod tests {
             "恢復後應續用原 gap，不得重啟"
         );
         assert_eq!(core.played_out_frames(), played_at_transition, "gap 期間不得推進舊進度");
+    }
+
+    // =========================================================================
+    // CUE 終點、相鄰延續與 SetNext 去重（純記憶體測試，不依賴裝置或 ffmpeg）
+    // =========================================================================
+
+    fn cue_identity_for(file_path: &str, token: u64, start_ms: i64, end_ms: i64) -> crate::models::CueIdentity {
+        crate::models::CueIdentity {
+            song_id: token as i64,
+            token,
+            seq: token,
+            path: format!("{file_path}#{token}"),
+            duration_ms: (end_ms - start_ms).max(0),
+            cue: CuePlaybackInfo {
+                file_path: Some(file_path.to_string()),
+                cue_path: Some("disc.cue".to_string()),
+                cue_start_ms: start_ms,
+                cue_end_ms: end_ms,
+                track_duration_ms: (end_ms - start_ms).max(0),
+            },
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+        }
+    }
+
+    fn prepared_cue_memory(
+        rate: u32,
+        secs: f32,
+        seq: u64,
+        token: u64,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> PreparedTrack {
+        let mut track = prepared_memory(rate, 2, secs, seq, token, token as i64);
+        track.path = format!("disc#{token}");
+        track.cue = CuePlaybackInfo {
+            file_path: Some("disc.flac".to_string()),
+            cue_path: Some("disc.cue".to_string()),
+            cue_start_ms: start_ms,
+            cue_end_ms: end_ms,
+            track_duration_ms: (end_ms - start_ms).max(0),
+        };
+        track
+    }
+
+    struct CountingSource {
+        remaining: usize,
+        pulled: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Iterator for CountingSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            self.pulled.fetch_add(1, Ordering::Relaxed);
+            Some(0.25)
+        }
+    }
+
+    /// 建立以外部來源供樣本的 CUE 分軌；path 保留虛擬識別，實體檔放在 cue.file_path。
+    fn cue_stream_core(
+        cue_start_ms: i64,
+        cue_end_ms: i64,
+        sample_rate: u32,
+        source_samples: usize,
+    ) -> (PlaybackCore, Arc<std::sync::atomic::AtomicUsize>) {
+        let core = core_with_eq();
+        core.set_playback_state(PlaybackState::Playing);
+        let mut track = sine_track(
+            sample_rate,
+            2,
+            ((cue_end_ms - cue_start_ms).max(1)) as f32 / 1000.0,
+            1,
+            10,
+            1,
+        );
+        track.cue = CuePlaybackInfo {
+            file_path: Some("disc.flac".to_string()),
+            cue_path: Some("disc.cue".to_string()),
+            cue_start_ms,
+            cue_end_ms,
+            track_duration_ms: (cue_end_ms - cue_start_ms).max(0),
+        };
+        track.path = "disc#3".into();
+        track.duration_ms = (cue_end_ms - cue_start_ms).max(0);
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(track));
+        resampler.set_source_position_ms(cue_start_ms.max(0));
+        core.track_resampler.lock().unwrap().replace(resampler);
+        core.track_chain.lock().unwrap().replace(TrackChain::new());
+        *core.rate_stage.lock().unwrap() =
+            Some(RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE));
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        core.set_stream_source(Some(Box::new(CountingSource {
+            remaining: source_samples,
+            pulled: pulled.clone(),
+        })));
+        (core, pulled)
+    }
+
+    /// 案例 a：1000..2000 ms 分軌在終點交接，且不讀取界外樣本。
+    #[test]
+    fn cue_boundary_hands_off_without_reading_beyond_end() {
+        let rate = 8000u32;
+        let (core, pulled) = cue_stream_core(1000, 2000, rate, 24_000);
+        core.next_coordinator()
+            .slot
+            .lock()
+            .unwrap()
+            .replace(prepared_cue_memory(rate, 0.5, 2, 20, 2000, 2500));
+
+        for _ in 0..300_000 {
+            if core.now_seq() == 2 {
+                break;
+            }
+            if core.next().is_none() {
+                break;
+            }
+        }
+        assert_eq!(core.now_seq(), 2, "到達 cue_end_ms 後應交接並切換身分");
+        assert_eq!(core.now_token(), 20);
+        // 1 秒 @ 8 kHz 雙聲道 = 16000 個交錯樣本；來源雖更長也不得多讀。
+        let pulled = pulled.load(Ordering::Relaxed);
+        assert!(pulled <= 16_000, "不得讀取分軌終點之後的來源樣本：{pulled}");
+        assert!(pulled >= 15_000, "應確實播到分軌終點附近：{pulled}");
+    }
+
+    /// 案例 b：對外進度由來源位置扣掉分軌起點，起播為 0、500 ms 後約 500。
+    #[test]
+    fn cue_relative_position_starts_at_zero_and_follows_source_frames() {
+        let (core, _pulled) = cue_stream_core(1000, 5000, 8000, 400_000);
+        core.set_seek_origin_ms(1000);
+        assert_eq!(crate::models::cue_relative_position_ms(core.source_position_ms(), 1000), 0);
+
+        {
+            let mut guard = core.track_resampler.lock().unwrap();
+            let resampler = guard.as_mut().unwrap();
+            for _ in 0..8000 {
+                let _ = resampler.process(0.1);
+            }
+        }
+        assert_eq!(core.source_position_ms(), 1500);
+        assert_eq!(crate::models::cue_relative_position_ms(core.source_position_ms(), 1000), 500);
+    }
+
+    /// 案例 c：cue_end_ms = 0 時一路播到來源尾端，而不是提前交接。
+    #[test]
+    fn cue_end_zero_plays_until_source_exhausted() {
+        let total_samples = 12_000;
+        let (core, pulled) = cue_stream_core(1000, 0, 8000, total_samples);
+
+        for _ in 0..200_000 {
+            if core.playback_state() == PlaybackState::WaitingForNext {
+                break;
+            }
+            if core.next().is_none() {
+                break;
+            }
+        }
+        assert_eq!(core.playback_state(), PlaybackState::WaitingForNext);
+        assert_eq!(
+            pulled.load(Ordering::Relaxed),
+            total_samples,
+            "cue_end_ms = 0 應播完整段來源"
+        );
+        let source_pos = core.source_position_ms();
+        assert!(
+            (1740..=1760).contains(&source_pos),
+            "來源位置應為起點加實際已播長度：{source_pos}"
+        );
+    }
+
+    /// 案例 d：變速播放只影響輸出速率，終點仍在同一個來源位置觸發。
+    #[test]
+    fn cue_boundary_is_independent_of_playback_speed() {
+        let rate = 8000u32;
+        let (core, pulled) = cue_stream_core(1000, 2000, rate, 24_000);
+        core.dsp_params
+            .lock()
+            .unwrap()
+            .replace(FxParams { speed: 1.5, ..FxParams::default() });
+        core.next_coordinator()
+            .slot
+            .lock()
+            .unwrap()
+            .replace(prepared_cue_memory(rate, 0.5, 2, 20, 2000, 2500));
+
+        for _ in 0..300_000 {
+            if core.now_seq() == 2 {
+                break;
+            }
+            if core.next().is_none() {
+                break;
+            }
+        }
+        assert_eq!(core.now_seq(), 2, "變速不應改變分軌終點判斷");
+        let pulled = pulled.load(Ordering::Relaxed);
+        assert!(pulled <= 16_000, "變速時仍不得讀取界外樣本：{pulled}");
+    }
+
+    fn dc_track(
+        rate: u32,
+        secs: f32,
+        seq: u64,
+        token: u64,
+        song_id: i64,
+        file_path: &str,
+        start_ms: i64,
+        end_ms: i64,
+        l: f32,
+        r: f32,
+    ) -> TrackChainItem {
+        let frames = (rate as f32 * secs) as usize;
+        let mut samples = Vec::with_capacity(frames.saturating_mul(2));
+        for _ in 0..frames {
+            samples.push(l);
+            samples.push(r);
+        }
+        TrackChainItem {
+            samples: Arc::new(samples),
+            sample_rate: rate,
+            channels: 2,
+            duration_ms: (secs * 1000.0) as i64,
+            song_id,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token,
+            seq,
+            native_frame_pos: 0,
+            path: format!("{file_path}#{token}"),
+            cue: CuePlaybackInfo {
+                file_path: Some(file_path.to_string()),
+                cue_path: Some("disc.cue".to_string()),
+                cue_start_ms: start_ms,
+                cue_end_ms: end_ms,
+                track_duration_ms: 0,
+            },
+            decoder: "synth".into(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }
+    }
+
+    fn dc_stream_core(file_path: &str, token: u64, start_ms: i64, end_ms: i64, l: f32, r: f32) -> PlaybackCore {
+        let core = core_with_eq();
+        core.eq_shared.update(|p| p.rg_mode = crate::models::ReplayGainMode::Off);
+        core.set_playback_state(PlaybackState::Playing);
+        let rate = 8000u32;
+        let track = dc_track(rate, 2.0, 1, token, token as i64, file_path, start_ms, end_ms, l, r);
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(track));
+        resampler.set_source_position_ms(start_ms.max(0));
+        core.track_resampler.lock().unwrap().replace(resampler);
+        core.track_chain.lock().unwrap().replace(TrackChain::new());
+        *core.rate_stage.lock().unwrap() =
+            Some(RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE));
+        let frames = (rate as f32 * 2.0) as usize;
+        let mut source = Vec::with_capacity(frames.saturating_mul(2));
+        for _ in 0..frames {
+            source.push(l);
+            source.push(r);
+        }
+        core.set_stream_source(Some(Box::new(source.into_iter())));
+        core.set_current_identity(cue_identity_for(file_path, token, start_ms, end_ms));
+        core
+    }
+
+    fn prepared_dc_memory(
+        file_path: &str,
+        seq: u64,
+        token: u64,
+        start_ms: i64,
+        end_ms: i64,
+        l: f32,
+        r: f32,
+    ) -> PreparedTrack {
+        let track = dc_track(8000, 6.0, seq, token, token as i64, file_path, start_ms, end_ms, l, r);
+        PreparedTrack {
+            seq,
+            token,
+            song_id: token as i64,
+            path: track.path.clone(),
+            cue: track.cue.clone(),
+            decoder: "symphonia".into(),
+            rate: 8000,
+            channels: 2,
+            duration_ms: track.duration_ms,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            data: TrackData::Memory(track.samples),
+            source_slot: None,
+            staged_memory: None,
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+        }
+    }
+
+    fn collect_after_handoff(core: &PlaybackCore, token: u64, extra: usize) -> (Vec<f32>, usize) {
+        let mut samples = Vec::new();
+        let mut handoff_idx = None;
+        for _ in 0..300_000 {
+            let Some(sample) = core.next() else { break };
+            samples.push(sample);
+            if handoff_idx.is_none()
+                && core
+                    .current_identity_snapshot()
+                    .is_some_and(|id| id.token == token)
+            {
+                handoff_idx = Some(samples.len() - 1);
+            }
+            if let Some(idx) = handoff_idx {
+                if samples.len() >= idx + 1 + extra {
+                    break;
+                }
+            }
+        }
+        let idx = handoff_idx.expect("應完成交接並提交新軌身分");
+        (samples, idx)
+    }
+
+    /// 案例 i：不同實體檔仍插入約 gap_ms 長度的靜音。
+    #[test]
+    fn boundary_different_file_cue_track_keeps_gap() {
+        let core = dc_stream_core("disc-a.flac", 10, 1000, 2000, 0.3, -0.3);
+        core.eq_shared.update(|p| p.gap_ms = 100);
+        core.set_next_identity(cue_identity_for("disc-b.flac", 20, 2000, 3000));
+        core.next_coordinator()
+            .slot
+            .lock()
+            .unwrap()
+            .replace(prepared_dc_memory("disc-b.flac", 2, 20, 2000, 3000, 0.6, -0.6));
+
+        let (samples, idx) = collect_after_handoff(&core, 20, 2_000);
+        let mut gap_start = idx;
+        while gap_start > 0 && samples[gap_start - 1] == 0.0 {
+            gap_start -= 1;
+        }
+        let silence = idx - gap_start + 1;
+        assert!(
+            (9_500..=9_700).contains(&silence),
+            "100 ms 停頓應約 9600 個交錯樣本，實際 {silence}"
+        );
+        assert_eq!(
+            samples[idx.saturating_sub(9_000)],
+            0.0,
+            "停頓期間不得過早安裝下一軌"
+        );
+    }
+
+    #[test]
+    fn consumed_commit_keeps_newer_pending() {
+        let core = core_with_eq();
+        core.set_current_identity(cue_identity_for("disc.flac", 10, 1000, 2000));
+        core.set_next_identity(cue_identity_for("disc.flac", 20, 2000, 3000));
+        core.fade_gate.lock().unwrap().gap_decided_for = Some((10, 20));
+
+        // 模擬取出 B 後、提交前又排入較新 C；提交 B 不得清掉 C 的配對。
+        core.set_next_identity(cue_identity_for("disc.flac", 30, 3000, 4000));
+        core.commit_current_identity(
+            cue_identity_for("disc.flac", 20, 2000, 3000),
+            crate::models::IdentityCommitMode::Consumed,
+        );
+
+        let fg = core.fade_gate.lock().unwrap();
+        assert_eq!(fg.current_identity.as_ref().unwrap().token, 20);
+        assert_eq!(fg.next_identity.as_ref().unwrap().token, 30);
+        assert_eq!(fg.gap_decided_for, Some((10, 20)));
+    }
+
+    #[test]
+    fn consumed_commit_clears_matching_pending() {
+        let core = core_with_eq();
+        core.set_next_identity(cue_identity_for("disc.flac", 20, 2000, 3000));
+        core.fade_gate.lock().unwrap().gap_decided_for = Some((10, 20));
+
+        core.commit_current_identity(
+            cue_identity_for("disc.flac", 20, 2000, 3000),
+            crate::models::IdentityCommitMode::Consumed,
+        );
+
+        let fg = core.fade_gate.lock().unwrap();
+        assert_eq!(fg.current_identity.as_ref().unwrap().token, 20);
+        assert!(fg.next_identity.is_none());
+        assert!(fg.gap_decided_for.is_none());
+    }
+
+    #[test]
+    fn cancel_commit_clears_unconditionally() {
+        let core = core_with_eq();
+        core.set_current_identity(cue_identity_for("disc.flac", 10, 1000, 2000));
+        core.set_next_identity(cue_identity_for("disc.flac", 30, 3000, 4000));
+        core.fade_gate.lock().unwrap().gap_decided_for = Some((10, 30));
+
+        core.commit_current_identity(
+            cue_identity_for("other.flac", 99, 0, 0),
+            crate::models::IdentityCommitMode::Cancel,
+        );
+
+        let fg = core.fade_gate.lock().unwrap();
+        assert_eq!(fg.current_identity.as_ref().unwrap().song_id, 99);
+        assert!(fg.next_identity.is_none());
+        assert!(fg.gap_decided_for.is_none());
+    }
+
+    #[test]
+    fn consumed_commit_drops_same_identity_from_slot() {
+        let core = core_with_eq();
+        core.next_coordinator()
+            .slot
+            .lock()
+            .unwrap()
+            .replace(prepared_memory(48_000, 2, 0.01, 2, 20, 20));
+        core.set_next_identity(cue_identity_for("disc.flac", 30, 3000, 4000));
+
+        core.commit_current_identity(
+            cue_identity_for("disc.flac", 20, 2000, 3000),
+            crate::models::IdentityCommitMode::Consumed,
+        );
+        assert!(core.next_coordinator().peek_next().is_none());
+
+        core.next_coordinator()
+            .slot
+            .lock()
+            .unwrap()
+            .replace(prepared_memory(48_000, 2, 0.01, 3, 30, 30));
+        core.commit_current_identity(
+            cue_identity_for("disc.flac", 20, 2000, 3000),
+            crate::models::IdentityCommitMode::Consumed,
+        );
+        assert_eq!(core.next_coordinator().peek_next().unwrap().token, 30);
+    }
+
+    #[test]
+    fn poll_completion_drops_result_matching_current() {
+        let core = core_with_eq();
+        core.set_current_identity(cue_identity_for("disc.flac", 20, 2000, 3000));
+        let coord = core.next_coordinator();
+
+        let same = prepared_memory(48_000, 2, 0.01, 2, 20, 20);
+        assert!(!coord.accept_completion(&same, &core.fade_gate));
+        assert!(coord.peek_next().is_none());
+
+        let other = prepared_memory(48_000, 2, 0.01, 3, 30, 30);
+        assert!(coord.accept_completion(&other, &core.fade_gate));
+        assert_eq!(coord.peek_next().unwrap().token, 30);
+    }
+
+    #[test]
+    fn set_next_adjacent_does_not_preload() {
+        let core = core_with_eq();
+        core.set_current_identity(cue_identity_for("disc.flac", 10, 1000, 2000));
+
+        let adjacent = cue_identity_for("disc.flac", 20, 2000, 3000);
+        let adjacent_seq = adjacent.seq;
+        let outcome = core.register_next(adjacent.token, adjacent.song_id, || (adjacent_seq, adjacent));
+        assert_eq!(outcome.registration, crate::models::NextRegistration::AdjacentNoPreload);
+        assert_eq!(outcome.seq, adjacent_seq);
+        assert_eq!(
+            core.fade_gate.lock().unwrap().next_identity.as_ref().unwrap().token,
+            20
+        );
+
+        let other_file = cue_identity_for("disc-b.flac", 30, 2000, 3000);
+        let other_seq = other_file.seq;
+        let outcome = core.register_next(other_file.token, other_file.song_id, || (other_seq, other_file));
+        assert_eq!(outcome.registration, crate::models::NextRegistration::Preload);
+
+        let seq_calls = std::cell::Cell::new(0usize);
+        let outcome = core.register_next(10, 10, || {
+            seq_calls.set(seq_calls.get() + 1);
+            (99, cue_identity_for("disc.flac", 10, 1000, 2000))
+        });
+        assert_eq!(outcome.registration, crate::models::NextRegistration::Ignored);
+        assert_eq!(outcome.seq, 0);
+        assert_eq!(seq_calls.get(), 0, "同身分忽略不得呼叫取號 callback");
+        assert_eq!(
+            core.fade_gate.lock().unwrap().next_identity.as_ref().unwrap().token,
+            30
+        );
+    }
+
+    /// 相鄰候選晚到：只回傳 clone，WaitingForNext 且槽內無項目時才可見。
+    #[test]
+    fn late_adjacent_load_is_visible_only_when_waiting_without_slot_item() {
+        let core = core_with_eq();
+        core.set_current_identity(cue_identity_for("disc.flac", 10, 1000, 2000));
+        let outcome = core.register_next(20, 20, || {
+            (20, cue_identity_for("disc.flac", 20, 2000, 3000))
+        });
+        assert_eq!(outcome.registration, crate::models::NextRegistration::AdjacentNoPreload);
+
+        core.set_playback_state(PlaybackState::Playing);
+        assert!(core.take_late_adjacent_load().is_none());
+
+        core.set_playback_state(PlaybackState::WaitingForNext);
+        let loaded = core.take_late_adjacent_load().expect("晚到相鄰待播應可見");
+        assert_eq!(loaded.token, 20);
+        assert_eq!(loaded.cue.file_path.as_deref(), Some("disc.flac"));
+        assert_eq!(loaded.duration_ms, 1000);
+        assert!(core.take_late_adjacent_load().is_some(), "只回傳 clone，不清身分");
+
+        core.next_coordinator()
+            .slot
+            .lock()
+            .unwrap()
+            .replace(prepared_cue_memory(8000, 0.5, 2, 20, 2000, 2500));
+        assert!(core.take_late_adjacent_load().is_none());
+
+        core.next_coordinator().slot.lock().unwrap().take();
+        core.set_next_identity(cue_identity_for("disc.flac", 30, 3000, 4000));
+        assert!(core.take_late_adjacent_load().is_none());
+    }
+
+    const CONTINUE_RATE: u32 = 44_100;
+    const CONTINUE_SPLIT_MS: i64 = 1_237;
+    const CONTINUE_END_MS: i64 = 2_500;
+    const CONTINUE_SAMPLES: usize = 200_000;
+
+    /// 逐樣本可區分的原生訊號；左右聲道內容不同且非 DC，分界不對齊 rubato 區塊。
+    fn continuation_signal() -> Vec<f32> {
+        let frames = (CONTINUE_RATE as f64 * CONTINUE_END_MS as f64 / 1000.0) as usize;
+        let mut out = Vec::with_capacity(frames.saturating_mul(2));
+        for frame in 0..frames {
+            let t = frame as f64 / CONTINUE_RATE as f64;
+            let tau = std::f64::consts::PI * 2.0;
+            out.push(
+                (0.21 * (tau * 220.0 * t).sin() + 0.07 * (tau * 55.0 * t).sin()) as f32,
+            );
+            out.push(
+                (0.19 * (tau * 330.0 * t + 0.6).sin() - 0.05 * (tau * 77.0 * t).sin()) as f32,
+            );
+        }
+        out
+    }
+
+    fn continuation_identity(
+        file_path: &str,
+        seq: u64,
+        token: u64,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> crate::models::CueIdentity {
+        let mut identity = cue_identity_for(file_path, token, start_ms, end_ms);
+        identity.seq = seq;
+        identity.song_id = token as i64;
+        identity
+    }
+
+    fn continuation_track(
+        samples: &[f32],
+        cue_end_ms: i64,
+        seq: u64,
+        token: u64,
+        song_id: i64,
+        file_path: &str,
+    ) -> TrackChainItem {
+        let duration_ms = (samples.len() / 2) as i64 * 1000 / CONTINUE_RATE as i64;
+        TrackChainItem {
+            samples: Arc::new(samples.to_vec()),
+            sample_rate: CONTINUE_RATE,
+            channels: 2,
+            duration_ms,
+            song_id,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token,
+            seq,
+            native_frame_pos: 0,
+            path: format!("{file_path}#{token}"),
+            cue: CuePlaybackInfo {
+                file_path: Some(file_path.to_string()),
+                cue_path: Some("disc.cue".to_string()),
+                cue_start_ms: 0,
+                cue_end_ms,
+                track_duration_ms: if cue_end_ms > 0 { cue_end_ms } else { duration_ms },
+            },
+            decoder: "synth".into(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }
+    }
+
+    fn continuation_memory_core(samples: &[f32], cue_end_ms: i64) -> PlaybackCore {
+        let core = core_with_eq();
+        core.eq_shared.update(|p| p.rg_mode = crate::models::ReplayGainMode::Off);
+        core.set_playback_state(PlaybackState::Playing);
+        let item = continuation_track(samples, cue_end_ms, 1, 10, 10, "disc.flac");
+        let mut chain = TrackChain::new();
+        chain.append(item.clone());
+        chain.set_coordinator(core.next_coordinator());
+        core.track_chain.lock().unwrap().replace(chain);
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(item));
+        core.track_resampler.lock().unwrap().replace(resampler);
+        *core.rate_stage.lock().unwrap() =
+            Some(RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE));
+        core.set_now_identity(1, 10);
+        core.set_current_identity(continuation_identity("disc.flac", 1, 10, 0, cue_end_ms));
+        core.set_stream_song_id(10);
+        core.set_stream_duration_ms(CONTINUE_END_MS);
+        core
+    }
+
+    struct CountingSignal {
+        inner: std::vec::IntoIter<f32>,
+        pulls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Iterator for CountingSignal {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            let sample = self.inner.next()?;
+            self.pulls.fetch_add(1, Ordering::Relaxed);
+            Some(sample)
+        }
+    }
+
+    fn continuation_stream_core(
+        samples: &[f32],
+        cue_end_ms: i64,
+        pulls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> PlaybackCore {
+        let core = continuation_memory_core(samples, cue_end_ms);
+        core.track_chain.lock().unwrap().replace(TrackChain::new());
+        core.set_stream_source(Some(Box::new(CountingSignal {
+            inner: samples.to_vec().into_iter(),
+            pulls,
+        })));
+        core
+    }
+
+    fn collect_continuation(core: &PlaybackCore, n: usize, target_token: u64) -> (Vec<f32>, Option<i64>) {
+        let mut out = Vec::with_capacity(n);
+        let mut source_pos_at_handoff = None;
+        for _ in 0..n {
+            let Some(sample) = core.next() else { break };
+            out.push(sample);
+            if source_pos_at_handoff.is_none()
+                && core
+                    .current_identity_snapshot()
+                    .is_some_and(|id| id.token == target_token)
+            {
+                source_pos_at_handoff = Some(core.source_position_ms());
+            }
+        }
+        (out, source_pos_at_handoff)
+    }
+
+    fn assert_samples_match(control: &[f32], continued: &[f32]) {
+        assert_eq!(
+            control.len(),
+            continued.len(),
+            "對照組與延續組輸出長度應相同：{} vs {}",
+            control.len(),
+            continued.len()
+        );
+        for (i, (a, b)) in control.iter().zip(continued.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "第 {i} 個樣本應逐樣本一致：對照 {a}、延續 {b}，差 {}",
+                (a - b).abs()
+            );
+        }
+    }
+
+    fn setup_adjacent_split(core: &PlaybackCore, gap_ms: i64) -> crate::models::CueIdentity {
+        core.eq_shared.update(|p| p.gap_ms = gap_ms);
+        let next = continuation_identity("disc.flac", 2, 20, CONTINUE_SPLIT_MS, CONTINUE_END_MS);
+        core.set_next_identity(next.clone());
+        let generation = core.next_coordinator().record_adjacent_request(next.token);
+        core.fade_gate.lock().unwrap().next_request_generation = Some((generation, next.token));
+        next
+    }
+
+    fn assert_continue_common(
+        core: &PlaybackCore,
+        next: &crate::models::CueIdentity,
+        generation: u64,
+        old_play_seq: u64,
+    ) {
+        assert_eq!(core.now_seq(), next.seq, "交接後 now_seq 應為 B");
+        assert_eq!(core.now_token(), next.token, "交接後 now_token 應為 B");
+        let snapshot = core.current_identity_snapshot().expect("應有目前身分");
+        assert_eq!(snapshot.token, next.token);
+        assert_eq!(snapshot.song_id, next.song_id);
+        assert_eq!(snapshot.seq, next.seq);
+        assert_eq!(core.play_seq(), old_play_seq + 1, "延續交接應配發新 playSeq");
+        assert_eq!(
+            core.next_coordinator().current_generation(),
+            generation,
+            "延續交接不得變動協調器世代"
+        );
+        assert!(core.next_coordinator().peek_next().is_none(), "協調器槽應為空");
+        assert_eq!(core.fade_gate.lock().unwrap().gap_remaining, 0);
+        let receipt = core.next_coordinator().next_request_result().expect("應有 nextRequestResult");
+        assert_eq!(receipt.token, next.token);
+        assert_eq!(receipt.state, crate::models::NextRequestState::Ready);
+    }
+
+    /// 記憶體軌、gap=0：與同一來源一路播到底的輸出逐樣本一致。
+    #[test]
+    fn continue_adjacent_memory_gap0_matches_continuous() {
+        let samples = continuation_signal();
+        let control = continuation_memory_core(&samples, CONTINUE_END_MS);
+        let (control_out, _) = collect_continuation(&control, CONTINUE_SAMPLES, 999);
+
+        let continued = continuation_memory_core(&samples, CONTINUE_SPLIT_MS);
+        let old_play_seq = continued.play_seq();
+        let next = setup_adjacent_split(&continued, 0);
+        // 相鄰請求本身會配發新世代；延續交接不得再變動它。
+        let generation = continued.next_coordinator().current_generation();
+        let (continued_out, pos) = collect_continuation(&continued, CONTINUE_SAMPLES, next.token);
+
+        assert_samples_match(&control_out, &continued_out);
+        assert_continue_common(&continued, &next, generation, old_play_seq);
+        let pos = pos.expect("應完成延續交接");
+        assert!(
+            (0..60).contains(&(pos - CONTINUE_SPLIT_MS)),
+            "進度應從分界附近起算：來源位置 {pos}、分界 {CONTINUE_SPLIT_MS}"
+        );
+    }
+
+    /// 記憶體軌、gap=100：仍應無縫，不因停頓設定插入靜音。
+    #[test]
+    fn continue_adjacent_memory_gap100_matches_continuous() {
+        let samples = continuation_signal();
+        let control = continuation_memory_core(&samples, CONTINUE_END_MS);
+        let (control_out, _) = collect_continuation(&control, CONTINUE_SAMPLES, 999);
+
+        let continued = continuation_memory_core(&samples, CONTINUE_SPLIT_MS);
+        let old_play_seq = continued.play_seq();
+        let next = setup_adjacent_split(&continued, 100);
+        // 相鄰請求本身會配發新世代；延續交接不得再變動它。
+        let generation = continued.next_coordinator().current_generation();
+        let (continued_out, pos) = collect_continuation(&continued, CONTINUE_SAMPLES, next.token);
+
+        assert_samples_match(&control_out, &continued_out);
+        assert_continue_common(&continued, &next, generation, old_play_seq);
+        let pos = pos.expect("應完成延續交接");
+        assert!(
+            (0..60).contains(&(pos - CONTINUE_SPLIT_MS)),
+            "gap=100 也不得插入停頓，進度應從分界附近起算：{pos}"
+        );
+    }
+
+    /// 串流軌：來源迭代器只建立一次，交接後對外身分為 B 且非零。
+    #[test]
+    fn continue_adjacent_stream_matches_continuous() {
+        let samples = continuation_signal();
+        let control_pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let control = continuation_stream_core(&samples, CONTINUE_END_MS, control_pulls);
+        let (control_out, _) = collect_continuation(&control, CONTINUE_SAMPLES, 999);
+
+        let continued_pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let continued = continuation_stream_core(&samples, CONTINUE_SPLIT_MS, continued_pulls.clone());
+        let old_play_seq = continued.play_seq();
+        let next = setup_adjacent_split(&continued, 100);
+        // 相鄰請求本身會配發新世代；延續交接不得再變動它。
+        let generation = continued.next_coordinator().current_generation();
+        let (continued_out, pos) = collect_continuation(&continued, CONTINUE_SAMPLES, next.token);
+
+        assert_samples_match(&control_out, &continued_out);
+        assert_continue_common(&continued, &next, generation, old_play_seq);
+        let pos = pos.expect("應完成延續交接");
+        assert!(
+            (0..60).contains(&(pos - CONTINUE_SPLIT_MS)),
+            "串流交接後進度應從分界附近起算：{pos}"
+        );
+        assert_eq!(continued.stream_song_id(), next.song_id, "串流軌交接後歌曲 ID 應為 B");
+        assert!(continued.stream_song_id() != 0);
+        assert_eq!(continued.stream_duration_ms(), next.duration_ms);
+        let pulls = continued_pulls.load(Ordering::Relaxed);
+        assert!(
+            pulls > CONTINUE_SPLIT_MS as usize * CONTINUE_RATE as usize / 1000 * 2,
+            "交接後應繼續從同一迭代器拉取，不得在分界停止：{pulls}"
+        );
+    }
+
+    /// 交接後 seek／快照依據必須指向新軌，實體檔路徑不變。
+    #[test]
+    fn continue_adjacent_then_snapshot_points_to_new_track() {
+        let samples = continuation_signal();
+        let core = continuation_memory_core(&samples, CONTINUE_SPLIT_MS);
+        let next = setup_adjacent_split(&core, 0);
+        let (_, pos) = collect_continuation(&core, CONTINUE_SAMPLES, next.token);
+        pos.expect("應完成延續交接");
+
+        let meta = core.current_track_meta().expect("應有目前軌");
+        assert_eq!(meta.path, next.path);
+        assert_eq!(meta.cue.cue_start_ms, CONTINUE_SPLIT_MS);
+        assert_eq!(meta.cue.cue_end_ms, CONTINUE_END_MS);
+        assert_eq!(meta.cue.file_path.as_deref(), Some("disc.flac"), "實體檔路徑不得改變");
+        assert_eq!(meta.song_id, next.song_id);
+    }
+
+    /// 非相鄰預載交接：起點非零時，時長用分軌長度，進度基準用來源絕對起點。
+    #[test]
+    fn non_adjacent_preload_handoff_snapshot_uses_track_duration_and_relative_position() {
+        let core = dc_stream_core("disc.flac", 10, 1000, 2000, 0.3, -0.3);
+        let next = cue_identity_for("disc.flac", 20, 5000, 6000);
+        core.set_next_identity(next.clone());
+        let mut prepared = prepared_dc_memory("disc.flac", 2, 20, 5000, 6000, 0.6, -0.6);
+        // 與預載路徑相同的分軌換算：6 秒「起點至檔尾」只對應 1 秒分軌。
+        prepared.duration_ms = crate::player::playback_duration_ms(&prepared.cue, 6_000);
+        assert_eq!(prepared.duration_ms, 1_000);
+        core.next_coordinator().slot.lock().unwrap().replace(prepared);
+
+        let (_, idx) = collect_after_handoff(&core, 20, 2_000);
+        assert!(idx > 0, "應完成預載交接");
+        let snapshot = core.current_identity_snapshot().expect("應有目前身分快照");
+        assert_eq!(snapshot.token, 20);
+        assert_eq!(snapshot.duration_ms, 1_000, "快照時長應為分軌長度，不是起點至檔尾");
+        assert_eq!(core.stream_duration_ms(), 1_000);
+        assert_eq!(core.seek_origin_ms(), 5_000, "seek 基準須包含 CUE 起點");
+        let relative = crate::models::cue_relative_position_ms(core.seek_origin_ms() as i64, snapshot.cue.cue_start_ms);
+        assert_eq!(relative, 0, "交接瞬間曲內進度不得停在非零或整首為零");
+        let advanced = core.seek_origin_ms() as i64
+            + core.played_out_frames() as i64 * 1000 / (INTERNAL_SAMPLE_RATE as i64 * INTERNAL_CHANNELS as i64)
+            - snapshot.cue.cue_start_ms;
+        assert!(advanced > 0, "交接後進度應隨輸出推进：{advanced}");
+    }
+
+    /// 延續交接在身分提交後、完整發布前，對外快照必須被暫停，不得出現混合身分。
+    #[test]
+    fn continue_adjacent_publication_hides_intermediate_identity() {
+        let samples = continuation_signal();
+        let core = Arc::new(continuation_memory_core(&samples, CONTINUE_SPLIT_MS));
+        let weak = Arc::downgrade(&core);
+        let probe_fired = Arc::new(AtomicBool::new(false));
+        let saw_snapshot = Arc::new(AtomicBool::new(false));
+        let fired = probe_fired.clone();
+        let saw = saw_snapshot.clone();
+        core.set_handoff_guard_probe(Box::new(move || {
+            fired.store(true, Ordering::Release);
+            if let Some(core) = weak.upgrade() {
+                let snapshot = core.read_handoff_snapshot(|| core.current_identity_snapshot());
+                if snapshot.is_some() {
+                    saw.store(true, Ordering::Release);
+                }
+            }
+        }));
+
+        let next = setup_adjacent_split(&core, 0);
+        let (_, pos) = collect_continuation(&core, CONTINUE_SAMPLES, next.token);
+        pos.expect("應完成延續交接");
+
+        assert!(probe_fired.load(Ordering::Acquire), "交接探針應在發布保護期間觸發");
+        assert!(
+            !saw_snapshot.load(Ordering::Acquire),
+            "發布保護期間不得讀到新 song_id 搭配舊 seq/token 的混合快照"
+        );
+        assert_eq!(core.published_identity(), Some((next.song_id, next.seq, next.token)));
+        assert_eq!(core.current_identity_snapshot().unwrap().token, next.token);
+    }
+
+    /// seek／取消會遞增控制世代；舊世代的延續不得再提交身分。
+    #[test]
+    fn continue_adjacent_rejects_stale_generation_after_control_change() {
+        let samples = continuation_signal();
+        let core = continuation_memory_core(&samples, CONTINUE_SPLIT_MS);
+        let next = setup_adjacent_split(&core, 0);
+        let old = core.current_identity_snapshot().unwrap();
+
+        let entry_gen = core.state_gen();
+        core.set_playback_state(PlaybackState::Paused);
+        assert!(!core.try_continue_adjacent(entry_gen), "暫停後的舊延續不得提交");
+        assert_eq!(core.current_identity_snapshot().unwrap().token, old.token);
+        assert_eq!(core.now_token(), old.token);
+
+        core.set_playback_state(PlaybackState::Playing);
+        let entry_gen = core.state_gen();
+        core.abort_handoff();
+        assert!(!core.try_continue_adjacent(entry_gen), "取消後的舊延續不得提交");
+        assert_eq!(core.current_identity_snapshot().unwrap().token, old.token);
+        assert_eq!(core.now_token(), old.token);
+        assert_eq!(core.next_coordinator().next_request_result().unwrap().token, next.token);
     }
 }

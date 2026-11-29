@@ -685,7 +685,7 @@ export default function Shell() {
           return;
         }
         const title = path.split(/[/\\]/).pop() || path;
-        const ghost: Song = { id: 0, path, title, duration_ms: 0, file_mtime: 0, play_count: 0 };
+        const ghost: Song = { id: 0, path, title, duration_ms: 0, file_mtime: 0, play_count: 0, start_ms: 0, end_ms: 0 };
         setOrder([ghost]);
         orderRef.current = [ghost];
         activeRef.current = 0;
@@ -1275,7 +1275,7 @@ export default function Shell() {
         await playSong(found, [found]);
       } else {
         const title = first.split(/[/\\]/).pop() || first;
-        const ghost: Song = { id: 0, path: first, title, duration_ms: 0, file_mtime: 0, play_count: 0 };
+        const ghost: Song = { id: 0, path: first, title, duration_ms: 0, file_mtime: 0, play_count: 0, start_ms: 0, end_ms: 0 };
         setOrder([ghost]);
         orderRef.current = [ghost];
         activeRef.current = 0;

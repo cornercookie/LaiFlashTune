@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use crate::db::{
     add_music_folder, add_song_to_playlist, create_playlist, db_lock, delete_playlist, delete_song,
     get_lyrics, get_song, increment_play_count, init_db, list_music_folders, list_playlist_items,
@@ -7,20 +9,85 @@ use crate::db::{
     add_smart_playlist_rule, list_smart_playlist_rules, delete_smart_playlist_rules, query_smart_playlist_songs,
 };
 use crate::models::{
-    AppConfig, DbState, Lyrics, MusicFolder, NewMusicFolder, NewPlaylist, NewPlaylistItem,
-    NewSong, PlayHistory, Playlist, PlaylistItem, PlaylistOrderUpdate, PlayerCommand, PlayerState,
-    PlayMode, SearchResult, Song, SmartPlaylistRule,
+    AppConfig, CuePlaybackInfo, DbState, Lyrics, MusicFolder, NewMusicFolder, NewPlaylist,
+    NewPlaylistItem, NewSong, PlayHistory, Playlist, PlaylistItem, PlaylistOrderUpdate,
+    PlayerCommand, PlayerState, PlayMode, SearchResult, Song, SmartPlaylistRule,
 };
 use crate::open_with::{log_line, sanitize_log};
 use crate::player::start_player_thread;
 use crate::scanner::scan_music_folders;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 
 // ============================================================================
 // 播放器控制命令（音訊執行緒透過 mpsc 接收，UI 執行緒只發指令）
 // ============================================================================
+
+/// 以最後一個 `#` 切開前端虛擬曲目路徑；實體檔本身含 `#` 時仍可正確切分。
+fn split_virtual_track_path(path: &str) -> Option<(&str, &str)> {
+    path.rsplit_once('#')
+}
+
+/// 虛擬識別的前段必須與 DB 的實體檔路徑一致，避免用虛擬識別直接開檔。
+fn validate_virtual_track_path(path: &str, db_file_path: &str) -> Result<(), String> {
+    let Some((prefix, track_index)) = split_virtual_track_path(path) else {
+        return Err("虛擬曲目路徑缺少分軌編號".to_string());
+    };
+    if track_index.is_empty() {
+        return Err("虛擬曲目路徑的分軌編號不可為空".to_string());
+    }
+    if prefix != db_file_path {
+        return Err("虛擬曲目路徑與資料庫實體檔路徑不一致".to_string());
+    }
+    Ok(())
+}
+
+struct CommandPlaybackData {
+    rg: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
+    cue: CuePlaybackInfo,
+}
+
+/// 命令執行緒查 DB 一次，取得 ReplayGain 與分軌中繼資料；音訊執行緒不再查 DB。
+fn playback_data_for_song(
+    db_state: &tauri::State<'_, DbState>,
+    path: &str,
+    song_id: i64,
+) -> Result<CommandPlaybackData, String> {
+    let conn = db_lock(db_state);
+    playback_data_for_song_conn(&conn, path, song_id)
+}
+
+/// 從既有連線組裝播放資料，方便在不啟動 Tauri 的單元測試中驗證。
+fn playback_data_for_song_conn(
+    conn: &rusqlite::Connection,
+    path: &str,
+    song_id: i64,
+) -> Result<CommandPlaybackData, String> {
+    let song = get_song(conn, song_id).map_err(|e| format!("查詢歌曲失敗: {e}"))?;
+    let rg = crate::db::get_replaygain(conn, song_id).unwrap_or((None, None, None, None));
+
+    // song_id=0 或查無資料時當一般歌曲處理：播放器直接以傳入的 path 開檔。
+    // 只有查到虛擬曲目且 path 前段不符才算錯誤。
+    let cue = match song {
+        Some(song) if song.file_path.is_some() => {
+            let file_path = song.file_path.unwrap_or_default();
+            let track_duration_ms = song.duration_ms;
+            validate_virtual_track_path(path, &file_path)?;
+            CuePlaybackInfo {
+                file_path: Some(file_path),
+                cue_path: song.cue_path,
+                cue_start_ms: song.start_ms,
+                cue_end_ms: song.end_ms,
+                track_duration_ms,
+            }
+        }
+        _ => CuePlaybackInfo::default(),
+    };
+
+    Ok(CommandPlaybackData { rg, cue })
+}
 
 /// 載入並播放一首歌曲（path、song_id、token）。
 #[tauri::command]
@@ -32,20 +99,22 @@ pub fn player_load(
     token: u64,
 ) -> Result<(), String> {
     crate::open_with::log_line(&format!("CMD player_load path={path} song_id={song_id} token={token}"));
-    let rg = {
-        let conn = db_lock(&db_state);
-        crate::db::get_replaygain(&conn, song_id).unwrap_or((None, None, None, None))
-    };
+    let data = playback_data_for_song(&db_state, &path, song_id)?;
     let tx = state.tx.lock().map_err(|e| e.to_string())?;
     let tx = tx.as_ref().ok_or("播放器尚未初始化")?;
     tx.send(PlayerCommand::Load {
         path,
         song_id,
         token,
-        rg_track_gain: rg.0,
-        rg_track_peak: rg.1,
-        rg_album_gain: rg.2,
-        rg_album_peak: rg.3,
+        rg_track_gain: data.rg.0,
+        rg_track_peak: data.rg.1,
+        rg_album_gain: data.rg.2,
+        rg_album_peak: data.rg.3,
+        cue_file_path: data.cue.file_path,
+        cue_path: data.cue.cue_path,
+        cue_start_ms: data.cue.cue_start_ms,
+        cue_end_ms: data.cue.cue_end_ms,
+        cue_duration_ms: data.cue.track_duration_ms,
     })
         .map_err(|e| e.to_string())
 }
@@ -61,19 +130,21 @@ pub fn player_set_next(
     play_seq: Option<u64>,
 ) -> Result<(), String> {
     crate::open_with::log_line(&format!("CMD player_set_next path={path} song_id={song_id} token={token}"));
-    let rg = {
-        let conn = db_lock(&db_state);
-        crate::db::get_replaygain(&conn, song_id).unwrap_or((None, None, None, None))
-    };
+    let data = playback_data_for_song(&db_state, &path, song_id)?;
     let cmd = PlayerCommand::SetNext {
         path,
         song_id,
         token,
         play_seq,
-        rg_track_gain: rg.0,
-        rg_track_peak: rg.1,
-        rg_album_gain: rg.2,
-        rg_album_peak: rg.3,
+        rg_track_gain: data.rg.0,
+        rg_track_peak: data.rg.1,
+        rg_album_gain: data.rg.2,
+        rg_album_peak: data.rg.3,
+        cue_file_path: data.cue.file_path,
+        cue_path: data.cue.cue_path,
+        cue_start_ms: data.cue.cue_start_ms,
+        cue_end_ms: data.cue.cue_end_ms,
+        cue_duration_ms: data.cue.track_duration_ms,
     };
     send_cmd(state, cmd)
 }
@@ -98,19 +169,21 @@ pub fn player_preload(
     song_id: i64,
 ) -> Result<(), String> {
     let token = 0; // 相容模式不帶 token
-    let rg = {
-        let conn = db_lock(&db_state);
-        crate::db::get_replaygain(&conn, song_id).unwrap_or((None, None, None, None))
-    };
+    let data = playback_data_for_song(&db_state, &path, song_id)?;
     let cmd = PlayerCommand::SetNext {
         path,
         song_id,
         token,
         play_seq: None,
-        rg_track_gain: rg.0,
-        rg_track_peak: rg.1,
-        rg_album_gain: rg.2,
-        rg_album_peak: rg.3,
+        rg_track_gain: data.rg.0,
+        rg_track_peak: data.rg.1,
+        rg_album_gain: data.rg.2,
+        rg_album_peak: data.rg.3,
+        cue_file_path: data.cue.file_path,
+        cue_path: data.cue.cue_path,
+        cue_start_ms: data.cue.cue_start_ms,
+        cue_end_ms: data.cue.cue_end_ms,
+        cue_duration_ms: data.cue.track_duration_ms,
     };
     send_cmd(state, cmd)
 }
@@ -195,19 +268,21 @@ pub fn player_prepare(
     token: u64,
 ) -> Result<(), String> {
     crate::open_with::log_line(&format!("CMD player_prepare path={path} song_id={song_id} position_ms={position_ms} token={token}"));
-    let rg = {
-        let conn = db_lock(&db_state);
-        crate::db::get_replaygain(&conn, song_id).unwrap_or((None, None, None, None))
-    };
+    let data = playback_data_for_song(&db_state, &path, song_id)?;
     let cmd = PlayerCommand::Prepare {
         path,
         song_id,
         position_ms,
         token,
-        rg_track_gain: rg.0,
-        rg_track_peak: rg.1,
-        rg_album_gain: rg.2,
-        rg_album_peak: rg.3,
+        rg_track_gain: data.rg.0,
+        rg_track_peak: data.rg.1,
+        rg_album_gain: data.rg.2,
+        rg_album_peak: data.rg.3,
+        cue_file_path: data.cue.file_path,
+        cue_path: data.cue.cue_path,
+        cue_start_ms: data.cue.cue_start_ms,
+        cue_end_ms: data.cue.cue_end_ms,
+        cue_duration_ms: data.cue.track_duration_ms,
     };
     send_cmd(state, cmd)
 }
@@ -390,6 +465,12 @@ pub fn smart_playlist_songs_cmd(
 // 歌詞
 // ============================================================================
 
+/// LRC 原始檔大小上限；讀到上限 + 1 位元組就視為超限。
+const MAX_LRC_BYTES: u64 = 512 * 1024;
+/// 解析後的歌詞行數與文字量上限；任一超出即拒絕整份歌詞。
+const MAX_LRC_LINES: usize = 10_000;
+const MAX_LRC_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
 #[tauri::command]
 pub fn save_lyrics_cmd(
     state: State<'_, DbState>,
@@ -400,32 +481,184 @@ pub fn save_lyrics_cmd(
     save_lyrics(&conn, song_id, &lyrics).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn get_lyrics_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<Lyrics>, String> {
-    let conn = db_lock(&state);
-    if let Some(lyrics) = get_lyrics(&conn, song_id).map_err(|e| e.to_string())? {
-        if !lyrics.lines.is_empty() {
-            return Ok(Some(lyrics));
+/// 讀檔期間使用的歌曲來源快照。
+#[derive(Debug, Clone, PartialEq)]
+struct LyricsSourceSnapshot {
+    source_path: String,
+    start_ms: i64,
+    end_ms: i64,
+    /// 讀檔前歌詞列的來源與內容是否為空。
+    lyrics_source: Option<String>,
+    lyrics_empty: bool,
+}
+
+/// 寫回前重新查得的歌曲與歌詞列。
+#[derive(Debug, Clone)]
+struct LyricsSourceCurrent {
+    source_path: String,
+    start_ms: i64,
+    end_ms: i64,
+    lyrics: Option<Lyrics>,
+}
+
+#[derive(Debug, Clone)]
+enum WritebackDecision {
+    /// 來源或邊界已變，丟棄這次讀檔結果。
+    Discard,
+    /// 已有貼上或非空歌詞，直接回傳資料庫現有內容。
+    KeepExisting(Option<Lyrics>),
+    /// 寫入檔案歌詞，偏移取重查到的最新值。
+    Write { offset_ms: i32 },
+}
+
+/// 寫回決策純函式：必須在取得 DB 鎖後、寫入前呼叫。
+fn decide_lyrics_writeback(
+    snapshot: &LyricsSourceSnapshot,
+    current: &LyricsSourceCurrent,
+) -> WritebackDecision {
+    if current.source_path != snapshot.source_path
+        || current.start_ms != snapshot.start_ms
+        || current.end_ms != snapshot.end_ms
+    {
+        return WritebackDecision::Discard;
+    }
+    // 讀檔前就已是貼上的非空歌詞時，保留資料庫現有內容。
+    if snapshot.lyrics_source.as_deref() == Some("paste") && !snapshot.lyrics_empty {
+        return WritebackDecision::KeepExisting(current.lyrics.clone());
+    }
+    if let Some(lyrics) = &current.lyrics {
+        if lyrics.source.as_deref() == Some("paste") || !lyrics.lines.is_empty() {
+            return WritebackDecision::KeepExisting(Some(lyrics.clone()));
         }
     }
-    let Some(song) = get_song(&conn, song_id).map_err(|e| e.to_string())? else {
+    WritebackDecision::Write {
+        offset_ms: current.lyrics.as_ref().map(|l| l.offset_ms).unwrap_or(0),
+    }
+}
+
+/// 把 Windows 路徑統一成正規的 `\\?\C:\...` 形式，供 Path 元件比對。
+/// UNC、裝置命名空間與非本機磁碟代號一律拒絕。
+fn to_verbatim_local_path(path: &str) -> Option<PathBuf> {
+    if crate::open_with::local_drive_root(path).is_none() {
+        return None;
+    }
+    if path.starts_with(r"\\?\") {
+        // 保留原本大小寫；Path 元件比對在 Windows 上不分大小寫。
+        return Some(PathBuf::from(path));
+    }
+    let mut chars = path.chars();
+    let drive = chars.next()?.to_ascii_uppercase();
+    let rest = path[2..].replace('/', "\\");
+    Some(PathBuf::from(format!(r"\\?\{}:{}", drive, rest)))
+}
+
+/// handle 的最終路徑是否落在任一本機掃描根目錄內（Path 元件逐段比對）。
+fn final_path_within_roots(final_path: &str, roots: &[String]) -> bool {
+    let Some(final_norm) = to_verbatim_local_path(final_path) else {
+        return false;
+    };
+    for root in roots {
+        let Some(root_norm) = to_verbatim_local_path(root) else {
+            continue;
+        };
+        // 元件比對可避免 `C:\Music` 誤收 `C:\Music2`。
+        if final_norm.starts_with(&root_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 取得可信任的掃描根目錄：先 canonicalize，再排除非本機固定／可移除磁碟。
+fn allowed_scan_roots(conn: &rusqlite::Connection) -> Result<Vec<String>, String> {
+    let folders = list_music_folders(conn).map_err(|e| e.to_string())?;
+    Ok(folders
+        .into_iter()
+        .filter_map(|folder| {
+            let canonical = std::fs::canonicalize(&folder.path).ok()?;
+            let text = canonical.to_string_lossy().into_owned();
+            if crate::open_with::is_local_fixed_or_removable_path(&text) {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+/// 從歌曲列取得讀取 LRC 用的來源路徑：虛擬曲目用 file_path，一般歌曲用 path。
+fn lyrics_source_path(song: &Song) -> String {
+    song.file_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(&song.path)
+        .to_string()
+}
+
+#[tauri::command]
+pub fn get_lyrics_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<Lyrics>, String> {
+    // 鎖內：查快取、記快照、取掃描根目錄，然後釋放鎖再讀檔。
+    let (snapshot, roots) = {
+        let conn = db_lock(&state);
+        let initial_lyrics = get_lyrics(&conn, song_id).map_err(|e| e.to_string())?;
+        if let Some(lyrics) = &initial_lyrics {
+            if !lyrics.lines.is_empty() {
+                return Ok(Some(lyrics.clone()));
+            }
+        }
+        let Some(song) = get_song(&conn, song_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let snapshot = LyricsSourceSnapshot {
+            source_path: lyrics_source_path(&song),
+            start_ms: song.start_ms,
+            end_ms: song.end_ms,
+            lyrics_source: initial_lyrics.as_ref().and_then(|l| l.source.clone()),
+            lyrics_empty: initial_lyrics
+                .as_ref()
+                .map(|l| l.lines.is_empty())
+                .unwrap_or(true),
+        };
+        (snapshot, allowed_scan_roots(&conn)?)
+    };
+
+    // 鎖外：開檔、檢查界線、有界讀取、解析並換算曲內時間。
+    let Some(raw) = read_sidecar_lrc(&snapshot.source_path, &roots) else {
         return Ok(None);
     };
-    let Some(raw) = read_sidecar_lrc(&song.path) else {
+    let Some(parsed) = parse_lrc(&raw) else {
         return Ok(None);
     };
-    let lines = parse_lrc(&raw);
+    let lines = lyrics_window(parsed, snapshot.start_ms, snapshot.end_ms);
     if lines.is_empty() {
         return Ok(None);
     }
-    let lyrics = Lyrics {
-        song_id,
-        source: Some("file".into()),
-        lines,
-        offset_ms: 0,
+
+    // 同一次持鎖內完成重查與寫入，避免與貼上歌詞、改偏移或重掃競態。
+    let conn = db_lock(&state);
+    let Some(current_song) = get_song(&conn, song_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
     };
-    save_lyrics(&conn, song_id, &lyrics).map_err(|e| e.to_string())?;
-    Ok(Some(lyrics))
+    let current = LyricsSourceCurrent {
+        source_path: lyrics_source_path(&current_song),
+        start_ms: current_song.start_ms,
+        end_ms: current_song.end_ms,
+        lyrics: get_lyrics(&conn, song_id).map_err(|e| e.to_string())?,
+    };
+    match decide_lyrics_writeback(&snapshot, &current) {
+        WritebackDecision::Discard => Ok(None),
+        WritebackDecision::KeepExisting(existing) => Ok(existing),
+        WritebackDecision::Write { offset_ms } => {
+            let lyrics = Lyrics {
+                song_id,
+                source: Some("file".into()),
+                lines,
+                offset_ms,
+            };
+            save_lyrics(&conn, song_id, &lyrics).map_err(|e| e.to_string())?;
+            Ok(Some(lyrics))
+        }
+    }
 }
 
 #[tauri::command]
@@ -850,6 +1083,7 @@ pub fn browse_folder_cmd() -> Result<Option<String>, String> {
             "-Command",
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }",
         ])
+        .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| format!("無法開啟資料夾選擇器: {e}"))?;
     if !out.status.success() {
@@ -918,6 +1152,7 @@ pub fn pick_m3u_save_cmd(name: String) -> Result<Option<String>, String> {
 fn pick_dialog(script: &str, fail: &str) -> Result<Option<String>, String> {
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| format!("{fail}: {e}"))?;
     if !out.status.success() {
@@ -1019,17 +1254,43 @@ fn resolve_m3u_path(line: &str, m3u_dir: &std::path::Path) -> String {
     }
 }
 
-fn read_sidecar_lrc(song_path: &str) -> Option<String> {
-    let path = std::path::Path::new(song_path);
-    let stem = path.file_stem()?.to_string_lossy();
-    let lrc = path.with_file_name(format!("{stem}.lrc"));
-    let bytes = std::fs::read(lrc).ok()?;
+/// 有界讀取 LRC：超過 MAX_LRC_BYTES 或非 UTF-8 一律視為查無歌詞。
+fn read_lrc_bounded<R: Read>(reader: R) -> Option<String> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .take(MAX_LRC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if read as u64 > MAX_LRC_BYTES {
+        return None;
+    }
     let text = String::from_utf8(bytes).ok()?;
     Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
-pub fn parse_lrc(raw: &str) -> Vec<crate::models::LyricLine> {
+/// 以同一次開檔的 handle 讀取同名 LRC；最終路徑與掃描根目錄都要通過本機界線檢查。
+/// 任一步失敗都回 None（不寫快取），且不依路徑重開檔案。
+fn read_sidecar_lrc(song_path: &str, roots: &[String]) -> Option<String> {
+    let path = std::path::Path::new(song_path);
+    let stem = path.file_stem()?.to_string_lossy();
+    let lrc = path.with_file_name(format!("{stem}.lrc"));
+    let file = crate::open_with::open_validated_file(&lrc).ok()?;
+    let final_path = crate::open_with::get_final_path_from_handle(&file).ok()?;
+
+    // 最終目標必須是本機固定／可移除磁碟，且位於可信掃描根目錄內。
+    if !crate::open_with::is_local_fixed_or_removable_path(&final_path)
+        || !final_path_within_roots(&final_path, roots)
+    {
+        return None;
+    }
+
+    read_lrc_bounded(file)
+}
+
+/// 解析 LRC；多時間標記會放大輸出，任一上限超出即拒絕整份歌詞。
+pub fn parse_lrc(raw: &str) -> Option<Vec<crate::models::LyricLine>> {
     let mut lines = Vec::new();
+    let mut text_bytes = 0usize;
     for raw_line in raw.lines() {
         let mut rest = raw_line;
         let mut times = Vec::new();
@@ -1046,11 +1307,36 @@ pub fn parse_lrc(raw: &str) -> Vec<crate::models::LyricLine> {
         if times.is_empty() { continue; }
         let text = rest.trim().to_string();
         for time_ms in times {
+            if lines.len() >= MAX_LRC_LINES
+                || text_bytes.saturating_add(text.len()) > MAX_LRC_TEXT_BYTES
+            {
+                return None;
+            }
             lines.push(crate::models::LyricLine { time_ms, text: text.clone() });
+            text_bytes += text.len();
         }
     }
     lines.sort_by_key(|line| line.time_ms);
+    Some(lines)
+}
+
+/// 只保留 `[start_ms, end_ms)` 內的歌詞，並換算成曲內時間；
+/// `end_ms == 0` 表示取到檔尾。一般歌曲傳入 0、0 時內容不變。
+fn lyrics_window(
+    lines: Vec<crate::models::LyricLine>,
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<crate::models::LyricLine> {
     lines
+        .into_iter()
+        .filter_map(|mut line| {
+            if line.time_ms < start_ms || (end_ms > 0 && line.time_ms >= end_ms) {
+                return None;
+            }
+            line.time_ms -= start_ms;
+            Some(line)
+        })
+        .collect()
 }
 
 fn lrc_stamp(tag: &str) -> Option<i64> {
@@ -1070,4 +1356,213 @@ fn lrc_stamp(tag: &str) -> Option<i64> {
         frac.parse::<i64>().ok()? * 100
     };
     Some(min * 60_000 + sec * 1000 + frac_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 實體檔名本身含 # 時必須以最後一個 # 切分；不符的識別不得送出播放命令。
+    #[test]
+    fn virtual_track_path_uses_last_hash_and_rejects_mismatch() {
+        let db_path = r"C:\music\album#1.flac";
+        assert!(validate_virtual_track_path(&format!("{db_path}#3"), db_path).is_ok());
+
+        let wrong = r"C:\music\album#2.flac#3";
+        assert!(validate_virtual_track_path(wrong, db_path).is_err());
+
+        assert!(validate_virtual_track_path(db_path, db_path).is_err());
+        assert!(validate_virtual_track_path(&format!("{db_path}#"), db_path).is_err());
+    }
+
+    fn lyric(time_ms: i64, text: &str) -> crate::models::LyricLine {
+        crate::models::LyricLine { time_ms, text: text.to_string() }
+    }
+
+    #[test]
+    fn lyrics_window_uses_half_open_range_and_relative_time() {
+        let lines = vec![
+            lyric(1_000, "A"),
+            lyric(5_000, "B"),
+            lyric(9_000, "C"),
+            lyric(12_000, "D"),
+        ];
+
+        let windowed = lyrics_window(lines.clone(), 3_000, 10_000);
+        assert_eq!(
+            windowed.iter().map(|l| l.time_ms).collect::<Vec<_>>(),
+            vec![2_000, 6_000]
+        );
+        assert_eq!(windowed[0].text, "B");
+
+        // end_ms = 0 取到檔尾。
+        let tail = lyrics_window(lines, 3_000, 0);
+        assert_eq!(
+            tail.iter().map(|l| l.time_ms).collect::<Vec<_>>(),
+            vec![2_000, 6_000, 9_000]
+        );
+    }
+
+    #[test]
+    fn read_lrc_bounded_rejects_oversized_input() {
+        let exact = vec![b'a'; MAX_LRC_BYTES as usize];
+        assert!(read_lrc_bounded(std::io::Cursor::new(exact)).is_some());
+
+        let oversized = vec![b'a'; MAX_LRC_BYTES as usize + 1];
+        assert!(read_lrc_bounded(std::io::Cursor::new(oversized)).is_none());
+    }
+
+    #[test]
+    fn parse_lrc_rejects_amplified_line_or_text_limit() {
+        // 200 個時間標記 × 51 行 = 10,200 行，超過 MAX_LRC_LINES。
+        let stamps = (0..200)
+            .map(|i| format!("[00:{:02}.00]", i % 60))
+            .collect::<String>();
+        let raw_lines = format!("{stamps}文字\n").repeat(51);
+        assert!(parse_lrc(&raw_lines).is_none());
+
+        // 200 個時間標記各複製 11 KB 文字，合計超過 MAX_LRC_TEXT_BYTES。
+        let raw_text = format!("{stamps}{}\n", "字".repeat(11_000));
+        assert!(parse_lrc(&raw_text).is_none());
+    }
+
+    #[test]
+    fn final_path_within_roots_uses_component_boundary_and_rejects_devices() {
+        let roots = vec![r"\\?\C:\Music".to_string()];
+        assert!(final_path_within_roots(r"\\?\C:\Music\a.lrc", &roots));
+
+        // 前綴字串相同但不同目錄，不得通過。
+        assert!(!final_path_within_roots(r"\\?\C:\Music2\a.lrc", &roots));
+        assert!(!final_path_within_roots(r"\\?\UNC\server\share\a.lrc", &roots));
+        assert!(!final_path_within_roots(r"\\.\C:\Music\a.lrc", &roots));
+        assert!(!final_path_within_roots(r"\\?\Volume{1234}\a.lrc", &roots));
+
+        // DOS 形式根目錄／最終路徑會先統一成 \\?\ 形式再比對。
+        let dos_roots = vec![r"C:\Music".to_string()];
+        assert!(final_path_within_roots(r"C:\Music\a.lrc", &dos_roots));
+    }
+
+    #[test]
+    fn writeback_decision_checks_snapshot_then_existing_lyrics() {
+        let snapshot = LyricsSourceSnapshot {
+            source_path: r"C:\Music\Album.flac".to_string(),
+            start_ms: 1_000,
+            end_ms: 5_000,
+            lyrics_source: None,
+            lyrics_empty: true,
+        };
+        let current = LyricsSourceCurrent {
+            source_path: snapshot.source_path.clone(),
+            start_ms: snapshot.start_ms,
+            end_ms: snapshot.end_ms,
+            lyrics: None,
+        };
+        assert!(matches!(
+            decide_lyrics_writeback(&snapshot, &current),
+            WritebackDecision::Write { offset_ms: 0 }
+        ));
+
+        // 有列但內容為空時寫入，偏移取重查到的最新值。
+        let with_offset = LyricsSourceCurrent {
+            lyrics: Some(Lyrics {
+                song_id: 1,
+                source: Some("file".into()),
+                lines: vec![],
+                offset_ms: 250,
+            }),
+            ..current.clone()
+        };
+        assert!(matches!(
+            decide_lyrics_writeback(&snapshot, &with_offset),
+            WritebackDecision::Write { offset_ms: 250 }
+        ));
+
+        // 邊界變更優先丟棄，不看歌詞列。
+        let moved = LyricsSourceCurrent {
+            start_ms: 2_000,
+            ..with_offset.clone()
+        };
+        assert!(matches!(
+            decide_lyrics_writeback(&snapshot, &moved),
+            WritebackDecision::Discard
+        ));
+
+        // 貼上的歌詞不覆寫。
+        let pasted = LyricsSourceCurrent {
+            lyrics: Some(Lyrics {
+                song_id: 1,
+                source: Some("paste".into()),
+                lines: vec![],
+                offset_ms: 100,
+            }),
+            ..current.clone()
+        };
+        assert!(matches!(
+            decide_lyrics_writeback(&snapshot, &pasted),
+            WritebackDecision::KeepExisting(Some(_))
+        ));
+
+        // 已有非空歌詞也不覆寫。
+        let filled = LyricsSourceCurrent {
+            lyrics: Some(Lyrics {
+                song_id: 1,
+                source: Some("file".into()),
+                lines: vec![lyric(0, "既有歌詞")],
+                offset_ms: 100,
+            }),
+            ..current.clone()
+        };
+        assert!(matches!(
+            decide_lyrics_writeback(&snapshot, &filled),
+            WritebackDecision::KeepExisting(Some(_))
+        ));
+    }
+
+    /// AC 真實素材：從 SONICLEDGER_AC_DIR 複製到暫存資料夾後再操作。
+    fn ac_real_lrc_fixture() -> Option<tempfile::TempDir> {
+        let Ok(value) = std::env::var("SONICLEDGER_AC_DIR") else {
+            println!("略過：未設定 SONICLEDGER_AC_DIR");
+            return None;
+        };
+        let source = PathBuf::from(value);
+        let dir = tempfile::tempdir().expect("建立 AC 暫存資料夾失敗");
+        for name in [
+            "album.flac",
+            "album.cue",
+            "album.lrc",
+            "long.flac",
+            "long.cue",
+            "other.flac",
+        ] {
+            let from = source.join(name);
+            assert!(from.is_file(), "AC 素材不存在：{}", from.display());
+            std::fs::copy(&from, dir.path().join(name))
+                .unwrap_or_else(|e| panic!("複製 AC 素材失敗 {}：{e}", from.display()));
+        }
+        Some(dir)
+    }
+
+    /// AC3 歌詞：整軌 LRC 依分軌起點換算，且不得帶入下一軌的歌詞。
+    #[test]
+    #[ignore = "需要 SONICLEDGER_AC_DIR 真實素材"]
+    fn ac_real_lrc_shifted_to_track_time() {
+        let Some(dir) = ac_real_lrc_fixture() else {
+            return;
+        };
+        let album_path = dir.path().join("album.flac");
+        let virtual_path = format!("{}#2", album_path.to_string_lossy().replace('/', "\\"));
+        let roots = vec![dir.path().to_string_lossy().to_string()];
+
+        let raw = read_sidecar_lrc(&virtual_path, &roots)
+            .unwrap_or_else(|| panic!("應讀到同名 LRC：{virtual_path}"));
+        assert!(raw.contains("第二首第一句"), "真實 LRC 應含第二軌歌詞");
+
+        let lines = parse_lrc(&raw).expect("真實 LRC 應可解析");
+        let windowed = lyrics_window(lines, 10_493, 20_000);
+        let texts: Vec<&str> = windowed.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, vec!["第二首第一句", "第二首第二句"]);
+        assert_eq!(windowed[0].time_ms, 2_007, "12.50s - 10.493s = 2.007s");
+        assert_eq!(windowed[1].time_ms, 4_507, "15.00s - 10.493s = 4.507s");
+        assert!(!texts.contains(&"第三首"), "第三軌歌詞不得出現在第二軌視窗");
+    }
 }

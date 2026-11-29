@@ -10,6 +10,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -388,6 +390,18 @@ fn ffprobe_run(
     selection: &[&str],
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<serde_json::Value, String> {
+    ffprobe_run_with_handle(ffprobe_path, file_path, selection, cancelled, None)
+}
+
+/// `held_handle` 會被移入 supervisor 執行緒，持有到 ffprobe 子程序 spawn 完成（或逾時），
+/// 避免呼叫端逾時返回時提前釋放已驗證的開檔 handle。
+fn ffprobe_run_with_handle(
+    ffprobe_path: &Path,
+    file_path: &str,
+    selection: &[&str],
+    cancelled: Option<&Arc<AtomicBool>>,
+    held_handle: Option<std::fs::File>,
+) -> Result<serde_json::Value, String> {
     let deadline = Instant::now() + FFPROBE_TIMEOUT;
     let cancel_flag = cancelled.map(Arc::as_ref);
     let slot = ffprobe_acquire_slot(deadline, cancel_flag)?;
@@ -398,6 +412,7 @@ fn ffprobe_run(
 
     thread::Builder::new().name("ffprobe-supervisor".into()).spawn(move || {
         let result = ffprobe_capture(&path, &args, deadline, worker_cancelled.as_deref());
+        drop(held_handle);
         drop(slot);
         let _ = tx.send(result);
     }).map_err(|_| "無法啟動 ffprobe 工作")?;
@@ -453,6 +468,7 @@ fn ffprobe_capture(
     }
     let mut child = Command::new(path)
         .args(args)
+        .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -495,6 +511,11 @@ pub fn ffprobe_json(ffprobe_path: &Path, file_path: &str) -> Result<serde_json::
     ffprobe_run(ffprobe_path, file_path, &FFPROBE_SCANNER_SELECTION_ARGS, None)
 }
 
+/// 與 `ffprobe_json` 相同，但把已驗證的開檔 handle 交由 supervisor 持有到子程序啟動完成。
+pub fn ffprobe_json_with_handle(ffprobe_path: &Path, file_path: &str, handle: std::fs::File) -> Result<serde_json::Value, String> {
+    ffprobe_run_with_handle(ffprobe_path, file_path, &FFPROBE_SCANNER_SELECTION_ARGS, None, Some(handle))
+}
+
 /// C2e v0.13：播放路徑專用窄化 ffprobe：固定 -show_entries 只取播放所需欄位，
 /// 不帶 -show_streams / -show_format；沿用與 ffprobe_json 相同的 helper 與上限
 /// （SE6：64 KB / 10 秒、並行配額、file/pipe 白名單）。
@@ -508,6 +529,16 @@ pub(crate) fn ffprobe_playback_json_for_request(
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<serde_json::Value, String> {
     ffprobe_run(ffprobe_path, file_path, &FFPROBE_PLAYBACK_SELECTION_ARGS, cancelled)
+}
+
+/// 與 `ffprobe_playback_json_for_request` 相同，但把已驗證 handle 的複本交由 supervisor 持有到子程序啟動完成。
+pub(crate) fn ffprobe_playback_json_for_request_with_handle(
+    ffprobe_path: &Path,
+    file_path: &str,
+    cancelled: Option<&Arc<AtomicBool>>,
+    handle: std::fs::File,
+) -> Result<serde_json::Value, String> {
+    ffprobe_run_with_handle(ffprobe_path, file_path, &FFPROBE_PLAYBACK_SELECTION_ARGS, cancelled, Some(handle))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,7 +907,7 @@ impl Clone for FfmpegStream {
 }
 
 impl FfmpegStream {
-    /// 建立新的 FfmpegStream
+    /// 建立新的 FfmpegStream，從檔案起點播放。
     pub fn new(
         ffmpeg_path: &Path,
         file_path: &str,
@@ -887,7 +918,19 @@ impl FfmpegStream {
         Self::new_at(ffmpeg_path, file_path, sample_rate, channels, duration_ms, 0)
     }
 
-        pub fn new_at(
+    /// CUE 分軌：以來源檔的絕對位置開流（沿用 `new_at`）。
+    pub fn new_with_seek(
+        ffmpeg_path: &Path,
+        file_path: &str,
+        sample_rate: u32,
+        channels: u16,
+        duration_ms: i64,
+        start_ms: i64,
+    ) -> Result<Self, String> {
+        Self::new_at(ffmpeg_path, file_path, sample_rate, channels, duration_ms, start_ms)
+    }
+
+    pub fn new_at(
         ffmpeg_path: &Path,
         file_path: &str,
         sample_rate: u32,
@@ -943,6 +986,7 @@ impl FfmpegStream {
                                 "-ar", &final_sr.to_string(),
                                 "-"
                             ])
+                            .creation_flags(0x0800_0000)
                             .stdout(Stdio::piped())
                             .stderr(Stdio::piped())
                             .spawn()
@@ -1051,6 +1095,7 @@ impl FfmpegStream {
                     "-ar", &sample_rate.to_string(),
                     "-",
                 ])
+                .creation_flags(0x0800_0000)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn() else {
@@ -1327,7 +1372,7 @@ fn actual_probe_reports_normal_audio_fields() {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
+                cmd.creation_flags(0x0800_0000);
             }
             cmd.args(["-nostdin", "-v", "error", "-i"]).arg(&wav);
             if use_labels {
