@@ -8,7 +8,7 @@ import {
   removeFromPlaylist, revealInExplorer, saveConfig, saveLyrics, scanFolders, searchSongs, setLyricsOffset, songPlayed, songsByField,
   listMusicFolders, browseFolder, addMusicFolder, takeOpenedFile, songByPath, onOpenFile,
   pickM3u, pickM3uSave, importM3u, exportM3u, smtcUpdate,
-  playerOutputDevices, playerSetOutput, playerSetDefaultPlayer,
+  playerSetDefaultPlayer,
   writeTagsBatch,  listRadio, saveRadio, renameRadio, deleteRadio,
   classifyDrop,
   addSmartRule, listSmartRules, smartPlaylistSongs,
@@ -18,6 +18,7 @@ import {
 } from '../lib/api';
 import { TrackTable, type SortKey } from './TrackTable';
 import { ConvertView, EqPanel, RadioView, SettingsView, TagView } from './Tools';
+import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
 import { FX_DEFAULT, parseAuto, pickAutoPreset, sceneFx, type AutoEq, type Fx, type Scene } from './fx';
 import { sessionRestoreActions } from './openWithRestore';
@@ -167,8 +168,7 @@ export default function Shell() {
   const [sleepSeconds, setSleepSeconds] = useState(0);
   const [stopAfterCurrent, setStopAfterCurrent] = useState(false);
   const sleepRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const [outputDevices, setOutputDevices] = useState<string[]>([]);
-  const [outputDevice, setOutputDevice] = useState('');
+  const audio = useAudioOutput();
   const [defaultPlayer, setDefaultPlayer] = useState(false);
   const [offset, setOffset] = useState(0);
   const [hasMore, setHasMore] = useState(true);
@@ -552,10 +552,6 @@ export default function Shell() {
   }, [sleepSeconds]);
 
   useEffect(() => {
-    playerOutputDevices().then((ds) => { setOutputDevices(ds); if (ds.length && !outputDevice) setOutputDevice(ds[0]); }).catch(() => {});
-  }, []);
-
-  useEffect(() => {
     let unlisten: (() => void) | undefined;
     let gone = false;
     import('@tauri-apps/api/window').then(({ getCurrentWindow }) => {
@@ -788,6 +784,7 @@ export default function Shell() {
       pollBusyRef.current = true;
       try {
               const s = await playerStatus();
+              audio.acceptSnapshot(s);
               setPosition(s.position_ms);
               if (s.kind !== 'radio') {
                 positionRef.current = s.position_ms;
@@ -1611,7 +1608,7 @@ export default function Shell() {
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} />}
           {view === 'convert' && <ConvertView song={active} />}
-          {view === 'settings' && <SettingsView onScanned={() => loadAll(true)} />}
+          {view === 'settings' && <SettingsView audio={audio} onScanned={() => loadAll(true)} />}
         </main>
         {lyricsOpen && (
         <aside className="w-[260px] shrink-0 border-l border-[#2a2723] overflow-y-auto overflow-x-hidden">
@@ -1694,25 +1691,28 @@ export default function Shell() {
             <span className="num text-[11px] shrink-0 text-[#8a847a] ml-1">{volumeDb === null ? '靜音' : `${volumeDb.toFixed(1)} dB`}</span>
           </div>
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
-                <div className="flex-[1_1_320px] min-w-0 text-[12px] leading-5 text-[#c8c2b8] break-all" title={active?.path || radioTitle || ''}>
-                  {radioTitle ? `直播　${radioTitle}` : (active ? `${techLine(active)}　${active.path}` : '尚未選擇檔案')}
-                </div>
-                {/* ReplayGain 狀態列 */}
-                {!radioTitle && hasRg && appliedRgDb !== null && (
-                  <div className="flex items-center gap-2 text-[11px] text-[#e23b2f] shrink-0" title={`來源：${rgSource} | 模式：${rgMode} | 正規化：${volumeNormMode} | 專輯上下文：${isAlbumContext ? '開' : '關'}`}>
-                    <span>RG: <b>{appliedRgDb > 0 ? '+' : ''}{appliedRgDb.toFixed(2)} dB</b></span>
-                    <span className="text-[#8a847a]">|</span>
-                    <span>{rgMode}</span>
-                    <span className="text-[#8a847a]">|</span>
-                    <span>{volumeNormMode}</span>
-                  </div>
-                )}
-                <div className="flex items-center gap-2 min-w-0 ml-auto">
-          <select className="field text-[11px] min-w-[140px]" style={{ width: 260, flex: '0 1 260px' }} value={outputDevice} onChange={(e) => { void playerSetOutput(e.target.value).catch((err) => setEngineError(String(err))); setOutputDevice(e.target.value); }} disabled={outputDevices.length === 0}>
-            {outputDevices.map((d) => (<option key={d} value={d}>{d}</option>))}
-          </select>
-          <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => { playerOutputDevices().then((ds) => { setOutputDevices(ds); if (ds.length && !outputDevice) setOutputDevice(ds[0]); }).catch(() => {}); }}>重整裝置</button>
+        <div className="mt-1.5 flex flex-nowrap items-center gap-2 min-w-0 whitespace-nowrap">
+          <div className="relative group min-w-0 flex-1 text-[12px] leading-5 text-[#c8c2b8]" tabIndex={0} aria-describedby="footer-file-detail">
+            <div className="truncate">{radioTitle ? `直播　${radioTitle}` : (active ? `${techLine(active)}　${active.path}` : '尚未選擇檔案')}</div>
+            <div id="footer-file-detail" className="output-tooltip left-0 max-w-[min(560px,85vw)] [overflow-wrap:anywhere]">
+              {radioTitle || active?.path || '尚未選擇檔案'}
+              {!radioTitle && hasRg && appliedRgDb !== null && <div className="mt-1 text-[#ef8a81]">ReplayGain {appliedRgDb.toFixed(2)} dB｜來源 {rgSource}｜模式 {rgMode}｜正規化 {volumeNormMode}｜專輯上下文 {isAlbumContext ? '開' : '關'}</div>}
+            </div>
+          </div>
+          <OutputBadge audio={audio} />
+          <OutputDeviceSelect audio={audio} compact />
+          <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => void audio.refresh(false)} disabled={audio.busy}
+            title={audio.issue || undefined}>重整裝置</button>
+          <details className="relative shrink-0" onKeyDown={event => {
+            if (event.key === 'Escape') {
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector('summary')?.focus();
+            }
+          }} onClick={event => {
+            if ((event.target as HTMLElement).closest('button')) event.currentTarget.open = false;
+          }}>
+            <summary className="round flex cursor-pointer items-center w-auto px-3 text-xs list-none">更多</summary>
+            <div className="absolute right-0 bottom-full z-30 mb-2 flex flex-col gap-1 rounded border border-[#3a3632] bg-[#1c1b18] p-2 shadow-lg">
           <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => { void playerSetDefaultPlayer(!defaultPlayer).then(() => setDefaultPlayer(!defaultPlayer)).catch((err) => setEngineError(String(err))); }}>{defaultPlayer ? '取消預設播放器' : '設為預設播放器'}</button>
           <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => {
             if (!lyricsOpen) {
@@ -1734,7 +1734,8 @@ export default function Shell() {
             setStopAfterCurrent(!stopAfterCurrent);
             if (!stopAfterCurrent) setSleepSeconds(0);
           }} title="這首播完不再播下一首">{stopAfterCurrent ? '結束後不播下一首 ✔' : '結束後不播下一首'}</button>
-        </div>
+            </div>
+          </details>
         </div>
       </footer>
       {menu && (() => {

@@ -34,7 +34,13 @@ flowchart LR
 - `src-tauri/capabilities/default.json`：`core:default` 加上視窗相關的權限（大小、最小化、最大化、隱藏、顯示、關閉、`allow-destroy`、置頂、全螢幕）。少了 `core:window:allow-destroy`，叉叉與系統匣的「結束」都會沒反應。
 - 自訂 command：只要 `src-tauri/build.rs` 沒有用 `AppManifest::commands` 宣告，`invoke_handler` 註冊的 command 預設所有視窗都能呼叫（[Tauri 官方文件](https://v2.tauri.app/security/capabilities/)）。**一旦用 `AppManifest::commands` 宣告**，就要在 capability 裡列出每一個自訂 command，否則沒列到的會被拒絕（曲庫會變成空的）。單純加 plugin 不會擋掉自訂 command，但 plugin 本身的 API 要在 capability 裡加上對應的權限，並在 `main.rs` 用 `.plugin(...)` 註冊。
 - `tauri.conf.json` 列了 dialog、fs、shell、notification，但 `Cargo.toml` 與 `package.json` 都沒有對應的 plugin，不能呼叫。選檔案和資料夾都走 PowerShell 對話框。
-- CSP 是 `null`（沒有限制）。前端只載入打包好的資源，不載入遠端內容。
+- `tauri.conf.json` 的 CSP 以 `default-src 'self'`、`script-src 'self'` 限制資源及指令碼來源。現有例外依該檔宣告。
+
+### P1-5 音訊輸出
+
+- `player_output_options`、`player_configure_output` 只授權 `main` 視窗，對應 `main.rs`、`build.rs` 及 `capabilities/default.json` 的 `permissions` 與 `commands`。
+- IPC 只接受模式白名單及程序內不透明裝置代碼。原生參照只用於本機音訊 API 與專用偏好。產品輸出日誌只保留固定事件、錯誤、驗證過的代碼及格式數值。
+- `asio` 另版建置需要已核准的本機 SDK 及 SHA-256 核對。預設版無 SDK 及 ASIO 驅動依賴。另版仍需驅動與呈現驗收。
 
 ### P1-2 新增的 command 與權限
 

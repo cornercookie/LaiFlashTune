@@ -346,6 +346,16 @@ impl EqProcessor {
         p
     }
 
+    pub(crate) fn set_sample_rate(&mut self, rate: u32) {
+        if self.sample_rate != rate {
+            self.sample_rate = rate;
+            self.seen = 0;
+            self.chains.clear();
+            self.idx = 0;
+            self.refresh();
+        }
+    }
+
     fn refresh(&mut self) {
             let v = self.shared.version();
             if v == self.seen {

@@ -31,12 +31,12 @@ SonicLedger：Tauri v2＋Rust＋React 的可攜式 Windows 音樂播放器。這
 
 ### 審查
 
-- 審查一律由 Codex 做：`codex exec --sandbox read-only -c model_reasoning_effort=high`。作者（寫 Design 或實作的 agent）不能自己審；OpenCode 負責實作，所以也不擔任審查者。審查時只讀，不能改 repo。
+- 由獨立於設計作者及實作者的審查者執行唯讀審查。審查者只讀取審查範圍內的資料，審查期間禁止修改 repo。若需提供內部資料給外部模型，先取得使用者對資料範圍、接收方及用途的授權。
 - 三個階段要審的東西：
   - **Spec**：需求、產品原則、完成條件是否對得上，有沒有缺漏。
   - **Code**：Design 階段審做法在現有程式與套件上是否可行；實作階段審正確性、測試、可維護性。
   - **Security**：檔案路徑、子程序參數、登錄檔、本機連接埠、網路、Tauri capability、權限提升。
-- 審查結果記在同一個資料夾的 `Review.md`，依「Design／實作 × Spec／Code／Security」分節。每一條都標成已修、不修（附理由）或待確認。
+- 審查結果記在同一個資料夾的 `Review.md`，依「Design／實作 × Spec／Code／Security」分節，記錄各階段實際使用的工具。每一條都標成已修、不修（附理由）或待確認。
 - 審查者的說法要先拿原始資料（程式碼、官方文件、實際執行結果）核對過才採用；核對不了的標成待確認。
 
 ## 通用規則

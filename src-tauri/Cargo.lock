@@ -120,6 +120,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "asio-sys"
+version = "0.2.1"
+dependencies = [
+ "bindgen",
+ "cc",
+ "num-derive",
+ "num-traits",
+ "once_cell",
+ "walkdir",
+]
+
+[[package]]
 name = "atk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -717,6 +729,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
 dependencies = [
  "alsa",
+ "asio-sys",
  "core-foundation-sys",
  "coreaudio-rs",
  "dasp_sample",
@@ -726,6 +739,7 @@ dependencies = [
  "mach2",
  "ndk 0.8.0",
  "ndk-context",
+ "num-traits",
  "oboe",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -3797,6 +3811,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtrb"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad8388ea1a9e0ea807e442e8263a699e7edcb320ecbcd21b4fa8ff859acce3ba"
+
+[[package]]
 name = "rubato"
 version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4261,7 +4281,9 @@ name = "sonicledger"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "asio-sys",
  "chrono",
+ "cpal",
  "crossbeam-channel",
  "encoding_rs",
  "image",
@@ -4269,6 +4291,7 @@ dependencies = [
  "pinyin",
  "rayon",
  "rodio",
+ "rtrb",
  "rubato",
  "rusqlite",
  "serde",
@@ -4281,7 +4304,9 @@ dependencies = [
  "thiserror 1.0.69",
  "uuid",
  "walkdir",
+ "wasapi",
  "winapi",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4433,8 +4458,6 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-flac"
 version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c91565e180aea25d9b80a910c546802526ffd0072d0b8974e3ebe59b686c9976"
 dependencies = [
  "log",
  "symphonia-core",
@@ -5403,6 +5426,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasapi"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff78ce7daf6c647c89bdf710523e4660ff05800952fdffefe49fe60b04f4b2bd"
+dependencies = [
+ "log",
+ "num-integer",
+ "thiserror 2.0.21",
+ "widestring",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5612,6 +5649,12 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"

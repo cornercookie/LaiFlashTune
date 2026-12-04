@@ -11,6 +11,9 @@ import {
 import type { RadioStation } from '../types';
 
 import type { ReplayGainMode, VolumeNormalization, VolumeCurve } from '../types';
+import type { OutputMode } from '../types';
+import { OutputDetails, OutputDeviceSelect, type AudioOutputState } from './AudioOutput';
+import { modeLabel } from './outputStatus.mjs';
 
 type PanelTab = 'eq' | 'fx' | 'suggest' | 'replaygain';
 
@@ -782,7 +785,47 @@ export function ConvertView({ song }: { song: Song | null }) {
   );
 }
 
-export function SettingsView({ onScanned }: { onScanned: () => void }) {
+function AudioOutputSettings({ audio }: { audio: AudioOutputState }) {
+  const { refresh, status } = audio;
+  useEffect(() => { void refresh(true); }, [refresh]);
+  const canRetry = audio.mode && !audio.missing && (status.state === 'fallback' || status.state === 'unavailable' ||
+    status.issue?.code === 'config_write_failed' || status.issue?.code === 'device_lost');
+  const modes = audio.options?.options ?? [];
+  const selectedMode = modes.some(option => option.mode === status.requestedMode) ? status.requestedMode : '';
+  const canProbe = audio.options && audio.options.asioProbeState !== 'not_supported';
+  return (
+    <section aria-labelledby="output-settings-heading" className="mt-8 space-y-3 border-t border-[#2a2723] pt-5">
+      <h2 id="output-settings-heading" className="text-[26px] font-bold">音訊輸出</h2>
+      <div className="grid grid-cols-[100px_minmax(0,1fr)] gap-x-3 gap-y-2 items-center text-sm">
+        <label htmlFor="output-settings-mode">模式</label>
+        <select id="output-settings-mode" className="field text-sm" value={selectedMode} disabled={audio.busy || !modes.length}
+          onChange={event => {
+            const mode = event.target.value as OutputMode;
+            const option = modes.find(item => item.mode === mode);
+            if (option) void audio.configure(mode, option.allowsDefault ? null : option.devices[0].deviceId);
+          }}>
+          {!selectedMode && <option value="" disabled>{modes.length ? '選用的模式無法使用' : '暫無可用輸出'}</option>}
+          {modes.map(option => <option key={option.mode} value={option.mode}>{modeLabel[option.mode]}</option>)}
+        </select>
+        <span>裝置</span>
+        {audio.mode ? <OutputDeviceSelect audio={audio} /> : <span className="text-[#a8a197]">裝置無法使用</span>}
+      </div>
+      <div className="rounded border border-[#2a2723] bg-[#171613] p-3" aria-live="polite">
+        {audio.busy && <p className="mb-2 text-xs">切換中</p>}
+        <OutputDetails status={status} playbackState={audio.playbackState} />
+      </div>
+      <div className="flex items-center gap-2">
+        {canProbe && <button className="round w-auto px-3 text-xs" disabled={audio.busy} onClick={() => void refresh(true)}>重整驅動</button>}
+        {canRetry && <button className="round w-auto px-3 text-xs" disabled={audio.busy}
+          onClick={() => void audio.configure(status.requestedMode, status.requestedDeviceId)}>重試輸出</button>}
+        {audio.options?.asioProbeState === 'deferred' && <span className="text-xs text-[#a8a197]">驅動釋放後重整</span>}
+        {audio.issue && <span role="status" className="text-xs text-[#ef8a81]">{audio.issue}</span>}
+      </div>
+    </section>
+  );
+}
+
+export function SettingsView({ onScanned, audio }: { onScanned: () => void; audio: AudioOutputState }) {
   const [folders, setFolders] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
   const [msg, setMsg] = useState('');
@@ -827,6 +870,7 @@ export function SettingsView({ onScanned }: { onScanned: () => void }) {
         catch (e) { setMsg(e instanceof Error ? e.message : String(e)); }
       }}>掃描</button>
       {msg && <p className="text-sm text-[#8a847a]">{msg}</p>}
+      <AudioOutputSettings audio={audio} />
     </div>
   );
 }

@@ -73,13 +73,15 @@ flowchart LR
     direction LR
     EQ[EQ（每聲道獨立）] --> RT[速度／節奏／音高<br/>（RateStage，電台略過）] --> FX[音效：低音、高音增強、人聲消除、合唱、鑲邊、回音、殘響] --> NL[正規化] --> CL[限幅]
   end
-  DSP --> DC[DeviceConverter<br/>48kHz → 裝置取樣率] --> OUT[rodio Sink → 輸出裝置]
+  DSP --> DC[依協商取樣率轉換] --> Q[有界 SPSC 幀佇列]
+  N[合格原生 PCM] --> Q
+  Q --> OUT[WASAPI 共享／獨佔事件串流]
 ```
 
 - 短檔（TrackChain）與長檔（SymStream）走同一條路徑：TrackResampler 重取樣到 48kHz 立體聲，再進入統一的 DSP 鏈。
 - `RateStage`（速度/節奏/音高）於軌載入/切換時建立；電台串流 `allow_rate=false` 略過 RateStage，直接走 EQ → 音效 → 正規化 → 限幅。
-- 參數變更透過 `EqShared` 的版本號即時套用，不重開音源。只有 seek 與換裝置會重建 Sink 裡的音源。
-- 播放位置 = `seek_origin_ms + played`（已消耗的輸入 frame 扣掉緩衝），所以改速度時，進度仍然對應歌曲時間。
+- 命令執行緒轉交命令，生產工作者持有解碼及處理鏈。WASAPI 裝置工作者消費完整幀，透過裝置時計回報呈現水位，不取得播放核心鎖。`EqShared` 參數仍依版本即時套用。
+- 檔案進度以曲內來源位置及呈現水位更新，電台只累計已確認的節目幀。獨佔暫停、停止、播畢或等待下一首時釋放端點。`EngineSnapshot.output` 發布選用及實際路線、格式、狀態與修訂序號。
 
 ## Symphonia 解碼限制（SE7）
 

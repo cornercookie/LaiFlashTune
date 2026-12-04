@@ -122,6 +122,7 @@ pub struct BoundaryRecord {
 
 /// 播放核心狀態（長駐，生命週期獨立於任何 Sink）
 pub struct PlaybackCore {
+    output_boundary_mode: AtomicBool,
     /// 當前 TrackChain
     pub(crate) track_chain: Arc<Mutex<Option<TrackChain>>>,
     /// 當前 TrackResampler
@@ -221,6 +222,7 @@ impl PlaybackCore {
             active_id: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             playback_state: Mutex::new(PlaybackState::Finished),
+            output_boundary_mode: AtomicBool::new(false),
             now_seq: AtomicU64::new(0),
             now_token: AtomicU64::new(0),
             next_token: AtomicU64::new(0),
@@ -303,6 +305,10 @@ impl PlaybackCore {
     /// 設定播放狀態
     pub fn set_playback_state(&self, state: PlaybackState) {
         *self.playback_state.lock().unwrap() = state;
+    }
+
+    pub(crate) fn set_output_boundary_mode(&self, enabled: bool) {
+        self.output_boundary_mode.store(enabled, Ordering::Release);
     }
 
     /// 取得目前軌的 ReplayGain（若有）
@@ -679,6 +685,60 @@ impl PlaybackCore {
         true
     }
 
+    /// 生產工作者在舊端點排空、曲間期限到達後安裝已準備的下一軌。
+    pub(crate) fn advance_output_boundary(&self) {
+        self.fade_gate.lock().unwrap().gap_remaining = 0;
+        let Some(ready) = self.next_coordinator.peek_next() else { return };
+        if matches!(ready.data, TrackData::Memory(_)) {
+            if let Some(next) = self.next_coordinator.take_next() {
+                if self.install_next_track(next) {
+                    *self.rate_stage.lock().unwrap() = Some(RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE));
+                    self.transition_waiting_to_playing();
+                }
+            }
+            return;
+        }
+        let Some(meta) = self.pending_stream_meta.lock().unwrap().clone()
+            .filter(|meta| meta.gen == self.stream_gen() && meta.song_id == ready.song_id && meta.path == ready.path)
+        else { return };
+        let Some(source) = self.install_stream_source() else { return };
+        let Some(next) = self.next_coordinator.take_next() else { return };
+        let _ = self.install_next_track(next);
+        let item = TrackChainItem {
+            samples: Arc::new(Vec::new()),
+            sample_rate: meta.rate,
+            channels: meta.channels,
+            duration_ms: ready.duration_ms,
+            song_id: ready.song_id,
+            norm_gain: ready.norm_gain,
+            replaygain_track_gain: ready.replaygain_track_gain,
+            replaygain_track_peak: ready.replaygain_track_peak,
+            replaygain_album_gain: ready.replaygain_album_gain,
+            replaygain_album_peak: ready.replaygain_album_peak,
+            token: ready.token,
+            seq: ready.seq,
+            native_frame_pos: 0,
+            path: ready.path,
+            file_path: ready.file_path,
+            cue_path: ready.cue_path,
+            cue_start_ms: ready.cue_start_ms,
+            cue_end_ms: ready.cue_end_ms,
+            cue_duration_ms: ready.cue_duration_ms,
+            decoder: ready.decoder,
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+        };
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(item));
+        resampler.set_source_position_ms(meta.source_start_ms);
+        *self.track_chain.lock().unwrap() = Some(TrackChain::new());
+        *self.track_resampler.lock().unwrap() = Some(resampler);
+        self.set_stream_source(Some(source));
+        let _ = self.take_stream_meta();
+        *self.rate_stage.lock().unwrap() = Some(RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE));
+        self.transition_waiting_to_playing();
+    }
+
     /// 建立淡入淡出段落：命令執行緒呼叫，返回新段落世代。
     /// 從_gain 線性插值到 _gain，total_samples = ms × 取樣率 × 聲道數 / 1000。
     /// ms == 0 表示立即生效（to_gain 直接鎖定）。
@@ -701,6 +761,15 @@ impl PlaybackCore {
         fg.base_gain = from_gain;
         fg.fade_gen = gen;
         gen
+    }
+
+    pub fn reset_fade(&self) {
+        let mut fade = self.fade_gate.lock().unwrap();
+        fade.fade_gen = self.fade_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        fade.active = None;
+        fade.done_target = None;
+        fade.pending_load = None;
+        fade.base_gain = 1.0;
     }
 
     /// 消費完成通知：執行對應動作並清除 done_target。由命令執行緒呼叫。
@@ -967,7 +1036,7 @@ impl PlaybackCore {
 
     /// 從 FadeGate 取得當前 fade gain 並推進進度；段落結束時發布完成通知。
     /// 僅於實際逐樣本輸出出口呼叫一次（不在 fill() 中套用，避免重複衰減）。
-    fn apply_fade_gain_to_sample(&self, s: Option<f32>) -> Option<f32> {
+    pub(crate) fn apply_fade_gain_to_sample(&self, s: Option<f32>) -> Option<f32> {
         match s {
             Some(s) => {
                 if let Ok(mut fg) = self.fade_gate.lock() {
@@ -1015,7 +1084,7 @@ impl PlaybackCore {
 
     /// 同檔相鄰分軌的延續交接：只切換身分與中繼資料，不切斷來源、不重建管線。
     /// 回 true 時 caller 應直接 continue，讓同一來源繼續被讀取。
-    fn try_continue_adjacent(&self) -> bool {
+    pub(crate) fn try_continue_adjacent(&self) -> bool {
         // 在同一次交接鎖臨界區內決定並複製 B；鎖外不再重讀身分。
         let (old_token, next) = {
             let mut fg = self.fade_gate.lock().unwrap();
@@ -1142,7 +1211,7 @@ impl PlaybackCore {
 
     /// 從協調器安裝下一軌；串流軌同時標記背景開流結果可安裝。
     fn install_next_for_boundary(&self) -> bool {
-        let Some(next_track) = self.next_coordinator.take_next() else {
+        let Some(next_track) = self.next_coordinator.take_memory_next() else {
             return false;
         };
         let _ = self.install_next_track(next_track);
@@ -1193,7 +1262,9 @@ impl PlaybackCore {
             // 3.5 分軌終點檢查：在拉取任何上游樣本之前判斷，避免讀到界外資料
             if self.cue_boundary_reached() {
                 // 同檔相鄰分軌：不排尾、不安裝，直接沿用同一來源往下讀。
-                if self.try_continue_adjacent() {
+                let fading_out = self.fade_gate.lock().unwrap().active.as_ref()
+                    .is_some_and(|fade| fade.target != FadeTarget::None);
+                if !fading_out && self.try_continue_adjacent() {
                     continue;
                 }
                 self.flush_current_track_tail();
@@ -1206,7 +1277,9 @@ impl PlaybackCore {
                 } else {
                     true
                 };
-                if boundary_allows_install && self.install_next_for_boundary() {
+                if boundary_allows_install && !self.output_boundary_mode.load(Ordering::Acquire)
+                    && self.install_next_for_boundary()
+                {
                     continue;
                 }
                 let dsp_out_empty = self.dsp_out.lock().unwrap().is_empty();
@@ -1227,7 +1300,8 @@ impl PlaybackCore {
             // 4. track_out 不足兩個樣本，拉上游（優先串流軌，然後 TrackChain 軌）
             // gap_ms > 0 時關掉鏈的檔尾交接，讓上游 None 分支排尾並進入 WaitingForNext。
             // gap 先讀出再取鏈鎖，避免在鏈鎖內嵌套 EqShared 鎖。
-            let allow_eof_handoff = self.eq_shared.get().gap_ms == 0;
+            let allow_eof_handoff = self.eq_shared.get().gap_ms == 0
+                && !self.output_boundary_mode.load(Ordering::Acquire);
             let sample = self.next_stream().or_else(|| {
                 let mut chain = self.track_chain.lock().unwrap();
                 chain.as_mut().and_then(|c| {
@@ -1281,8 +1355,10 @@ impl PlaybackCore {
 
     /// 從串流軌來源取一個 48kHz（原生）樣本；無來源或來源結束回傳 None。
     fn next_stream(&self) -> Option<f32> {
-        let mut src = self.stream_source.lock().unwrap();
-        src.as_mut().and_then(|s| s.next())
+        let mut source = self.stream_source.lock().unwrap().take()?;
+        let sample = source.next();
+        *self.stream_source.lock().unwrap() = Some(source);
+        sample
     }
 
     /// 設定串流軌來源（命令執行緒換軌時呼叫）。
@@ -1321,7 +1397,7 @@ impl PlaybackCore {
     }
 
     /// 只取回收佇列鎖、推入項目後立即釋放；來源即使在音訊端也很可能是昂貴的析構。
-    fn defer_source(&self, src: Box<dyn Iterator<Item = f32> + Send>) {
+    pub(crate) fn defer_source(&self, src: Box<dyn Iterator<Item = f32> + Send>) {
         self.reclaim_inflight.fetch_add(1, Ordering::AcqRel);
         self.deferred.lock().unwrap().push_back(Deferred::Source(src));
     }
@@ -1560,6 +1636,23 @@ impl PlaybackCore {
     /// 套用 DSP 至立體聲幀：EQ → 速度/節奏/音高 (RateStage) → 響度補償 → FxChain → 正規化 → 限幅。
     /// 輸入一個立體聲幀 `[L, R]`，輸出零到多個處理後樣本（交錯立體聲）追加至 `out`。
     fn apply_dsp_block(&self, frame: &[f32; 2], out: &mut Vec<f32>) {
+        self.process_output_frame(frame, INTERNAL_SAMPLE_RATE, out);
+    }
+
+    pub(crate) fn set_output_dsp_rate(&self, sample_rate: u32) {
+        let norm_gain = self.track_resampler.lock().unwrap().as_ref()
+            .and_then(|resampler| resampler.current_track.as_ref()).map_or(1.0, |track| track.norm_gain);
+        if let Some(eq) = self.eq_processor.lock().unwrap().as_mut() {
+            eq.set_norm_gain(norm_gain);
+            eq.set_sample_rate(sample_rate);
+        }
+        let channels = INTERNAL_CHANNELS as usize;
+        *self.fx_chain.lock().unwrap() = Some(FxChain::new(sample_rate, channels));
+        *self.rate_stage.lock().unwrap() = Some(RateStage::new(channels, sample_rate));
+        *self.loudness_shelves.lock().unwrap() = LoudnessShelves::new(channels);
+    }
+
+    pub(crate) fn process_output_frame(&self, frame: &[f32; 2], sample_rate: u32, out: &mut Vec<f32>) {
         // 取得參數快照（命令執行緒更新，音訊執行緒讀取；快照後立即釋放鎖）
         let fx_params = {
             let p = self.dsp_params.lock().unwrap();
@@ -1587,55 +1680,19 @@ impl PlaybackCore {
             }
         }
 
-        // 響度補償：在 RateStage 後、FxChain 前套用
-        {
-            let mut shelves = self.loudness_shelves.lock().unwrap();
-            shelves.maybe_retune(&self.eq_shared, INTERNAL_SAMPLE_RATE);
+        for frame in tmp_out.chunks_exact(2) {
+            self.process_output_post([frame[0], frame[1]], &fx_params, sample_rate, out);
         }
+    }
 
-        // 對每個輸出立體聲幀套用響度補償 → FxChain → 正規化 → 限幅
-        let mut frames_out: Vec<f32> = Vec::new();
-        for chunk in tmp_out.chunks(2) {
-            if chunk.len() < 2 {
-                continue; // 不完整的幀，捨棄
-            }
-            let mut l = chunk[0];
-            let mut r = chunk[1];
-
-            // 響度補償擱架
-            {
-                let mut shelves = self.loudness_shelves.lock().unwrap();
-                (l, r) = shelves.process(l, r);
-            }
-
-            // FxChain 音效（立體聲幀）
-            {
-                let mut fx = self.fx_chain.lock().unwrap();
-                if let Some(mut p) = fx.as_mut() {
-                    p.set(&fx_params);
-                    let mut f = [l, r];
-                    p.frame(&mut f);
-                    l = f[0];
-                    r = f[1];
-                }
-            }
-
-            // 正規化
-            if self.normalize() {
-                let norm = f32::from_bits(self.current_norm_gain_bits.load(Ordering::Acquire) as u32);
-                let g = norm.clamp(0.0, 8.0);
-                l = l * g;
-                r = r * g;
-            }
-
-            // 限幅
-            l = l.clamp(-1.0, 1.0);
-            r = r.clamp(-1.0, 1.0);
-
-            frames_out.push(l);
-            frames_out.push(r);
+    pub(crate) fn finish_output_rate_stage(&self, fx: &FxParams, sample_rate: u32, out: &mut Vec<f32>) {
+        let mut samples = Vec::new();
+        if let Some(stage) = self.rate_stage.lock().unwrap().as_mut() {
+            stage.run(&[], fx, true, &mut samples);
         }
-        out.extend_from_slice(&frames_out);
+        for frame in samples.chunks_exact(2) {
+            self.process_output_post([frame[0], frame[1]], fx, sample_rate, out);
+        }
     }
 
     /// 套用後段 DSP 至立體聲幀：響度補償 → FxChain → 正規化 → 限幅（不重複 EQ 與 RateStage）。
@@ -1647,13 +1704,15 @@ impl PlaybackCore {
             p.clone().unwrap_or_default()
         };
 
-        let mut l = frame[0];
-        let mut r = frame[1];
+        self.process_output_post(*frame, &fx_params, INTERNAL_SAMPLE_RATE, out);
+    }
+
+    fn process_output_post(&self, [mut l, mut r]: [f32; 2], fx_params: &FxParams, sample_rate: u32, out: &mut Vec<f32>) {
 
         // 響度補償：在 FxChain 前套用
         {
             let mut shelves = self.loudness_shelves.lock().unwrap();
-            shelves.maybe_retune(&self.eq_shared, INTERNAL_SAMPLE_RATE);
+            shelves.maybe_retune(&self.eq_shared, sample_rate);
             (l, r) = shelves.process(l, r);
         }
 
@@ -1661,7 +1720,7 @@ impl PlaybackCore {
         {
             let mut fx = self.fx_chain.lock().unwrap();
             if let Some(mut p) = fx.as_mut() {
-                p.set(&fx_params);
+                p.set(fx_params);
                 let mut f = [l, r];
                 p.frame(&mut f);
                 l = f[0];
@@ -2016,7 +2075,7 @@ impl Iterator for TrackChain {
                         continue;
                     } else if let Some(coord) = &self.coordinator {
                         // 唯一交接點：從待播槽 take 下一軌
-                        if let Some(prepared) = coord.take_next() {
+                        if let Some(prepared) = coord.take_memory_next() {
                             if let Some(item) = prepared_to_trackchain_item(&prepared) {
                                 self.take_next(Some(item));
                                 continue;
@@ -2215,6 +2274,10 @@ impl TrackResampler {
     /// 自 set_track 後是否已有輸入 frame；剛由 install_next_track 建立的重取樣器為 false。
     pub fn has_consumed_input(&self) -> bool {
         self.consumed_native_frames > 0 || self.frames_in_buffer > 0
+    }
+
+    pub(crate) fn decoded_layout(&self) -> Option<(u32, u16)> {
+        self.current_track.as_ref().map(|track| (track.sample_rate, track.channels))
     }
 
     /// 設定來源絕對位置起點（載入或 seek 時呼叫，只加一次分軌起點）。
@@ -2582,6 +2645,7 @@ pub struct OutputProxy {
     /// 輸出緩衝（裝置格式樣本）
     out_buffer: Vec<f32>,
     out_pos: usize,
+    pending_fade: Option<(FadeTarget, u64)>,
 }
 
 impl OutputProxy {
@@ -2592,6 +2656,7 @@ impl OutputProxy {
             id,
             out_buffer: Vec::new(),
             out_pos: 0,
+            pending_fade: None,
         }
     }
 
@@ -2605,6 +2670,7 @@ impl OutputProxy {
         self.device_converter.rebuild(device_sample_rate);
         self.out_buffer.clear();
         self.out_pos = 0;
+        self.pending_fade = None;
     }
 }
 
@@ -2625,6 +2691,14 @@ impl Iterator for OutputProxy {
             if self.out_pos < self.out_buffer.len() {
                 let s = self.out_buffer[self.out_pos];
                 self.out_pos += 1;
+                if self.out_pos == self.out_buffer.len() {
+                    if let Some((target, generation)) = self.pending_fade.take() {
+                        let mut fade = self.core.fade_gate.lock().unwrap();
+                        if generation == fade.fade_gen {
+                            fade.done_target = Some((target, generation));
+                        }
+                    }
+                }
                 return Some(s);
             }
 
@@ -2647,6 +2721,9 @@ impl Iterator for OutputProxy {
 
             let mut out = Vec::new();
             self.device_converter.process(&batch, &mut out);
+            // 基準路徑以代理緩衝交付為邊界，等最後一個樣本被取走才通知引擎。
+            let pending = self.core.consume_done_target();
+            self.pending_fade = pending.or(self.pending_fade.take());
             self.out_buffer = out;
             self.out_pos = 0;
         }
@@ -2842,6 +2919,7 @@ pub struct NextCoordinator {
     pending_tx: Option<Sender<PrepareRequest>>,
     pending_rx: Receiver<PrepareRequest>,
     worker_handle: Option<thread::JoinHandle<()>>,
+    wake: Arc<std::sync::OnceLock<Sender<()>>>,
     cancel_flag: Arc<AtomicBool>,
     /// SE9：回收期間凍結新準備工作，避免回收中接受新請求導致 handle 競爭
     preparing_frozen: AtomicBool,
@@ -2880,6 +2958,7 @@ impl NextCoordinator {
             pending_tx: Some(pending_tx),
             pending_rx,
             worker_handle: None,
+            wake: Arc::new(std::sync::OnceLock::new()),
             cancel_flag: cancel_flag.clone(),
             preparing_frozen: AtomicBool::new(false),
         };
@@ -2890,9 +2969,14 @@ impl NextCoordinator {
         coord
     }
 
+    pub fn set_wake_sender(&self, wake: Sender<()>) {
+        let _ = self.wake.set(wake);
+    }
+
     fn spawn_worker(&self, cancel_flag: Arc<AtomicBool>) -> thread::JoinHandle<()> {
         let pending_rx = self.pending_rx.clone();
         let completion_tx = self.completion_tx.clone();
+        let wake = self.wake.clone();
 
         thread::spawn(move || {
             loop {
@@ -2911,7 +2995,12 @@ impl NextCoordinator {
                 let mut sent = false;
                 while !sent && !cancel_flag.load(Ordering::Relaxed) {
                     match completion_tx.send_timeout((result.clone(), request.generation), Duration::from_millis(100)) {
-                        Ok(()) => sent = true,
+                        Ok(()) => {
+                            sent = true;
+                            if let Some(wake) = wake.get() {
+                                let _ = wake.try_send(());
+                            }
+                        }
                         Err(SendTimeoutError::Timeout(_)) => continue,
                         Err(SendTimeoutError::Disconnected(_)) => break,
                     }
@@ -3122,6 +3211,15 @@ impl NextCoordinator {
         }
     }
 
+    fn take_memory_next(&self) -> Option<PreparedTrack> {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.as_ref().is_some_and(|track| matches!(track.data, TrackData::Memory(_))) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
     pub fn current_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -3266,7 +3364,7 @@ fn prepare_track(request: &PrepareRequest) -> Result<PreparedTrack, String> {
                         })
                     } else {
                         // 短檔：整首解碼進記憶體，預檢後關閉 handle
-                        let mut samples: Vec<f32> = stream.by_ref().collect();
+                        let mut samples = stream.read_memory_pcm()?;
                         let sample_rate = stream.sample_rate().max(1);
                         let channels = stream.channels().max(1);
                         // CUE 分軌一律不去除靜音；一般歌曲維持原設定。
@@ -3302,6 +3400,7 @@ fn prepare_track(request: &PrepareRequest) -> Result<PreparedTrack, String> {
                         })
                     }
                 }
+                Err(error) if error.starts_with(crate::audio_decode::INTEGRITY_ERROR_PREFIX) => Err(error),
                 Err(_) => {
                     // symphonia 失敗，改用同一已驗證 handle 的最終路徑走 ffmpeg。
                     drop(file_for_stream);
@@ -3351,8 +3450,10 @@ fn prepare_ffmpeg_impl(
     let streams = value["streams"].as_array().ok_or("無音訊串流")?;
     let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio").ok_or("無音訊串流")?;
 
-    let sample_rate = audio_stream["sample_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
-    let channels = audio_stream["channels"].as_u64().unwrap_or(0) as u16;
+    let codec = audio_stream["codec_name"].as_str().unwrap_or("");
+    let declared_rate = audio_stream["sample_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
+    let declared_channels = audio_stream["channels"].as_u64().unwrap_or(0);
+    let (sample_rate, channels) = crate::audio_decode::ffmpeg_playback_layout(codec, declared_rate, declared_channels)?;
     let duration = value["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok());
     let file_duration_ms = duration.map(|d| (d * 1000.0) as i64).unwrap_or(0);
     let duration_ms = cue_duration_ms(request.cue_start_ms, request.cue_end_ms, file_duration_ms);
@@ -5587,6 +5688,47 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "需要 48 kHz Windows 共享輸出端點"]
+    fn phase_a_cue_marks_continuous_at_confirmed_shared_output() {
+        use crate::output_backend::{playback::PlaybackOutput, OutputFormat, SampleType};
+
+        let input: Vec<f32> = (0..CONTINUE_RATE as usize * 5)
+            .map(|n| (n as f32 * 2.0 / (CONTINUE_RATE as f32 * 5.0) - 1.0) * 0.01)
+            .collect();
+        let reference = continuation_memory_core(&input, CONTINUE_END_MS);
+        let (expected, _) = collect_continuation(&reference, 144_000, 999);
+        let core = continuation_stream_core(&input, CONTINUE_SPLIT_MS, Arc::new(AtomicUsize::new(0)));
+        let next = setup_adjacent_split(&core, 100);
+        let (notify, events) = bounded(1);
+        let mut output = PlaybackOutput::new(notify);
+        output.captured = Some(Vec::new());
+        let format = OutputFormat::stereo(48000, SampleType::Float, 32);
+        let mut sent = 0;
+        for limit in [24_000, expected.len() / 2] {
+            output.ensure(format).unwrap();
+            assert_eq!(output.rate(), Some(48000));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while sent < limit {
+                output.refresh();
+                for _ in 0..output.slots().min(limit - sent) {
+                    output.push([core.next().unwrap(), core.next().unwrap()]);
+                    sent += 1;
+                }
+                if sent < limit {
+                    assert!(Instant::now() < deadline);
+                    let _ = events.recv_timeout(Duration::from_millis(100));
+                }
+            }
+            output.drain_close().unwrap();
+        }
+        let presented: Vec<_> = output.captured.take().unwrap().into_iter().flatten().collect();
+        assert_eq!(core.now_token(), next.token);
+        assert_samples_match(&expected, &presented);
+        println!("CUE 串流經重開及相鄰分軌仍與單軌對照一致，確認呈現 {} 幀", presented.len() / 2);
+    }
+
     /// 交接後 seek 依據的快照必須指向新軌，實體檔路徑不變。
     #[test]
     fn continue_adjacent_then_snapshot_points_to_new_track() {
@@ -5666,6 +5808,64 @@ mod tests {
     const AC_ALBUM_END_MS: i64 = 30_000;
     const AC_LONG_SPLIT_MS: i64 = 480_267;
 
+    /// 產品從檔案 handle 取得的是 `\\?\` extended path；某些 ffmpeg 版本不接受，
+    /// 先把可接受的 ffmpeg 放到 PATH 最前，避免真實驗收被工具版本差異干擾。
+    fn ac_real_pin_ffmpeg_for_extended_path(fixture: &std::path::Path) {
+        let probe = fixture.join("album.flac");
+        let probe_text = probe.to_string_lossy().replace('/', "\\");
+        let extended = if probe_text.starts_with(r"\\?\") {
+            probe_text
+        } else {
+            format!(r"\\?\{probe_text}")
+        };
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for entry in path_var.split(sep) {
+            if entry.is_empty() {
+                continue;
+            }
+            let exe = std::path::Path::new(entry).join("ffmpeg.exe");
+            if !exe.is_file() {
+                continue;
+            }
+            // 用與 prepare_ffmpeg_impl 相同的解碼輸出格式探測，避免只支援 -f null 的版本誤過。
+            let ss = "0.000".to_string();
+            let channels = "2".to_string();
+            let sample_rate = "44100".to_string();
+            let ok = std::process::Command::new(&exe)
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-ss",
+                    &ss,
+                    "-i",
+                    &extended,
+                    "-f",
+                    "f32le",
+                    "-ac",
+                    &channels,
+                    "-ar",
+                    &sample_rate,
+                    "-",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                if path_var.split(sep).next() != Some(entry) {
+                    std::env::set_var("PATH", format!("{entry}{sep}{path_var}"));
+                }
+                return;
+            }
+        }
+        println!("警告：找不到接受 extended path 的 ffmpeg，準備路徑可能失敗");
+    }
+
     /// AC 真實素材：從 SONICLEDGER_AC_DIR 複製到暫存資料夾後再操作，不改動素材本身。
     fn ac_real_fixture() -> Option<tempfile::TempDir> {
         let Ok(value) = std::env::var("SONICLEDGER_AC_DIR") else {
@@ -5687,6 +5887,7 @@ mod tests {
             std::fs::copy(&from, dir.path().join(name))
                 .unwrap_or_else(|e| panic!("複製 AC 素材失敗 {}：{e}", from.display()));
         }
+        ac_real_pin_ffmpeg_for_extended_path(dir.path());
         Some(dir)
     }
 

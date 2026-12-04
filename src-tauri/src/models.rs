@@ -299,6 +299,13 @@ pub struct DbState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
+    pub(crate) output: crate::output_control::OutputStatus,
+    /// P1-5 的引擎路線，設定與顯示由後續階段接入。
+    pub output_state: String,
+    pub active_output_mode: Option<String>,
+    pub active_output_rate_hz: Option<u32>,
+    pub bit_perfect: bool,
+    pub bit_perfect_reason: Option<String>,
     pub position_ms: i64,
     pub duration_ms: i64,
     pub is_playing: bool,
@@ -362,6 +369,12 @@ pub struct EngineSnapshot {
 impl Default for EngineSnapshot {
     fn default() -> Self {
         Self {
+            output: crate::output_control::OutputStatus::default(),
+            output_state: "idle".into(),
+            active_output_mode: None,
+            active_output_rate_hz: None,
+            bit_perfect: false,
+            bit_perfect_reason: Some("not_playing".into()),
             position_ms: 0,
             duration_ms: 0,
             is_playing: false,
@@ -409,7 +422,7 @@ impl Default for EngineSnapshot {
 
 /// 播放器狀態（由 Tauri manage 掛載）
 pub struct PlayerState {
-    pub tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PlayerCommand>>>,
+    pub tx: std::sync::Mutex<Option<crossbeam_channel::Sender<PlayerCommand>>>,
     pub status: std::sync::Arc<std::sync::Mutex<EngineSnapshot>>,
 }
 
@@ -694,6 +707,16 @@ impl Default for FadeGate {
 /// 播放控制命令（音訊執行緒透過 mpsc 接收，避免在 UI 執行緒解碼）
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
+    SetExclusiveOutput { enabled: bool },
+    #[cfg(all(test, windows))]
+    OpenOutputProbe {
+        exclusive: bool,
+        reply: crossbeam_channel::Sender<Result<crate::output_backend::wasapi_exclusive::Negotiated, crate::output_backend::Fault>>,
+    },
+    #[cfg(all(test, windows))]
+    CloseOutputProbe {
+        reply: crossbeam_channel::Sender<Result<crate::output_backend::Progress, crate::output_backend::Fault>>,
+    },
     Load {
         path: String,
         song_id: i64,
@@ -757,7 +780,14 @@ pub enum PlayerCommand {
     SetPreamp { db: f32 },
     SetEqEnabled { enabled: bool },
     SetFx { fx: crate::dsp::FxParams },
-    SetOutput { name: String },
+    LegacyOutput { name: String, reply: crossbeam_channel::Sender<Result<crate::output_control::OutputReply, crate::output_control::OutputError>> },
+    OutputOptions { probe: bool, reply: crossbeam_channel::Sender<Result<crate::output_control::OutputOptions, crate::output_control::OutputError>> },
+    ConfigureOutput {
+        mode: crate::output_control::OutputMode,
+        device_id: Option<String>,
+        deadline: std::time::Instant,
+        reply: crossbeam_channel::Sender<Result<crate::output_control::OutputReply, crate::output_control::OutputError>>,
+    },
     SetNormalize { enabled: bool },
     SetReplayGainMode { mode: ReplayGainMode, is_album_context: Option<bool> },
     SetVolumeNormalization { mode: VolumeNormalization, is_album_context: Option<bool> },

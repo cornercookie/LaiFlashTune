@@ -7,6 +7,7 @@ description = "本地音樂播放器 — 可攜式、無雲端、以 Tauri v2 + 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+asio = ["cpal/asio", "dep:asio-sys"]
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
@@ -46,8 +47,19 @@ souvlaki = "0.7"
 # rubato 0.16.x：SincFixedIn process(&[channel_frames], None) API
 rubato = "0.16"
 
+[target.'cfg(windows)'.dependencies]
+cpal = "=0.15.3"
+asio-sys = { version = "=0.2.1", optional = true }
+rtrb = "=0.3.2"
+wasapi = "=0.20.0"
+windows = { version = "=0.62.2", features = ["Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[patch.crates-io]
+asio-sys = { path = "vendor/asio-sys" }
+symphonia-bundle-flac = { path = "vendor/symphonia-bundle-flac" }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-configure-output"
+description = "Enables the player_configure_output command without any pre-configured scope."
+commands.allow = ["player_configure_output"]
+
+[[permission]]
+identifier = "deny-player-configure-output"
+description = "Denies the player_configure_output command without any pre-configured scope."
+commands.deny = ["player_configure_output"]

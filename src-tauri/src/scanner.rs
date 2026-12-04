@@ -2266,6 +2266,11 @@ FILE "Album.flac" WAVE
             std::fs::copy(&from, dir.path().join(name))
                 .unwrap_or_else(|e| panic!("複製 AC 素材失敗 {}：{e}", from.display()));
         }
+        // 冷启动时外部 ffprobe 可能讓首筆探測逾時；先喚醒工具與檔案快取。
+        // 正式斷言仍只看 resolve_cue_tracks 回傳的內容，不放寬任何期望。
+        for name in ["album.flac", "long.flac", "other.flac"] {
+            let _ = ffprobe_meta(&dir.path().join(name));
+        }
         Some(dir)
     }
 

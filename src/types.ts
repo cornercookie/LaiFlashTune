@@ -132,7 +132,45 @@ export interface ScanError {
   reason: string;
 }
 
+export type OutputMode = 'wasapi_shared' | 'wasapi_exclusive' | 'asio';
+export type OutputState = 'idle' | 'standby' | 'switching' | 'ready' | 'fallback' | 'unavailable';
+export interface OutputError { code: string; message: string }
+export interface OutputFormat {
+  sampleRateHz: number;
+  channels: number;
+  channelMask: number | null;
+  sampleType: 'pcm_int' | 'pcm_float';
+  containerBits: number | null;
+  validBits: number | null;
+}
+export interface OutputStatus {
+  requestedMode: OutputMode;
+  requestedDeviceId: string | null;
+  activeMode: OutputMode | null;
+  activeDeviceId: string | null;
+  activeDeviceLabel: string | null;
+  state: OutputState;
+  sourceFormat: OutputFormat | null;
+  activeFormat: OutputFormat | null;
+  bitPerfect: boolean;
+  bitPerfectReason: OutputError | null;
+  issue: OutputError | null;
+  revision: number;
+}
+export interface OutputDevice { deviceId: string; label: string; isDefault: boolean }
+export interface OutputOption { mode: OutputMode; devices: OutputDevice[]; allowsDefault: boolean }
+export interface OutputOptions {
+  options: OutputOption[];
+  asioProbeState: 'not_supported' | 'not_probed' | 'target_checked' | 'deferred' | 'complete' | 'failed';
+}
+export interface OutputReply {
+  outcome: 'applied' | 'retained_previous' | 'fallback_shared' | 'unavailable';
+  output: OutputStatus;
+  persisted: boolean;
+}
+
 export interface EngineSnapshot {
+  output: OutputStatus;
   position_ms: number;
   duration_ms: number;
   is_playing: boolean;

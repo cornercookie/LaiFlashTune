@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "player_set_eq", "player_set_preamp", "player_set_eq_enabled", "player_set_fx",
     "eq_response_cmd",
     "player_output_devices", "player_set_output", "player_set_normalize", "player_set_crossfade",
+    "player_output_options", "player_configure_output",
     "player_play_url",
     "player_set_replaygain_mode", "player_set_volume_normalization", "player_set_rg_preamp_has",
     "player_set_rg_preamp_none", "player_set_album_context",
@@ -45,6 +46,8 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    #[cfg(feature = "asio")]
+    check_asio_sdk();
     let attributes = tauri_build::Attributes::default()
         .app_manifest(tauri_build::AppManifest::new().commands(&COMMANDS));
     tauri_build::try_build(attributes).expect("tauri build failed");
@@ -62,4 +65,18 @@ fn main() {
     ));
     fs::write(&manifest, content).expect("寫入 commands_manifest.rs 失敗");
     println!("cargo:rerun-if-changed=build.rs");
+}
+
+#[cfg(feature = "asio")]
+fn check_asio_sdk() {
+    const HEADERS: [&str; 3] = ["common/asio.h", "common/asiosys.h", "host/asiodrivers.h"];
+    println!("cargo:rerun-if-env-changed=CPAL_ASIO_DIR");
+    let directory = env::var_os("CPAL_ASIO_DIR").map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .expect("ASIO SDK gate: CPAL_ASIO_DIR must point to an existing absolute directory");
+    for header in HEADERS {
+        let path = directory.join(header);
+        assert!(path.is_file(), "ASIO SDK gate: missing {header}");
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }

@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use crate::playback_pipeline::CancelHandle;
 use crate::tools::locate;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder as SymDecoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{CodecParameters, Decoder as SymDecoder, DecoderOptions, CODEC_TYPE_NULL};
+use crate::native_pcm::{self, Container, NativeFormat};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
@@ -27,6 +28,7 @@ use symphonia::core::units::{Time, TimeBase};
 
 const MAX_DECODE_ERRORS: usize = 10; // SE7：解碼錯誤跨封包累計，超過即終止
 const MAX_PACKET_BYTES: usize = 256 * 1024; // SE7：Symphonia 單封包上限
+pub(crate) const INTEGRITY_ERROR_PREFIX: &str = "音訊完整性檢查失敗：";
 const FFPROBE_MAX_BYTES: usize = 64 * 1024; // SE6：ffprobe stdout 上限
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10); // SE6：ffprobe 總逾時
 
@@ -307,7 +309,15 @@ pub struct SymStream {
     buf_frames: u64,
     pos: usize,
     len: usize,
-    skip_samples: usize,
+    skip_frames: usize,
+    seek_packets_left: Option<u16>,
+    codec: CodecParameters,
+    container: Option<Container>,
+    native_only: bool,
+    native_format: Option<NativeFormat>,
+    native_frames: Vec<[i32; 2]>,
+    failure: Option<&'static str>,
+    failure_signal: Arc<AtomicBool>,
     channels: u16,
     sample_rate: u32,
     duration_ms: Option<i64>,
@@ -316,13 +326,81 @@ pub struct SymStream {
     decode_errors: usize,
 }
 
+fn playback_format(rate: Option<u32>, channels: Option<usize>) -> bool {
+    rate.is_none_or(|rate| (8000..=384000).contains(&rate))
+        && channels.is_none_or(|channels| (1..=8).contains(&channels))
+}
+
+pub(crate) fn ffmpeg_playback_layout(codec: &str, rate: u32, channels: u64) -> Result<(u32, u16), String> {
+    let (rate, channels) = if codec.starts_with("dsd") {
+        ((rate / 32).min(176400), 2)
+    } else {
+        (rate, channels)
+    };
+    let channels = usize::try_from(channels).map_err(|_| "音訊聲道數超出播放範圍")?;
+    if !playback_format(Some(rate), Some(channels)) {
+        return Err("音訊取樣率或聲道數超出播放範圍".into());
+    }
+    Ok((rate, channels as u16))
+}
+
+fn checked_seek_skip(time_base: Option<TimeBase>, rate: u32, requested: u64, actual: u64) -> Result<usize, String> {
+    let error = || "音訊定位超出可驗證的時間範圍".to_owned();
+    let delta = requested.checked_sub(actual).ok_or_else(error)?;
+    if delta == 0 { return Ok(0); }
+    let base = time_base.filter(|time| time.numer > 0 && time.denom > 0).ok_or_else(error)?;
+    if !playback_format(Some(rate), None) { return Err(error()); }
+    let frames = u128::from(delta)
+        .checked_mul(u128::from(base.numer))
+        .and_then(|value| value.checked_mul(u128::from(rate)))
+        .and_then(|value| value.checked_div(u128::from(base.denom)))
+        .ok_or_else(error)?;
+    if frames > u128::from(rate) * 30 { return Err(error()); }
+    usize::try_from(frames).map_err(|_| error())
+}
+
+#[cfg(test)]
+#[test]
+fn playback_seek_requires_bounded_valid_time_base() {
+    assert_eq!(checked_seek_skip(Some(TimeBase::new(1, 48000)), 48000, 100, 4), Ok(96));
+    assert!(checked_seek_skip(None, 48000, 1, 0).is_err());
+    assert!(checked_seek_skip(Some(TimeBase::new(1, 48000)), 48000, 0, 1).is_err());
+    assert!(checked_seek_skip(Some(TimeBase::new(1, 48000)), 48000, 1_440_001, 0).is_err());
+    assert!(!playback_format(Some(7999), Some(2)));
+    assert!(!playback_format(Some(48000), Some(9)));
+    assert!(playback_format(Some(384000), Some(8)));
+}
+
+#[cfg(test)]
+#[test]
+fn sec1_seek_packet_budget_is_enforced_before_reading() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("seek.wav");
+    crate::native_pcm::write_marker_wave(&path, 48_000, 16, &[[1, 2]; 64]);
+    let mut file = File::open(&path).unwrap();
+    let mut stream = SymStream::open(&mut file, &path, 0).unwrap();
+    stream.seek_packets_left = Some(0);
+    assert!(!stream.refill());
+    assert!(stream.decode_failure().unwrap().contains("封包預算"));
+    assert!(stream.failure_signal().load(Ordering::Acquire));
+}
+
 impl SymStream {
     /// 開檔並（可選）精準跳到 start_ms。回傳時已解出第一個封包，channels / sample_rate 可信。
     /// 接受已驗證的 File handle 與原始路徑（用於 hint 副檔名），避免重新開檔競態。
     pub fn open(file: &mut File, path: &Path, start_ms: i64) -> Result<Self, String> {
+        Self::open_mode(file, path, start_ms, false)
+    }
+
+    pub fn open_native(file: &mut File, path: &Path, start_ms: i64) -> Result<Self, String> {
+        Self::open_mode(file, path, start_ms, true)
+    }
+
+    fn open_mode(file: &mut File, path: &Path, start_ms: i64, native_only: bool) -> Result<Self, String> {
         // SE7：配置前封包上限預檢，作為 open() 內部的第二道防禦線；
         // 直接呼叫 open() 的所有路徑皆先經過此預檢，超標則拒絕不繼續開檔。
         precheck_packet_budget(file)?;
+        let container = native_pcm::identify(file).map_err(|_| "無法確認音訊容器")?;
         let mss = MediaSourceStream::new(Box::new(file.try_clone().map_err(|e| format!("複製 handle 失敗: {e}"))?), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -340,9 +418,14 @@ impl SymStream {
             .ok_or_else(|| "檔案內沒有可解碼的音軌".to_string())?;
         let track_id = track.id;
         let params = track.codec_params.clone();
+        if !playback_format(params.sample_rate, params.channels.map(|channels| channels.count())) {
+            return Err(format!("{INTEGRITY_ERROR_PREFIX}取樣率或聲道數超出播放範圍"));
+        }
         let decoder = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
-            .map_err(|e| format!("不支援的編碼: {e}"))?;
+            .map_err(|e| if container == Some(Container::Flac) {
+                format!("{INTEGRITY_ERROR_PREFIX}FLAC 解碼器拒絕串流格式")
+            } else { format!("不支援的編碼: {e}") })?;
         let duration_ms = params.time_base.zip(params.n_frames).map(|(tb, n)| {
             let t = tb.calc_time(n);
             (t.seconds as f64 * 1000.0 + t.frac * 1000.0) as i64
@@ -356,7 +439,15 @@ impl SymStream {
             buf_frames: 0,
             pos: 0,
             len: 0,
-            skip_samples: 0,
+            skip_frames: 0,
+            seek_packets_left: None,
+            codec: params.clone(),
+            container,
+            native_only,
+            native_format: None,
+            native_frames: Vec::new(),
+            failure: None,
+            failure_signal: Arc::new(AtomicBool::new(false)),
             channels: params.channels.map(|c| c.count() as u16).unwrap_or(0),
             sample_rate: params.sample_rate.unwrap_or(0),
             duration_ms,
@@ -364,10 +455,15 @@ impl SymStream {
             decode_errors: 0,
         };
         if start_ms > 0 {
-            s.seek_ms(start_ms)?;
+            s.seek_ms(start_ms).map_err(|error| format!("{INTEGRITY_ERROR_PREFIX}{error}"))?;
         }
-        if !s.refill() && (s.channels == 0 || s.sample_rate == 0) {
-            return Err("未解碼到任何音訊樣本".into());
+        if !s.refill() {
+            if let Some(error) = s.failure {
+                return Err(format!("{INTEGRITY_ERROR_PREFIX}{error}"));
+            }
+            if s.channels == 0 || s.sample_rate == 0 || start_ms > 0 || native_only {
+                return Err("未解碼到任何音訊樣本".into());
+            }
         }
         if s.channels == 0 || s.sample_rate == 0 {
             return Err("無法取得聲道或取樣率".into());
@@ -379,8 +475,37 @@ impl SymStream {
         self.duration_ms
     }
 
+    pub fn native_format(&self) -> Option<NativeFormat> {
+        self.native_format
+    }
+
+    pub(crate) fn decode_failure(&self) -> Option<&'static str> { self.failure }
+
+    pub(crate) fn failure_signal(&self) -> Arc<AtomicBool> {
+        self.failure_signal.clone()
+    }
+
+    pub(crate) fn read_memory_pcm(&mut self) -> Result<Vec<f32>, String> {
+        const MAX_SAMPLES: usize = 400 * 1024 * 1024 / std::mem::size_of::<f32>();
+        let pcm: Vec<_> = self.by_ref().take(MAX_SAMPLES).collect();
+        if pcm.len() == MAX_SAMPLES { return Err("音訊超出記憶體緩衝上限".into()); }
+        if let Some(error) = self.decode_failure() { return Err(error.into()); }
+        Ok(pcm)
+    }
+
+    pub fn next_native(&mut self) -> Result<Option<[i32; 2]>, &'static str> {
+        if !self.native_only { return Err("音訊來源未開啟原生模式"); }
+        if self.pos >= self.len && !self.refill() {
+            return self.failure.map_or(Ok(None), Err);
+        }
+        let frame = self.native_frames[self.pos];
+        self.pos += 1;
+        Ok(Some(frame))
+    }
+
     fn seek_ms(&mut self, ms: i64) -> Result<(), String> {
-        let time = Time::from(ms.max(0) as f64 / 1000.0);
+        let millis = ms.max(0) as u64;
+        let time = Time::new(millis / 1000, (millis % 1000) as f64 / 1000.0);
         let seeked = self
             .format
             .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
@@ -390,16 +515,16 @@ impl SymStream {
         self.len = 0;
         self.finished = false;
         // Accurate 模式落在 required_ts 之前的封包，多出來的樣本要丟掉。
-        let delta = seeked.required_ts.saturating_sub(seeked.actual_ts);
-        self.skip_samples = match (self.time_base, self.sample_rate, self.channels) {
-            (Some(tb), rate, ch) if delta > 0 && rate > 0 && ch > 0 => {
-                let t = tb.calc_time(delta);
-                let secs = t.seconds as f64 + t.frac;
-                (secs * rate as f64) as usize * ch as usize
-            }
-            _ => 0,
-        };
+        self.skip_frames = checked_seek_skip(self.time_base, self.sample_rate, seeked.required_ts, seeked.actual_ts)?;
+        self.seek_packets_left = Some(4096);
         Ok(())
+    }
+
+    fn fail(&mut self, reason: &'static str) -> bool {
+        self.failure = Some(reason);
+        self.failure_signal.store(true, Ordering::Release);
+        self.finished = true;
+        false
     }
 
     /// 解下一個封包到 buf。回傳 false 代表檔案結束或無法繼續。
@@ -408,16 +533,24 @@ impl SymStream {
             return false;
         }
         loop {
+            if let Some(budget) = self.seek_packets_left.as_mut() {
+                if *budget == 0 {
+                    return self.fail("音訊定位超出封包預算");
+                }
+                *budget -= 1;
+            }
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
                 Err(_) => {
+                    if self.seek_packets_left.is_some() {
+                        return self.fail("音訊定位未取得目標幀");
+                    }
                     self.finished = true;
                     return false;
                 }
             };
             if packet.buf().len() > MAX_PACKET_BYTES {
-                self.finished = true;
-                return false;
+                return self.fail("音訊封包超出播放上限");
             }
             if packet.track_id() != self.track_id {
                 continue;
@@ -425,11 +558,39 @@ impl SymStream {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let spec = *decoded.spec();
+                    let channel_count = spec.channels.count();
+                    if !playback_format(Some(spec.rate), Some(channel_count))
+                        || (self.channels != 0 && usize::from(self.channels) != channel_count)
+                        || (self.sample_rate != 0 && self.sample_rate != spec.rate)
+                    {
+                        return self.fail("音訊封包取樣率或聲道格式不符");
+                    }
                     if self.channels == 0 {
                         self.channels = spec.channels.count() as u16;
                     }
                     if self.sample_rate == 0 {
                         self.sample_rate = spec.rate;
+                    }
+                    if decoded.frames() <= self.skip_frames {
+                        self.skip_frames -= decoded.frames();
+                        continue;
+                    }
+                    let skip = self.skip_frames;
+                    self.skip_frames = 0;
+                    self.seek_packets_left = None;
+                    if self.native_only {
+                        let Some(format) = self.container.and_then(|container| NativeFormat::from_spec(container, &self.codec, spec))
+                        else { return self.fail("來源格式未支援原生 PCM"); };
+                        if self.native_format.is_some_and(|previous| previous != format) {
+                            return self.fail("原生 PCM 封包格式改變");
+                        }
+                        if let Err(error) = format.unpack(decoded, &mut self.native_frames) {
+                            return self.fail(error);
+                        }
+                        self.native_format = Some(format);
+                        self.pos = skip;
+                        self.len = self.native_frames.len();
+                        return true;
                     }
                     let frames = decoded.capacity() as u64;
                     if self.buf.is_none() || frames > self.buf_frames {
@@ -438,14 +599,8 @@ impl SymStream {
                     }
                     let buf = self.buf.as_mut().unwrap();
                     buf.copy_interleaved_ref(decoded);
-                    let len = buf.len();
-                    if self.skip_samples >= len {
-                        self.skip_samples -= len;
-                        continue;
-                    }
-                    self.pos = self.skip_samples;
-                    self.skip_samples = 0;
-                    self.len = len;
+                    self.pos = skip * channel_count;
+                    self.len = buf.len();
                     if self.pos < self.len {
                         return true;
                     }
@@ -453,13 +608,11 @@ impl SymStream {
                 Err(SymError::DecodeError(_)) => {
                     self.decode_errors += 1;
                     if self.decode_errors >= MAX_DECODE_ERRORS {
-                        self.finished = true;
-                        return false;
+                        return self.fail("音訊解碼錯誤超出上限");
                     }
                 }
                 Err(_) => {
-                    self.finished = true;
-                    return false;
+                    return self.fail("音訊解碼器拒絕來源格式");
                 }
             }
         }

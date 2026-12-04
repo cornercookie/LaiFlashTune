@@ -54,6 +54,8 @@ flowchart TB
 
 ## 介面約定
 
+- `Shell` 共用同一份音訊輸出狀態給頁尾和設定頁。`lib/api.ts` 將既有播放快照欄位轉成介面使用的命名，新 `output` 合約維持 camelCase。裝置列舉、切換確認、偏好讀寫與音訊資源管理在 Rust。
+
 - 前端只透過 `src/lib/api.ts` 呼叫 command，不在元件裡直接 `invoke`。
 - command 參數用 camelCase；`FxParams` 這類巢狀結構在 Rust 端加 `#[serde(rename_all = "camelCase")]`，並在 `fx.ts` 寫一份相同的型別與範圍。
 - 前端要同步維護一份資料的地方：`eq.ts` 的 `EQ_HZ` ↔ `eq.rs` 的 `EQ_HZ`；`fx.ts` 的 `Fx` ↔ `dsp.rs` 的 `FxParams`。改一邊就要改另一邊。

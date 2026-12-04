@@ -1005,6 +1005,33 @@ pub fn get_replaygain(conn: &rusqlite::Connection, song_id: i64) -> rusqlite::Re
     }
 }
 
+pub(crate) fn load_audio_output_pref(conn: &rusqlite::Connection) -> rusqlite::Result<Option<crate::output_control::AudioOutputPref>> {
+    use crate::output_control::{AudioOutputPref, PREF_KEY};
+    let mut stmt = conn.prepare("SELECT value FROM app_config WHERE key = ?1
+        AND typeof(value) = 'text' AND length(CAST(value AS BLOB)) <= 4096")?;
+    let mut rows = stmt.query([PREF_KEY])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let value = row.get_ref(0)?;
+    let Ok(bytes) = value.as_bytes() else { return Ok(None) };
+    let Ok(json) = std::str::from_utf8(bytes) else { return Ok(None) };
+    if json.len() > 4096 { return Ok(None); }
+    let pref = serde_json::from_str::<AudioOutputPref>(json).ok().filter(AudioOutputPref::valid);
+    Ok(pref)
+}
+
+pub(crate) fn save_audio_output_pref(conn: &rusqlite::Connection, pref: &crate::output_control::AudioOutputPref) -> rusqlite::Result<()> {
+    let invalid = || rusqlite::Error::InvalidParameterName(crate::output_control::PREF_KEY.into());
+    if !pref.valid() { return Err(invalid()); }
+    let value = serde_json::to_string(pref).map_err(|_| invalid())?;
+    if value.len() > 4096 { return Err(invalid()); }
+    save_config_kv(conn, crate::output_control::PREF_KEY, &value)
+}
+
+pub(crate) fn check_public_config_key(key: &str) -> Result<(), String> {
+    if key.trim() == crate::output_control::PREF_KEY { return Err("reserved_config_key".into()); }
+    Ok(())
+}
+
 pub fn get_config_value(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<String>> {
     match conn.query_row(
         "SELECT value FROM app_config WHERE key = ?1",

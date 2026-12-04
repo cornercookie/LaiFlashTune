@@ -10,6 +10,11 @@ mod eq;
 mod player;
 mod extras;
 mod open_with;
+#[cfg(windows)]
+mod output_backend;
+mod output_control;
+#[cfg(windows)]
+mod native_pcm;
 mod transport;
 mod tools;
 mod next_track;
@@ -39,7 +44,7 @@ use crate::commands::{
 use crate::db::{db_path, init_db};
 use crate::models::{DbState, OpenedFile, PlayerState};
 use crate::open_with::{audio_arg, log_deliver, log_forward_result, log_line, log_load_error, forward_to_running, start_listener};
-use crate::player::start_player_thread;
+use crate::player::start_player_thread_with_output;
 use crate::tools::{ffmpeg_available as tools_ffmpeg_available};
 use tauri::{Builder, Manager};
 
@@ -69,8 +74,12 @@ fn main() {
     // 載入設定（在音訊執行緒啟動前讀取，啟動後套用）
     let config = crate::db::load_config(&db_conn).unwrap_or_default();
 
-    // 啟動音訊執行緒（rodio 輸出 + symphonia 解碼，獨立於 UI 執行緒）
-    let (player_tx, status_handle) = start_player_thread();
+    let output_pref = crate::db::load_audio_output_pref(&db_conn).ok().flatten().unwrap_or_default();
+    let output_db = crate::db::open_connection(&db_path()).and_then(|conn| {
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(conn)
+    }).ok();
+    let (player_tx, status_handle) = start_player_thread_with_output(output_pref, output_db);
 
     // 套用音量曲線、響度補償、淡入淡出、曲間停頓、去除靜音設定到引擎
     let _ = player_tx.send(crate::models::PlayerCommand::SetVolumeCurve { curve: config.volume_curve });
@@ -147,6 +156,8 @@ fn main() {
                     eq_response_cmd,
                     player_output_devices,
                     player_set_output,
+                    commands::player_output_options,
+                    commands::player_configure_output,
                     player_set_normalize,
                     player_set_crossfade,
                     player_play_url,
@@ -214,4 +225,28 @@ fn main() {
                 ])
         .run(tauri::generate_context!())
         .expect("錯誤：無法啟動 Tauri 應用程式");
+}
+
+#[cfg(test)]
+#[test]
+fn sec4_output_commands_are_granted_only_in_main_by_tauri_authority() {
+    use tauri::ipc::Origin;
+    let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let csp = "default-src 'self'; script-src 'self'; connect-src 'self' http: https:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:;";
+    let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    assert_eq!(config["app"]["security"]["csp"], csp);
+    let capability: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+    let commands = capability["commands"].as_array().unwrap();
+    let permissions = capability["permissions"].as_array().unwrap();
+    let authority = context.runtime_authority_mut();
+    for cmd in ["player_output_options", "player_configure_output"] {
+        assert!(commands.iter().any(|name| name == cmd));
+        assert!(permissions.iter().any(|name| name == &format!("allow-{}", cmd.replace('_', "-"))));
+        assert!(authority.resolve_access(cmd, "main", "main", &Origin::Local).is_some());
+        assert!(authority.resolve_access(cmd, "other", "other", &Origin::Local).is_none());
+    }
+    assert!(permissions.iter().all(|permission| match permission.as_str() {
+        Some(name) => !["dialog:", "fs:", "shell:", "notification:"].iter().any(|prefix| name.starts_with(prefix)),
+        _ => false,
+    }));
 }

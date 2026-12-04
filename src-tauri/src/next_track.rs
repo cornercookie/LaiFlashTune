@@ -558,7 +558,7 @@ fn prepare_track(path: &str, song_id: i64, cancel: Arc<std::sync::atomic::Atomic
                         })
                     } else {
                         // 短檔案：整首解碼進記憶體
-                        let samples: Vec<f32> = stream.by_ref().collect();
+                        let samples = stream.read_memory_pcm()?;
                         let duration_ms = (samples.len() as f64 / (stream.sample_rate() as f64 * stream.channels() as f64) * 1000.0) as i64;
                         let peak = samples.iter().map(|s| s.abs()).fold(0f32, f32::max);
                         let norm_gain = if peak > 0.0001 { (0.89 / peak).clamp(0.05, 6.0) } else { 1.0 };
@@ -581,7 +581,8 @@ fn prepare_track(path: &str, song_id: i64, cancel: Arc<std::sync::atomic::Atomic
                         })
                     }
                 }
-                Err(e) => {
+                Err(error) if error.starts_with(crate::audio_decode::INTEGRITY_ERROR_PREFIX) => Err(error),
+                Err(_) => {
                     // symphonia 失敗，嘗試 ffmpeg
                     prepare_with_ffmpeg(path, song_id, &ext, file, cancel, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak)
                 }
@@ -608,13 +609,10 @@ fn prepare_with_ffmpeg(path: &str, song_id: i64, ext: &str, file: std::fs::File,
     let streams = value["streams"].as_array().ok_or("無音訊串流")?;
     let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio").ok_or("無音訊串流")?;
     
-    let _codec = audio_stream["codec_name"].as_str().unwrap_or("");
-    let sample_rate = audio_stream["sample_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
-    let channels = audio_stream["channels"].as_u64().unwrap_or(0) as u16;
-    // ffprobe 可能回報 0 取樣率/聲道，視為無效 metadata，拒絕建立 PreparedTrack
-    if sample_rate == 0 || channels == 0 {
-        return Err(format!("ffprobe 回報無效音訊參數：取樣率={}，聲道={}", sample_rate, channels));
-    }
+    let codec = audio_stream["codec_name"].as_str().unwrap_or("");
+    let declared_rate = audio_stream["sample_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
+    let declared_channels = audio_stream["channels"].as_u64().unwrap_or(0);
+    let (sample_rate, channels) = crate::audio_decode::ffmpeg_playback_layout(codec, declared_rate, declared_channels)?;
     let duration = value["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok());
     let duration_ms = duration.map(|d| (d * 1000.0) as i64).unwrap_or(0);
     

@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   Song,
   Playlist,
@@ -17,6 +17,10 @@ import type {
   PlaylistOrderUpdate,
   RadioStation,
   DropPaths,
+  EngineSnapshot,
+  OutputMode,
+  OutputOptions,
+  OutputReply,
 } from '../types';
 
 // Tauri v2：指令參數名是 camelCase。送 snake_case 會直接被拒。
@@ -90,7 +94,27 @@ export const getConfig = (key: string) => invokeCmd<string | null>('get_config_c
 export const appPaths = () => invokeCmd<{ db: string; covers: string; config: string }>('app_paths');
 
 /* ---------- 事件 ---------- */
-export const playerStatus = () => invokeCmd<import('../types').EngineSnapshot>('player_status');
+const engineLegacyFields = {
+  position_ms: 'positionMs', duration_ms: 'durationMs', is_playing: 'isPlaying',
+  song_id: 'songId', stream_title: 'streamTitle', eq_bands: 'eqBands', eq_enabled: 'eqEnabled',
+  preamp_db: 'preampDb', crossfade_ms: 'crossfadeMs', applied_gain: 'appliedGain', band_hz: 'bandHz',
+  play_seq: 'playSeq', now_token: 'nowToken', loaded_token: 'loadedToken', next_token: 'nextToken',
+  next_clear_epoch: 'nextClearEpoch', playback_state: 'playbackState',
+  applied_replaygain_db: 'appliedReplaygainDb', has_replaygain: 'hasReplaygain',
+  rg_mode: 'rgMode', volume_norm_mode: 'volumeNormMode', rg_source: 'rgSource',
+} as const satisfies Partial<Record<keyof EngineSnapshot, string>>;
+
+type EngineFieldMap = typeof engineLegacyFields;
+type WireEngineSnapshot = Omit<EngineSnapshot, keyof EngineFieldMap> & {
+  [K in keyof EngineFieldMap as EngineFieldMap[K]]: EngineSnapshot[K];
+};
+
+export function mapEngineSnapshot(wire: WireEngineSnapshot): EngineSnapshot {
+  const mapped = Object.entries(engineLegacyFields).map(([field, wireField]) => [field, wire[wireField]]);
+  return Object.assign({}, wire, Object.fromEntries(mapped)) as EngineSnapshot;
+}
+
+export const playerStatus = () => invokeCmd<WireEngineSnapshot>('player_status').then(mapEngineSnapshot);
 export const playerSetEq = (bands: number[]) => invokeCmd('player_set_eq', { bands });
 export const playerSetPreamp = (db: number) => invokeCmd('player_set_preamp', { db });
 export const playerSetEqEnabled = (enabled: boolean) => invokeCmd('player_set_eq_enabled', { enabled });
@@ -120,8 +144,10 @@ export const playerSetGapMs = (ms: number) =>
   invokeCmd('player_set_gap_ms', { ms });
 export const playerSetSilenceRemoval = (enabled: boolean) =>
   invokeCmd('player_set_silence_removal', { enabled });
-export const playerOutputDevices = () => invokeCmd<string[]>('player_output_devices');
-export const playerSetOutput = (name: string) => invokeCmd('player_set_output', { name });
+export const playerOutputOptions = (includeAsioProbe = false) =>
+  invokeCmd<OutputOptions>('player_output_options', { includeAsioProbe });
+export const playerConfigureOutput = (mode: OutputMode, deviceId: string | null) =>
+  invokeCmd<OutputReply>('player_configure_output', { mode, deviceId });
 export const libraryFacets = (field: string) => invokeCmd<import('../types').LibraryFacet[]>('library_facets_cmd', { field });
 export const songsByField = (field: string, value: string, limit: number, offset: number, orderBy: string, orderDir: string) =>
   invokeCmd<Song[]>('songs_by_field_cmd', { field, value, limit, offset, orderBy, orderDir });

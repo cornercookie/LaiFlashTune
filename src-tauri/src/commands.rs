@@ -12,7 +12,7 @@ use crate::models::{
     PlayerCommand, PlayerState, PlayMode, SearchResult, Song, SmartPlaylistRule,
 };
 use crate::open_with::{log_line, sanitize_log};
-use crate::player::start_player_thread;
+use crate::output_control::{self, OutputError, OutputMode, OutputOptions, OutputOutcome, OutputReply};
 use crate::scanner::scan_music_folders;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -704,6 +704,7 @@ pub fn save_config_cmd(
     key: String,
     value: String,
 ) -> Result<(), String> {
+    crate::db::check_public_config_key(&key)?;
     let conn = db_lock(&state);
     save_config_kv(&conn, &key, &value).map_err(|e| e.to_string())
 }
@@ -711,6 +712,7 @@ pub fn save_config_cmd(
 /// 讀取 app_config 的單一鍵。沒有該鍵時回 null，不當成錯誤。
 #[tauri::command]
 pub fn get_config_cmd(state: State<'_, DbState>, key: String) -> Result<Option<String>, String> {
+    crate::db::check_public_config_key(&key)?;
     let conn = db_lock(&state);
     get_config_value(&conn, &key).map_err(|e| e.to_string())
 }
@@ -782,12 +784,56 @@ pub fn player_output_devices() -> Result<Vec<String>, String> {
 
 /// 切到指定輸出裝置，本地檔從目前位置繼續。切不動就回錯誤。
 #[tauri::command]
-pub fn player_set_output(state: State<'_, PlayerState>, name: String) -> Result<(), String> {
-    let trimmed = name.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("沒有選擇輸出裝置".into());
+pub(crate) async fn player_set_output(state: State<'_, PlayerState>, name: String) -> Result<(), String> {
+    if !output_control::valid_name(&name, 256) { return Err(OutputError::invalid_device().message); }
+    let name = name.trim().to_owned();
+    let tx = output_sender(&state).map_err(|error| error.message)?;
+    let result = output_transaction(tx, |reply| PlayerCommand::LegacyOutput { name, reply })
+        .await.map_err(|error| error.message)?;
+    if result.outcome != OutputOutcome::Applied {
+        return Err(result.output.issue.unwrap_or_else(OutputError::engine).message);
     }
-    send_cmd(state, PlayerCommand::SetOutput { name: trimmed })
+    Ok(())
+}
+
+fn output_sender(state: &PlayerState) -> Result<crossbeam_channel::Sender<PlayerCommand>, OutputError> {
+    state.tx.lock().ok().and_then(|tx| tx.clone()).ok_or_else(OutputError::engine)
+}
+
+async fn output_transaction(
+    tx: crossbeam_channel::Sender<PlayerCommand>,
+    command: impl FnOnce(crossbeam_channel::Sender<Result<OutputReply, OutputError>>) -> PlayerCommand + Send + 'static,
+) -> Result<OutputReply, OutputError> {
+    static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _turn = SWITCH.lock().map_err(|_| OutputError::engine())?;
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        tx.send(command(reply)).map_err(|_| OutputError::engine())?;
+        rx.recv().map_err(|_| OutputError::engine())?
+    }).await.map_err(|_| OutputError::engine())?
+}
+
+#[tauri::command]
+pub(crate) async fn player_output_options(state: State<'_, PlayerState>, include_asio_probe: Option<bool>) -> Result<OutputOptions, OutputError> {
+    let tx = output_sender(&state)?;
+    let (reply, rx) = crossbeam_channel::bounded(1);
+    tx.send(PlayerCommand::OutputOptions { probe: include_asio_probe.unwrap_or(false), reply })
+        .map_err(|_| OutputError::engine())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(std::time::Duration::from_secs(12))
+        .map_err(|error| match error {
+            crossbeam_channel::RecvTimeoutError::Timeout => OutputError::timeout(),
+            crossbeam_channel::RecvTimeoutError::Disconnected => OutputError::engine(),
+        })?).await.map_err(|_| OutputError::engine())?
+}
+
+#[tauri::command]
+pub(crate) async fn player_configure_output(state: State<'_, PlayerState>, mode: String, device_id: Option<String>) -> Result<OutputReply, OutputError> {
+    let mode = OutputMode::parse(&mode)?;
+    if device_id.as_deref().is_some_and(|id| !output_control::valid_id(id)) { return Err(OutputError::invalid_device()); }
+    let tx = output_sender(&state)?;
+    output_transaction(tx, move |reply| PlayerCommand::ConfigureOutput {
+        mode, device_id, deadline: std::time::Instant::now() + std::time::Duration::from_secs(8), reply,
+    }).await
 }
 
 /// 峰值正規化。只作用於本地檔案。
