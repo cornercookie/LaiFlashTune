@@ -1,7 +1,10 @@
-use crate::cue::{build_virtual_tracks, parse_all_cues, physical_files_from_cues, scan_path_key};
+#[path = "cue.rs"]
+mod cue;
+
+use self::cue::{build_virtual_tracks, parse_all_cues, physical_files_from_cues, scan_path_key};
 use crate::db::{covers_dir, diff_songs, upsert_song, UpsertOutcome};
 use crate::models::{DbState, NewSong, ScanError, ScanProgress};
-use crate::open_with::{validate_local_path, path_within_roots};
+use crate::open_with::{mask_local_path, path_within_roots, validate_local_path};
 use lofty::{AudioFile, ItemKey, Tag};
 use pinyin::{to_pinyin_vec, Pinyin};
 use rayon::prelude::*;
@@ -171,7 +174,7 @@ pub fn scan_music_folders(
     state: tauri::State<'_, DbState>,
     folders: Vec<String>,
 ) -> Result<ScanProgress, String> {
-    // 第一階段：平行走訪所有音樂資料夾，收集音檔路徑與 .cue 路徑
+    // 第一階段：走訪所有音樂資料夾，收集音檔與 .cue 路徑
     // SE1：首次檔案系統存取前必須先驗證本機路徑
     let mut audio_files: Vec<PathBuf> = Vec::new();
     let mut cue_files: Vec<PathBuf> = Vec::new();
@@ -197,7 +200,11 @@ pub fn scan_music_folders(
             if !p.is_file() {
                 continue;
             }
-            let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).unwrap_or_default();
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .unwrap_or_default();
             if ext == "cue" {
                 cue_files.push(p);
             } else if is_audio_file(&p, &supported_exts) {
@@ -212,17 +219,23 @@ pub fn scan_music_folders(
     let accepted_virtual_tracks = cue_scan.accepted_tracks;
     let excluded_physical_keys = cue_scan.excluded_physical_keys;
     let parsed_cue_paths = cue_scan.parsed_cue_paths;
-    
-    // 第二階段：處理音檔（排除被 CUE 引用的實體檔）
+    let missing_track_paths = cue_scan.missing_track_paths;
+
+    // 第二階段：取得每個音檔的 mtime + size，與 DB 做增量差比
+    // 被 CUE 引用的實體檔不進入一般音檔流程。
     let file_meta: Vec<(PathBuf, i64, i64)> = audio_files
         .par_iter()
         .filter_map(|p| {
-            let key = scan_path_key(p);
-            if excluded_physical_keys.contains(&key) {
-                return None; // 被 CUE 引用，略過
+            if excluded_physical_keys.contains(&scan_path_key(p)) {
+                return None;
             }
             let md = std::fs::metadata(p).ok()?;
-            let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+            let mtime = md
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis() as i64;
             let size = md.len() as i64;
             Some((p.clone(), mtime, size))
         })
@@ -243,7 +256,6 @@ pub fn scan_music_folders(
         },
     );
 
-    // 第二階段：取得每個檔案的 mtime + size，與 DB 做增量差比
     let mut conn = state.conn.lock().expect("資料庫 mutex 中毒");
     let meta_for_diff: Vec<(String, i64, Option<i64>)> = file_meta
         .iter()
@@ -259,7 +271,7 @@ pub fn scan_music_folders(
             let _ = conn.execute("UPDATE songs SET missing = 1 WHERE path = ?1", [path]);
         }
     }
-    let existing: std::collections::HashSet<String> = {
+    let existing: HashSet<String> = {
         let mut stmt = conn.prepare("SELECT path FROM songs").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -317,43 +329,42 @@ pub fn scan_music_folders(
             }
         }
     }
-    
-    // 加入已接受的虛擬曲目
+
     let virtual_track_count = accepted_virtual_tracks.len();
-    
-    // 重掃：標記不在本次結果中、但屬於本次已解析 cue_path 的舊虛擬曲目為 missing=1
-    // 需要在 move 到 new_songs 之前先收集資訊
     let accepted_paths: HashSet<String> = accepted_virtual_tracks
         .iter()
         .map(|t| t.path.clone())
         .collect();
-    
     new_songs.extend(accepted_virtual_tracks);
-    
+
     let mut conn = state.conn.lock().expect("資料庫 mutex 中毒");
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    
-    // 先處理一般音檔與新增/變更的虛擬曲目
     for song in &new_songs {
         match upsert_song(&tx, song) {
             Ok(UpsertOutcome::Inserted(_)) | Ok(UpsertOutcome::Updated(_)) => {}
-            Ok(UpsertOutcome::SourceConflict { song_id, existing_cue_path, incoming_cue_path }) => {
-                // 來源衝突：記錄 ScanError，保留 DB 既有列，繼續處理其他歌曲
+            Ok(UpsertOutcome::SourceConflict {
+                song_id,
+                existing_cue_path,
+                incoming_cue_path,
+            }) => {
+                let reason = format!(
+                    "CUE 來源衝突：song_id={}，既有 cue_path={}，待寫入 cue_path={}",
+                    song_id, existing_cue_path, incoming_cue_path
+                );
                 scan_errors.push(ScanError {
-                    path: song.path.clone(),
-                    reason: format!("CUE 來源衝突：song_id={}，既有 cue_path={}，待寫入 cue_path={}", song_id, existing_cue_path, incoming_cue_path),
+                    path: mask_local_path(&song.path),
+                    reason: mask_local_path(&reason),
                 });
             }
-            Err(e) => {
-                // 真正的資料庫錯誤：回滾並中止
-                return Err(format!("資料庫寫入失敗: {}", e));
-            }
+            Err(e) => return Err(format!("資料庫寫入失敗: {}", e)),
         }
     }
-    
-    // 處理重掃：移除的軌只標 missing=1，不刪列
+    // 合法缺檔的虛擬曲目在 upsert 後補標 missing=1（NewSong 本身沒有 missing 欄位）。
+    for path in &missing_track_paths {
+        tx.execute("UPDATE songs SET missing = 1 WHERE path = ?1", [path])
+            .map_err(|e| e.to_string())?;
+    }
     mark_removed_cue_tracks(&tx, &parsed_cue_paths, &accepted_paths).map_err(|e| e.to_string())?;
-    
     tx.commit().map_err(|e| e.to_string())?;
     drop(conn);
 
@@ -372,7 +383,11 @@ pub fn scan_music_folders(
     Ok(ScanProgress {
         scanned: total,
         total,
-        current_file: format!("共處理 {} 首新/變更歌曲（含 {} 首虛擬曲目）", new_songs.len(), virtual_track_count),
+        current_file: format!(
+            "共處理 {} 首新/變更歌曲（含 {} 首虛擬曲目）",
+            new_songs.len(),
+            virtual_track_count
+        ),
         stage: "finished".to_string(),
         errors: scan_errors,
     })
@@ -389,21 +404,40 @@ pub struct CueScanOutcome {
     pub errors: Vec<ScanError>,
     /// 本輪成功解析過的 CUE 路徑，供重掃標記移除軌使用
     pub parsed_cue_paths: HashSet<String>,
+    /// 合法但缺檔的虛擬曲目路徑；寫入後需標為 missing=1
+    pub missing_track_paths: HashSet<String>,
+}
+
+/// CUE 相關錯誤統一遮蔽路徑後輸出，避免本機使用者目錄外洩。
+fn cue_scan_error(path: &str, reason: impl AsRef<str>) -> ScanError {
+    ScanError {
+        path: mask_local_path(path),
+        reason: mask_local_path(reason.as_ref()),
+    }
 }
 
 /// 從 CUE 檔清單與掃描資料夾解析出虛擬曲目、排除集合與錯誤。
 /// 不依賴 Tauri State，也不存取資料庫；同一實體檔只探測一次中繼資料。
 pub fn resolve_cue_tracks(cue_files: &[PathBuf], folders: &[String]) -> CueScanOutcome {
-    let (cue_sheets, mut errors) = parse_all_cues(cue_files);
+    let (cue_sheets, parse_errors) = parse_all_cues(cue_files);
+    let mut errors: Vec<ScanError> = parse_errors
+        .into_iter()
+        .map(|error| cue_scan_error(&error.path, error.reason))
+        .collect();
     let parsed_cue_paths: HashSet<String> = cue_sheets
         .values()
         .flat_map(|sheets| sheets.iter().map(|sheet| sheet.cue_path.clone()))
         .collect();
     let (virtual_tracks, build_errors) = build_virtual_tracks(&cue_sheets, folders);
-    errors.extend(build_errors);
+    errors.extend(
+        build_errors
+            .into_iter()
+            .map(|error| cue_scan_error(&error.path, error.reason)),
+    );
 
     let mut accepted_tracks: Vec<NewSong> = Vec::new();
     let mut seen_virtual_paths: HashSet<String> = HashSet::new();
+    let mut missing_track_paths: HashSet<String> = HashSet::new();
 
     for mut track in virtual_tracks {
         let declared = match track.file_path.take() {
@@ -412,63 +446,71 @@ pub fn resolve_cue_tracks(cue_files: &[PathBuf], folders: &[String]) -> CueScanO
         };
         let declared_path = Path::new(&declared);
 
-        let resolved_path = match resolve_real_physical_path(declared_path, folders, &default_read_dir_entries) {
+        let resolved_path = match resolve_real_physical_path(
+            declared_path,
+            folders,
+            &default_read_dir_entries,
+        ) {
             Ok(Some(path)) => path,
             Ok(None) => declared_path.to_path_buf(),
             Err(reason) => {
-                errors.push(ScanError { path: declared, reason });
+                errors.push(cue_scan_error(&declared, reason));
                 continue;
             }
         };
 
-        // IS-SEC1#1／ISE3#1：解析出真實檔後直接對 resolved_path 呼叫 validate_resolved_local，
-        // 不經 path_within_roots／canonicalize；先完成最終路徑與本機磁碟驗證才重建識別。
+        // 解析出真實檔後直接對 resolved_path 驗證，不經 path_within_roots／canonicalize；
+        // 先完成最終路徑與本機磁碟驗證才重建識別。
         if let Err(reason) = validate_resolved_local(&resolved_path, folders) {
-            errors.push(ScanError { path: declared, reason });
+            errors.push(cue_scan_error(&declared, reason));
             continue;
         }
 
-        // 路徑形式維持走訪形式，不產生 \\?\ 前綴；以同一解析後路徑重建虛擬 path（保留 #曲號）與 file_path，
-        // 避免 CUE 宣告的大小寫與磁碟不同時，播放端嚴格比對失敗。
+        // 路徑形式維持走訪形式，不產生 \\?\ 前綴；以同一解析後路徑重建虛擬 path（保留 #曲號）與 file_path。
         let resolved_key = scan_path_key(&resolved_path);
         if let Some((_, track_index)) = track.path.rsplit_once('#') {
             track.path = format!("{resolved_key}#{track_index}");
         }
         track.file_path = Some(resolved_key);
 
-        // 合法且存在 → missing=0；合法缺檔 → missing=1；越界或驗證失敗 → 略過
         let (missing, error_reason) = validate_physical_file(&resolved_path, folders);
-        track.missing = missing;
         if let Some(reason) = error_reason {
-            errors.push(ScanError { path: declared, reason });
+            errors.push(cue_scan_error(&declared, reason));
             continue;
         }
 
-        // SEC3：不同大小寫的 CUE 宣告可能解析到同一實體檔與曲號，以重建後的 path 為準擋下後來者。
+        // 不同大小寫的 CUE 宣告可能解析到同一實體檔與曲號，以重建後的 path 為準擋下後來者。
         if !seen_virtual_paths.insert(track.path.clone()) {
-            errors.push(ScanError {
-                path: track.path.clone(),
-                reason: format!("CUE 來源衝突：解析後虛擬曲目路徑 {} 已存在，略過 {}", track.path, declared),
-            });
+            let reason = format!(
+                "CUE 來源衝突：解析後虛擬曲目路徑 {} 已存在，略過 {}",
+                track.path, declared
+            );
+            errors.push(cue_scan_error(&track.path, reason));
             continue;
         }
 
+        if missing == 1 {
+            missing_track_paths.insert(track.path.clone());
+        }
         accepted_tracks.push(track);
     }
 
-    apply_physical_metadata(&mut accepted_tracks);
-    let excluded_physical_keys = physical_files_from_cues(&accepted_tracks);
+    let (metadata_errors, rejected_physical_keys) = apply_physical_metadata(&mut accepted_tracks);
+    errors.extend(metadata_errors);
+    let mut excluded_physical_keys = physical_files_from_cues(&accepted_tracks);
+    // 被拒絕素材的實體檔同樣排除，避免一般掃描再重複處理並產生不一致結果。
+    excluded_physical_keys.extend(rejected_physical_keys);
 
     CueScanOutcome {
         accepted_tracks,
         excluded_physical_keys,
         errors,
         parsed_cue_paths,
+        missing_track_paths,
     }
 }
 
 /// 列舉回傳的單筆結果；注入點讓測試能確認「驗證前完全沒有列舉」與「逐筆錯誤即拒絕」。
-/// 生命週期讓測試能傳入借用局部變數的注入函式。
 type ReadDirEntriesFn<'a> =
     dyn Fn(&Path) -> Result<Vec<Result<std::fs::DirEntry, std::io::Error>>, std::io::Error> + 'a;
 
@@ -476,14 +518,13 @@ fn default_read_dir_entries(dir: &Path) -> Result<Vec<Result<std::fs::DirEntry, 
     std::fs::read_dir(dir).map(|entries| entries.collect())
 }
 
-/// IS-SEC1#1/#5：在任何檔案系統存取之前，先以純字串拒絕 UNC、裝置命名空間與替代資料流。
-/// 只認磁碟代號開頭的路徑；`\\server\share`、`\\?\...`、`\\.\...`、`file.flac:stream` 一律不碰。
+/// 在任何檔案系統存取之前，先以純字串拒絕 UNC、裝置命名空間與替代資料流。
 fn reject_non_local_declared_path(declared: &Path) -> Result<(), String> {
     let raw = declared.to_string_lossy();
     if raw.starts_with(r"\\") || raw.starts_with("//") {
         return Err("CUE FILE 拒絕 UNC 或裝置命名空間路徑".to_string());
     }
-    // 磁碟代號（C:）以外出現冒號：替代資料流或协定前綴，不得交給檔案系統解析。
+    // 磁碟代號（C:）以外出現冒號：替代資料流或協定前綴，不得交給檔案系統解析。
     let mut chars = raw.char_indices();
     let mut drive_colon = false;
     if let Some((_, first)) = chars.next() {
@@ -503,10 +544,7 @@ fn reject_non_local_declared_path(declared: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// ISE4#1：宣告路徑在任何 `exists`／`canonicalize`／`read_dir` 之前的安全檢查。
-/// 1. 純字串拒絕 UNC、裝置命名空間與替代資料流；
-/// 2. 以元件前綴比對宣告路徑的父目錄是否落在掃描根目錄，不 canonicalize、不跟隨連結；
-/// 3. 逐層以不跟隨 handle 的最終路徑與磁碟類型驗證宣告路徑及其祖先，含重解析點的目標。
+/// 宣告路徑在任何 exists／canonicalize／read_dir 之前的安全檢查。
 fn validate_declared_path_safety(declared_path: &Path, folders: &[String]) -> Result<(), String> {
     reject_non_local_declared_path(declared_path)?;
     let parent = declared_path.parent().unwrap_or(Path::new(""));
@@ -517,10 +555,8 @@ fn validate_declared_path_safety(declared_path: &Path, folders: &[String]) -> Re
         .map_err(|reason| format!("CUE FILE 宣告路徑驗證失敗：{reason}"))
 }
 
-/// IS-SEC1#1／ISE3#1：解析完成後的最終驗證。
-/// resolved_path 已是解析後的最終路徑：先以它的元件純字串比對掃描根目錄（不 canonicalize、
-/// 不碰檔案系統），再做逐層 handle 最終路徑與本機磁碟驗證；不經 path_within_roots，
-/// 避免先 exists/canonicalize 或列舉目錄才拒絕遠端路徑。缺檔回退由 validate_final_path_local 處理。
+/// 解析完成後的最終驗證：resolved_path 已是最終路徑，先純字串比對掃描根目錄，
+/// 再做逐層 handle 最終路徑與本機磁碟驗證。
 fn validate_resolved_local(resolved_path: &Path, folders: &[String]) -> Result<(), String> {
     if !crate::open_with::raw_path_within_roots(resolved_path, folders) {
         return Err("解析後路徑不在掃描資料夾內".to_string());
@@ -531,38 +567,41 @@ fn validate_resolved_local(resolved_path: &Path, folders: &[String]) -> Result<(
 }
 
 /// 在 FILE 所在目錄找磁碟上的真實檔名。
-/// 回傳 Ok(None) 表示合法缺檔；Err 表示列目錄失敗、列舉項目錯誤或大小寫不明確，
-/// caller 應記錄 ScanError 並拒絕該引用。
+/// Ok(None) 表示合法缺檔；Err 表示列目錄失敗、列舉項目錯誤或大小寫不明確。
 fn resolve_real_physical_path(
     declared_path: &Path,
     folders: &[String],
     read_dir_entries: &ReadDirEntriesFn<'_>,
 ) -> Result<Option<PathBuf>, String> {
-    // 1. 安全檢查必須在任何 canonicalize/exists/read_dir 之前：純字串、元件前綴與
-    //    不跟隨 handle 的重解析點目標驗證都在這裡完成（ISE4#1、ISE4#2）。
     validate_declared_path_safety(declared_path, folders)?;
 
     let dir = declared_path.parent().unwrap_or(Path::new(""));
-    let file_name = declared_path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let file_name = declared_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
     if file_name.is_empty() {
         return Ok(None);
     }
 
-    // 2. 安全檢查通過後才做界線複核；path_within_roots 內部會 canonicalize。
-    if !crate::open_with::path_within_roots(dir, folders, true) {
+    // 安全檢查通過後才做界線複核；path_within_roots 內部會 canonicalize。
+    if !path_within_roots(dir, folders, true) {
         return Err(format!("CUE FILE 目錄不在掃描資料夾內：{}", dir.display()));
     }
 
-    // 3. 逐筆處理 Result<DirEntry>；任一錯誤即拒絕，不再 flatten 吞掉。
-    let entries = read_dir_entries(dir).map_err(|_| format!("無法讀取 CUE 所在目錄：{}", dir.display()))?;
+    let entries =
+        read_dir_entries(dir).map_err(|_| format!("無法讀取 CUE 所在目錄：{}", dir.display()))?;
     let mut candidates: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let path = entry
             .map_err(|_| format!("列舉 CUE 所在目錄失敗：{}", dir.display()))?
             .path();
         let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
-        // 4. 先比對檔名，只對相符者查 is_file()，不對所有候選做檔案屬性操作。
+        // 先比對檔名，再對相符候選逐層驗證，最後才查檔案類型，避免未驗證的 is_file() 觸發網路 I/O。
         if name == file_name || name.eq_ignore_ascii_case(file_name) {
+            if crate::open_with::validate_local_path(&path).is_err() {
+                continue;
+            }
             if path.is_file() {
                 candidates.push(path);
             }
@@ -585,7 +624,10 @@ fn choose_real_physical_path(
 
     let mut case_insensitive: Vec<PathBuf> = Vec::new();
     for candidate in candidates {
-        let name = candidate.file_name().and_then(|value| value.to_str()).unwrap_or("");
+        let name = candidate
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
         if name == file_name {
             return Ok(Some(candidate));
         }
@@ -613,9 +655,146 @@ struct PhysicalFileMetadata {
     cover_path: Option<String>,
 }
 
+/// 區分拒絕來源：只有原生 bounded reader 的拒絕要保留並排除整組虛擬曲目，
+/// 舊有封面／標籤 precheck 拒絕仍沿用原本的 ffprobe 後備行為。
+#[derive(Debug)]
+enum LoftyMetaError {
+    /// 與一般掃描相同的明確拒絕（嵌入封面、標籤超標、原生 bounded reader 拒絕）：保留錯誤並排除曲目。
+    HardRejected(Vec<ScanError>),
+    /// 讀取失敗等可後備的錯誤：走 ffprobe，失敗則以空中繼資料繼續。
+    SoftFailure(Vec<ScanError>),
+}
+
+/// 以掃描器既有的 lofty 讀取路徑與標籤預算取得中繼資料。
+/// 回傳 Ok(None) 表示格式不支援或檔案過大，交給呼叫者走 ffprobe 後備。
+/// 回傳 Err 時由呼叫者依拒絕來源決定是否保留錯誤並排除曲目。
+fn lofty_meta_for_scan(path: &Path, masked: &str) -> Result<Option<FfprobeMeta>, LoftyMetaError> {
+    const LOFTY_MAX_FILE_SIZE: u64 = 50 * 1024 * 1024;
+
+    // 原生格式走 vendor lofty 的 bounded reader；拒絕時不再退回一般 lofty。
+    let native = match native_bounded_for_scan(path, masked) {
+        Ok(value) => value,
+        Err(ScanResult::Rejected(errors)) => return Err(LoftyMetaError::HardRejected(errors)),
+        Err(ScanResult::Skipped(errors)) => return Err(LoftyMetaError::SoftFailure(errors)),
+        Err(ScanResult::Song(_, errors)) => return Err(LoftyMetaError::SoftFailure(errors)),
+    };
+    let use_legacy_lofty = !matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .and_then(|e| meta_backend_for(&e)),
+        Some(MetaBackend::Ffprobe),
+    );
+
+    if native.is_none() && use_legacy_lofty {
+        // 與 process_single_file 相同：嵌入封面與超標標籤在 lofty 讀取前拒絕。
+        match has_embedded_cover_precheck(path) {
+            Ok(CoverStatus::HasCover) => {
+                return Err(LoftyMetaError::HardRejected(vec![ScanError {
+                    path: masked.to_owned(),
+                    reason: "檔案包含嵌入封面，拒絕入庫".to_string(),
+                }]));
+            }
+            Ok(CoverStatus::NoCover) | Ok(CoverStatus::CheckFailed) | Err(_) => {}
+        }
+        if let Err(budget) = precheck_tag_budget(path) {
+            let err = |r| vec![ScanError { path: masked.to_owned(), reason: r }];
+            return Err(match budget {
+                TagBudget::Over(r) => LoftyMetaError::HardRejected(err(r)),
+                TagBudget::Unreadable(r) => LoftyMetaError::SoftFailure(err(r)),
+            });
+        }
+    }
+
+    let tagged = if let Some(tagged) = native {
+        Some(tagged)
+    } else if use_legacy_lofty {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return Ok(None);
+        };
+        if metadata.len() > LOFTY_MAX_FILE_SIZE {
+            None
+        } else {
+            lofty::read_from_path(path).ok()
+        }
+    } else {
+        None
+    };
+    let Some(tagged) = tagged else {
+        return Ok(None);
+    };
+
+    let props = tagged.properties();
+    let mut meta = FfprobeMeta {
+        duration_ms: props.duration().as_millis() as i64,
+        sample_rate: props.sample_rate().map(|v| v as i32),
+        channels: props.channels().map(|v| v as i32),
+        bitrate: props.audio_bitrate().map(|v| v as i32),
+        tags: HashMap::new(),
+    };
+
+    let mut total_tag_bytes = 0usize;
+    if let Some(tag) = tagged.primary_tag() {
+        for (key, dst) in [
+            (ItemKey::TrackTitle, "title"),
+            (ItemKey::TrackArtist, "artist"),
+            (ItemKey::AlbumTitle, "album"),
+            (ItemKey::AlbumArtist, "album_artist"),
+            (ItemKey::Genre, "genre"),
+            (ItemKey::Year, "date"),
+            (ItemKey::TrackNumber, "track"),
+            (ItemKey::DiscNumber, "disc"),
+        ] {
+            if let Ok(Some(value)) = limited_tag(tag, &key, &mut total_tag_bytes) {
+                meta.tags.insert(dst.to_string(), value);
+            }
+        }
+
+        for (key, dst) in [
+            (ItemKey::ReplayGainTrackGain, "replaygain_track_gain"),
+            (ItemKey::ReplayGainTrackPeak, "replaygain_track_peak"),
+            (ItemKey::ReplayGainAlbumGain, "replaygain_album_gain"),
+            (ItemKey::ReplayGainAlbumPeak, "replaygain_album_peak"),
+        ] {
+            if let Some(value) = tag.get_string(&key) {
+                let value = value.to_string();
+                if !value.trim().is_empty() {
+                    meta.tags.insert(dst.to_string(), value);
+                }
+            }
+        }
+
+        for item in tag.items() {
+            if let ItemKey::Unknown(full) = item.key() {
+                let full_l = full.to_ascii_lowercase();
+                let short = full_l.split(':').last().unwrap_or(&full_l).to_string();
+                if (short.starts_with("replaygain_") || short.starts_with("r128_"))
+                    && !meta.tags.contains_key(&short)
+                {
+                    let value = item
+                        .value()
+                        .text()
+                        .map(|s| s.to_string())
+                        .or_else(|| item.value().locator().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    if !value.trim().is_empty() {
+                        meta.tags.insert(short, value);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(meta))
+}
+
 /// 補齊已接受曲目的檔案中繼資料、標籤回落、末軌時長、共用封面與拼音。
-fn apply_physical_metadata(tracks: &mut [NewSong]) {
+/// 中繼資料優先用 lofty；只有「可後備」的失敗才走 ffprobe。
+/// 回傳 (明確拒絕的錯誤, 遭拒絕的實體檔路徑)；呼叫者須排除這些虛擬曲目。
+fn apply_physical_metadata(tracks: &mut Vec<NewSong>) -> (Vec<ScanError>, HashSet<String>) {
     let mut by_path: HashMap<String, PhysicalFileMetadata> = HashMap::new();
+    let mut errors: Vec<ScanError> = Vec::new();
+    let mut rejected_paths: HashSet<String> = HashSet::new();
 
     for track in tracks.iter() {
         let Some(file_path) = track.file_path.as_ref() else {
@@ -635,22 +814,68 @@ fn apply_physical_metadata(tracks: &mut [NewSong]) {
             .map(|duration| duration.as_millis() as i64)
             .unwrap_or(0);
         let size = file_metadata.len() as i64;
-        let meta = ffprobe_meta(path).unwrap_or_else(|_| FfprobeMeta::empty());
+        let masked = mask_local_path(file_path);
+        let meta = match lofty_meta_for_scan(path, &masked) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => match ffprobe_meta_limited(path) {
+                Ok((meta, tag_errors)) => {
+                    errors.extend(tag_errors);
+                    meta
+                }
+                Err(_) => FfprobeMeta::empty(),
+            },
+            // 原生 bounded reader 的明確拒絕不得被 ffprobe 後備吞掉；
+            // 記錄錯誤並排除整組虛擬曲目。
+            Err(LoftyMetaError::HardRejected(errs)) => {
+                errors.extend(errs);
+                rejected_paths.insert(file_path.clone());
+                continue;
+            }
+            // 舊有 precheck／檔案系統拒絕維持原行為，交給 ffprobe 後備，但仍套用標籤預算。
+            Err(LoftyMetaError::SoftFailure(_)) => match ffprobe_meta_limited(path) {
+                Ok((meta, tag_errors)) => {
+                    errors.extend(tag_errors);
+                    meta
+                }
+                Err(_) => FfprobeMeta::empty(),
+            },
+        };
         let cover_path = sidecar_cover_path(path);
         by_path.insert(
             file_path.clone(),
-            PhysicalFileMetadata { mtime, size, meta, cover_path },
+            PhysicalFileMetadata {
+                mtime,
+                size,
+                meta,
+                cover_path,
+            },
         );
     }
 
     for track in tracks.iter_mut() {
-        // 拼音一律由 CUE 最終欄位產生；缺檔時沒有檔案中繼資料也要能搜尋
+        // 拼音一律由 CUE 最終欄位產生；缺檔時沒有檔案中繼資料也要能搜尋。
         let (title_pinyin, title_initial) = compute_pinyin(track.title.as_deref().unwrap_or(""));
         let (artist_pinyin, artist_initial) = compute_pinyin(track.artist.as_deref().unwrap_or(""));
-        track.title_pinyin = if title_pinyin.is_empty() { None } else { Some(title_pinyin) };
-        track.artist_pinyin = if artist_pinyin.is_empty() { None } else { Some(artist_pinyin) };
-        track.title_pinyin_initial = if title_initial.is_empty() { None } else { Some(title_initial) };
-        track.artist_pinyin_initial = if artist_initial.is_empty() { None } else { Some(artist_initial) };
+        track.title_pinyin = if title_pinyin.is_empty() {
+            None
+        } else {
+            Some(title_pinyin)
+        };
+        track.artist_pinyin = if artist_pinyin.is_empty() {
+            None
+        } else {
+            Some(artist_pinyin)
+        };
+        track.title_pinyin_initial = if title_initial.is_empty() {
+            None
+        } else {
+            Some(title_initial)
+        };
+        track.artist_pinyin_initial = if artist_initial.is_empty() {
+            None
+        } else {
+            Some(artist_initial)
+        };
 
         let Some(file_path) = track.file_path.clone() else {
             continue;
@@ -670,10 +895,26 @@ fn apply_physical_metadata(tracks: &mut [NewSong]) {
         track.bitrate = info.meta.bitrate;
         track.cover_path = info.cover_path.clone();
 
-        track.replaygain_track_gain = info.meta.tags.get("replaygain_track_gain").and_then(|value| parse_gain_db(Some(value)));
-        track.replaygain_track_peak = info.meta.tags.get("replaygain_track_peak").and_then(|value| parse_peak(Some(value)));
-        track.replaygain_album_gain = info.meta.tags.get("replaygain_album_gain").and_then(|value| parse_gain_db(Some(value)));
-        track.replaygain_album_peak = info.meta.tags.get("replaygain_album_peak").and_then(|value| parse_peak(Some(value)));
+        track.replaygain_track_gain = info
+            .meta
+            .tags
+            .get("replaygain_track_gain")
+            .and_then(|value| parse_gain_db(Some(value)));
+        track.replaygain_track_peak = info
+            .meta
+            .tags
+            .get("replaygain_track_peak")
+            .and_then(|value| parse_peak(Some(value)));
+        track.replaygain_album_gain = info
+            .meta
+            .tags
+            .get("replaygain_album_gain")
+            .and_then(|value| parse_gain_db(Some(value)));
+        track.replaygain_album_peak = info
+            .meta
+            .tags
+            .get("replaygain_album_peak")
+            .and_then(|value| parse_peak(Some(value)));
         if track.replaygain_track_gain.is_none() {
             if let Some(value) = info.meta.tags.get("r128_track_gain") {
                 track.replaygain_track_gain = parse_r128_gain(value);
@@ -685,7 +926,7 @@ fn apply_physical_metadata(tracks: &mut [NewSong]) {
             }
         }
 
-        // CUE 資料優先；缺欄才回落到檔案標籤
+        // CUE 資料優先；缺欄才回落到檔案標籤。
         if track.title.is_none() {
             track.title = info.meta.tags.get("title").cloned();
         }
@@ -699,23 +940,43 @@ fn apply_physical_metadata(tracks: &mut [NewSong]) {
             track.genre = info.meta.tags.get("genre").cloned();
         }
         if track.year.is_none() {
-            track.year = info.meta.tags.get("date").and_then(|value| value.parse::<i32>().ok());
+            track.year = info
+                .meta
+                .tags
+                .get("date")
+                .and_then(|value| value.parse::<i32>().ok());
         }
 
-        // 末軌沒有 CUE 終點時，用檔案總長扣除起點
+        // 末軌沒有 CUE 終點時，用檔案總長扣除起點。
         if track.end_ms == 0 && info.meta.duration_ms > track.start_ms {
             track.duration_ms = info.meta.duration_ms - track.start_ms;
         }
     }
+
+    tracks.retain(|track| {
+        track
+            .file_path
+            .as_ref()
+            .map(|path| !rejected_paths.contains(path))
+            .unwrap_or(true)
+    });
+    (errors, rejected_paths)
 }
 
-/// Q5：封面取整軌所在資料夾的側載圖，所有虛擬曲目共用同一路徑。
+/// 封面取整軌所在資料夾的側載圖，所有虛擬曲目共用同一路徑。
 /// SE7 仍不載入嵌入封面，因此這裡只處理資料夾內的獨立封面檔。
 fn sidecar_cover_path(physical_path: &Path) -> Option<String> {
     let dir = physical_path.parent()?;
-    for name in ["cover.jpg", "folder.jpg", "album.jpg", "cover.png", "folder.png", "album.png"] {
+    for name in [
+        "cover.jpg",
+        "folder.jpg",
+        "album.jpg",
+        "cover.png",
+        "folder.png",
+        "album.png",
+    ] {
         let candidate = dir.join(name);
-        if !validate_local_path(&candidate).is_ok() {
+        if validate_local_path(&candidate).is_err() {
             continue;
         }
         if candidate.is_file() {
@@ -735,12 +996,19 @@ fn mark_removed_cue_tracks(
         return Ok(());
     }
 
-    let placeholders = parsed_cue_paths.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let placeholders = parsed_cue_paths
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
     let sql = if accepted_paths.is_empty() {
-        // 本輪沒有任何已接受曲目：整張 CUE 的舊曲目全部標為 missing
         format!("SELECT path FROM songs WHERE cue_path IN ({})", placeholders)
     } else {
-        let accepted_placeholders = accepted_paths.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let accepted_placeholders = accepted_paths
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
             "SELECT path FROM songs WHERE cue_path IN ({}) AND path NOT IN ({})",
             placeholders, accepted_placeholders
@@ -750,11 +1018,17 @@ fn mark_removed_cue_tracks(
         .iter()
         .map(|path| path as &dyn rusqlite::ToSql)
         .collect();
-    params.extend(accepted_paths.iter().map(|path| path as &dyn rusqlite::ToSql));
+    params.extend(
+        accepted_paths
+            .iter()
+            .map(|path| path as &dyn rusqlite::ToSql),
+    );
 
     let removed: Vec<String> = {
         let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            row.get::<_, String>(0)
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for path in removed {
@@ -763,36 +1037,36 @@ fn mark_removed_cue_tracks(
     Ok(())
 }
 
-/// 驗證實體檔路徑合法性與界線，回傳 (missing, error_reason)
-/// - 合法且存在：missing=0, error_reason=None
-/// - 合法但缺檔：missing=1, error_reason=None（接受入庫）
-/// - 網路路徑、越界、驗證失敗：missing=1, error_reason=Some(原因)（記錄 ScanError 並略過）
+/// 驗證實體檔路徑合法性與界線，回傳 (missing, error_reason)。
 fn validate_physical_file(physical_path: &Path, folders: &[String]) -> (i32, Option<String>) {
-    // 界線檢查：檢查檔案路徑是否在掃描資料夾內（支援不存在的檔案）
     if !path_within_roots(physical_path, folders, true) {
         return (1, Some("路徑不在掃描資料夾內".to_string()));
     }
 
-    // 檢查檔案是否存在
     if physical_path.exists() {
-        // 檔案存在：對檔案本身做 validate_local_path（拒絕網路路徑、重解析點指向網路等）
-        if crate::open_with::validate_local_path(physical_path).is_err() {
-            return (1, Some("路徑驗證失敗（非本機路徑或重解析點指向網路）".to_string()));
+        if validate_local_path(physical_path).is_err() {
+            return (
+                1,
+                Some("路徑驗證失敗（非本機路徑或重解析點指向網路）".to_string()),
+            );
         }
         (0, None)
     } else {
-        // 檔案不存在：對最近存在的上層目錄做 validate_local_path
         let mut current = physical_path.to_path_buf();
         while !current.exists() {
             if !current.pop() {
-                return (1, Some("無法找到存在的上層目錄進行驗證".to_string()));
+                return (
+                    1,
+                    Some("無法找到存在的上層目錄進行驗證".to_string()),
+                );
             }
         }
-        // current 現在是最近存在的祖先目錄
-        if crate::open_with::validate_local_path(&current).is_err() {
-            return (1, Some("上層目錄驗證失敗（非本機路徑或重解析點指向網路）".to_string()));
+        if validate_local_path(&current).is_err() {
+            return (
+                1,
+                Some("上層目錄驗證失敗（非本機路徑或重解析點指向網路）".to_string()),
+            );
         }
-        // 合法但缺檔：missing=1，不回傳錯誤，接受入庫
         (1, None)
     }
 }
@@ -818,12 +1092,88 @@ impl FfprobeMeta {
     }
 }
 
+fn normalize_ffprobe_tag_key(raw: &str) -> String {
+    let key = raw.to_ascii_lowercase();
+    let short = key.split(':').last().unwrap_or(&key);
+    if short.starts_with("replaygain_") || short.starts_with("r128_") {
+        short.to_string()
+    } else {
+        key
+    }
+}
+
+fn collect_limited_ffprobe_tags(
+    masked_path: &str,
+    value: &serde_json::Value,
+    audio_stream: &serde_json::Value,
+) -> (HashMap<String, String>, Vec<ScanError>) {
+    let mut tags = HashMap::new();
+    let mut errors = Vec::new();
+    let mut total_tag_bytes = 0usize;
+    let mut saw_over_budget = false;
+
+    let mut push_tag = |raw_key: &str, raw_value: &str, saw_over_budget: &mut bool| {
+        if *saw_over_budget {
+            return;
+        }
+        let key = normalize_ffprobe_tag_key(raw_key);
+        if tags.contains_key(&key) {
+            return;
+        }
+        if raw_value.len() > TAG_FIELD_MAX {
+            errors.push(ScanError {
+                path: masked_path.to_owned(),
+                reason: "ffprobe 標籤欄位超過大小上限，已捨棄".to_string(),
+            });
+            return;
+        }
+        if total_tag_bytes + raw_value.len() > TAG_TOTAL_MAX {
+            *saw_over_budget = true;
+            errors.push(ScanError {
+                path: masked_path.to_owned(),
+                reason: "ffprobe 標籤總長超過上限，已捨棄後續欄位".to_string(),
+            });
+            return;
+        }
+        total_tag_bytes += raw_value.len();
+        tags.insert(key, raw_value.to_string());
+    };
+
+    if let Some(fmt_tags) = value["format"]["tags"].as_object() {
+        for (k, v) in fmt_tags {
+            if let Some(s) = v.as_str() {
+                push_tag(k, s, &mut saw_over_budget);
+            }
+        }
+    }
+    if !saw_over_budget {
+        if let Some(stream_tags) = audio_stream["tags"].as_object() {
+            for (k, v) in stream_tags {
+                if let Some(s) = v.as_str() {
+                    push_tag(k, s, &mut saw_over_budget);
+                }
+            }
+        }
+    }
+
+    (tags, errors)
+}
+
 /// ffprobe 後備中繼資料（SE6：64 KB / 10 秒上限）
 fn ffprobe_meta(path: &Path) -> Result<FfprobeMeta, String> {
+    ffprobe_meta_limited(path).map(|(meta, _)| meta)
+}
+
+/// ffprobe 後備中繼資料，套用與一般掃描相同的 4 KiB/16 KiB 標籤預算。
+fn ffprobe_meta_limited(path: &Path) -> Result<(FfprobeMeta, Vec<ScanError>), String> {
+    let masked = mask_local_path(&path.to_string_lossy());
+    // 先開檔驗證並取最終路徑，持有 handle 到 ffprobe 啟動完成；失敗直接拒絕，不退回原始路徑。
+    let file = crate::open_with::open_validated_file(path).map_err(|e| e.to_string())?;
+    let final_path = crate::open_with::get_final_path_from_handle(&file).map_err(|e| e.to_string())?;
     let ffprobe_path = crate::tools::locate("ffprobe.exe")
         .map(|(p, _, _)| p)
         .ok_or("找不到 ffprobe")?;
-    let value = crate::audio_decode::ffprobe_json(&ffprobe_path, &path.to_string_lossy())?;
+    let value = crate::audio_decode::ffprobe_json_with_handle(&ffprobe_path, &final_path, file)?;
 
     let streams = value["streams"].as_array().ok_or("無音訊串流")?;
     let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio").ok_or("無音訊串流")?;
@@ -846,38 +1196,27 @@ fn ffprobe_meta(path: &Path) -> Result<FfprobeMeta, String> {
         .unwrap_or(0.0);
     let duration_ms = (duration * 1000.0) as i64;
 
-    let mut tags = HashMap::new();
-    if let Some(fmt_tags) = value["format"]["tags"].as_object() {
-        for (k, v) in fmt_tags {
-            if let Some(s) = v.as_str() {
-                tags.insert(k.to_lowercase(), s.to_string());
-            }
-        }
-    }
-    if let Some(stream_tags) = audio_stream["tags"].as_object() {
-        for (k, v) in stream_tags {
-            if let Some(s) = v.as_str() {
-                tags.entry(k.to_lowercase()).or_insert(s.to_string());
-            }
-        }
-    }
+    let (tags, tag_errors) = collect_limited_ffprobe_tags(&masked, &value, audio_stream);
 
-    Ok(FfprobeMeta {
-        duration_ms,
-        sample_rate,
-        channels,
-        bitrate,
-        tags,
-    })
+    Ok((
+        FfprobeMeta {
+            duration_ms,
+            sample_rate,
+            channels,
+            bitrate,
+            tags,
+        },
+        tag_errors,
+    ))
 }
 
 /// SE7：標籤大小上限（單欄 4 KB、總計 16 KB），超長則截斷並記錯誤
 const TAG_FIELD_MAX: usize = 4 * 1024;
 const TAG_TOTAL_MAX: usize = 16 * 1024;
-const SAMPLE_RATE_MIN: i32 = 8000;
-const SAMPLE_RATE_MAX: i32 = 384000;
-const CHANNELS_MIN: i32 = 1;
-const CHANNELS_MAX: i32 = 8;
+pub(crate) const SAMPLE_RATE_MIN: i32 = 8000;
+pub(crate) const SAMPLE_RATE_MAX: i32 = 384000;
+pub(crate) const CHANNELS_MIN: i32 = 1;
+pub(crate) const CHANNELS_MAX: i32 = 8;
 
 /// SE7：掃描單一檔案的結果契約
 #[derive(Debug, Clone)]
@@ -1061,17 +1400,16 @@ fn scan_mp4_covr(file: &mut std::fs::File, start: u64, limit: u64, depth: u32) -
     Ok(CoverStatus::NoCover)
 }
 
-/// SE7：配置前標籤大小預檢。在 lofty::read_from_path() 之前執行，
-/// 讀取檔案標頭判斷標籤宣告總大小（外層）；超過 TAG_TOTAL_MAX 則回傳 Err（Rejected）。
-/// 無法可靠解析標籤大小時回傳 Err，由呼叫者採拒絕路徑。
-fn precheck_tag_budget(path: &Path) -> Result<(), String> {
+/// 標籤預算預檢。`Over` 為超標（明確拒絕），`Unreadable` 為讀取失敗（可後備）。
+enum TagBudget { Over(String), Unreadable(String) }
+fn precheck_tag_budget(path: &Path) -> Result<(), TagBudget> {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
-        return Err("無法開啟檔案".to_string());
+        return Err(TagBudget::Unreadable("無法開啟檔案".to_string()));
     };
     let mut header = [0u8; 16];
     if file.read_exact(&mut header).is_err() {
-        return Err("無法讀取檔案標頭".to_string());
+        return Err(TagBudget::Unreadable("無法讀取檔案標頭".to_string()));
     }
 
     // ID3v2：標頭第 6-9 bytes 為 tag size（synchsafe，7 bits per byte）
@@ -1082,10 +1420,10 @@ fn precheck_tag_budget(path: &Path) -> Result<(), String> {
         let b3 = header[9] as u32;
         let tag_size = (b0 << 21) | (b1 << 14) | (b2 << 7) | b3;
         if tag_size as usize > TAG_TOTAL_MAX {
-            return Err(format!(
+            return Err(TagBudget::Over(format!(
                 "標籤宣告總大小 {} bytes 超過上限 {} bytes",
                 tag_size, TAG_TOTAL_MAX
-            ));
+            ))) ;
         }
         return Ok(());
     }
@@ -1094,29 +1432,29 @@ fn precheck_tag_budget(path: &Path) -> Result<(), String> {
     if &header[0..4] == b"fLaC" {
         use std::io::{Seek, SeekFrom};
         if file.seek(SeekFrom::Start(4)).is_err() {
-            return Err("FLAC 定位失敗".to_string());
+            return Err(TagBudget::Unreadable("FLAC 定位失敗".to_string()));
         }
         let mut last = false;
         let mut total_comments = 0usize;
         while !last {
             let mut bh = [0u8; 1];
             if file.read_exact(&mut bh).is_err() {
-                return Err("無法讀取 FLAC block 標頭".to_string());
+                return Err(TagBudget::Unreadable("無法讀取 FLAC block 標頭".to_string()));
             }
             last = bh[0] & 0x80 != 0;
             let block_type = bh[0] & 0x7f;
             let mut size_buf = [0u8; 3];
             if file.read_exact(&mut size_buf).is_err() {
-                return Err("無法讀取 FLAC block 大小".to_string());
+                return Err(TagBudget::Unreadable("無法讀取 FLAC block 大小".to_string()));
             }
             let size = u32::from_be_bytes([0, size_buf[0], size_buf[1], size_buf[2]]) as usize;
             if block_type == 4 {
                 total_comments += size;
                 if total_comments > TAG_TOTAL_MAX {
-                    return Err(format!(
+                    return Err(TagBudget::Over(format!(
                         "標籤宣告總大小 {} bytes 超過上限 {} bytes",
                         total_comments, TAG_TOTAL_MAX
-                    ));
+                    ))) ;
                 }
             }
             // 跳過此 block 內容
@@ -1125,7 +1463,7 @@ fn precheck_tag_budget(path: &Path) -> Result<(), String> {
             while remaining > 0 {
                 let take = remaining.min(buf.len()) as usize;
                 if file.read_exact(&mut buf[..take]).is_err() {
-                    return Err("跳過 FLAC block 內容失敗".to_string());
+                    return Err(TagBudget::Unreadable("跳過 FLAC block 內容失敗".to_string()));
                 }
                 remaining -= take;
             }
@@ -1175,29 +1513,85 @@ fn limited_tag(tag: &Tag, key: &ItemKey, total: &mut usize) -> Result<Option<Str
 }
 
 /// 處理單一音樂檔案。沒有標籤或時長讀不到仍入庫，用檔名當歌名，失敗記入錯誤清單。
+fn native_bounded_for_scan(path: &std::path::Path, masked: &str) -> Result<Option<lofty::TaggedFile>, ScanResult> {
+    use std::io::{Read, Seek};
+    let skipped = || ScanResult::Skipped(vec![ScanError {path: masked.to_owned(),reason:"無法讀取音訊標頭".into()}]);
+
+    let mut f = crate::open_with::open_validated_file(path).map_err(|_| skipped())?;
+
+    let metadata = f.metadata().map_err(|_| skipped())?;
+    if metadata.len() > 50 * 1024 * 1024 {
+        return Ok(None);
+    }
+
+    let mut buf = [0u8; 4];
+    f.rewind().map_err(|_| skipped())?;
+    f.read_exact(&mut buf).map_err(|_| skipped())?;
+
+    f.rewind().map_err(|_| skipped())?;
+    let (result, reason) = match &buf {
+        b"fLaC" => (lofty::flac::scan::read_native_flac_for_scan(&mut f).map(Some), "FLAC 中繼資料無效"),
+        b"OggS" => (lofty::ogg::scan::read_ogg_for_scan(&mut f), "Ogg 中繼資料無效"),
+        b"MAC " => (lofty::ape::read_ape_for_scan(&mut f).map(Some), "APE 中繼資料無效"),
+        b"wvpk" => (lofty::wavpack::read_wavpack_for_scan(&mut f).map(Some), "WavPack 中繼資料無效"),
+        b"RIFF" | b"FORM" => (lofty::iff::scan::read_iff_for_scan(&mut f), "WAV／AIFF 中繼資料無效"),
+        _ if &buf[..3] == b"ID3" || (buf[0] == 0xff && (buf[1] & 0xe0) == 0xe0) => {
+            let kind = lofty::Probe::new(&mut f).guess_file_type()
+                .map_err(|_| skipped())?.file_type();
+            f.rewind().map_err(|_| skipped())?;
+            match kind {
+                Some(lofty::FileType::MPEG) => (lofty::mpeg::read_mpeg_for_scan(&mut f).map(Some), "MP3 中繼資料無效"),
+                Some(lofty::FileType::AAC) => (lofty::aac::read_adts_for_scan(&mut f).map(Some), "AAC 中繼資料無效"),
+                Some(lofty::FileType::FLAC) => (lofty::flac::scan::read_native_flac_for_scan(&mut f).map(Some), "FLAC 中繼資料無效"),
+                Some(lofty::FileType::APE) => (lofty::ape::read_ape_for_scan(&mut f).map(Some), "APE 中繼資料無效"),
+                _ => return Ok(None),
+            }
+        }
+        _ => {
+            if metadata.len() < 8 {
+                return Ok(None);
+            }
+            let mut header = [0; 8];
+            f.read_exact(&mut header).map_err(|_| skipped())?;
+            if &header[4..8] != b"ftyp" {
+                return Ok(None);
+            }
+            f.rewind().map_err(|_| skipped())?;
+            (lofty::mp4::scan::read_mp4_for_scan(&mut f).map(Some), "MP4 中繼資料無效")
+        }
+    };
+    result.map_err(|_| ScanResult::Rejected(vec![ScanError {
+        path: masked.to_owned(),
+        reason: reason.to_owned(),
+    }]))
+}
+
 fn process_single_file(path: &Path) -> ScanResult {
+    // XF2：錯誤輸出統一使用遮蔽後的本機路徑，每檔只計算一次共用。
+    // 檔案系統存取與 NewSong 的曲庫路徑仍使用原始路徑，不受遮蔽影響。
+    let masked_path = crate::open_with::mask_local_path(&path.to_string_lossy());
     // SE1：首次檔案系統存取前必須先驗證本機路徑
     if validate_local_path(path).is_err() {
         return ScanResult::Skipped(vec![ScanError {
-            path: path.to_string_lossy().to_string(),
+            path: masked_path.clone(),
             reason: "路徑驗證失敗，跳過".to_string(),
         }]);
     }
     let Ok(metadata) = std::fs::metadata(path) else {
         return ScanResult::Skipped(vec![ScanError {
-            path: path.to_string_lossy().to_string(),
+            path: masked_path.clone(),
             reason: "無法讀取檔案 metadata，跳過".to_string(),
         }]);
     };
     let Ok(modified) = metadata.modified() else {
         return ScanResult::Skipped(vec![ScanError {
-            path: path.to_string_lossy().to_string(),
+            path: masked_path.clone(),
             reason: "無法讀取檔案修改時間，跳過".to_string(),
         }]);
     };
     let Ok(duration) = modified.duration_since(UNIX_EPOCH) else {
         return ScanResult::Skipped(vec![ScanError {
-            path: path.to_string_lossy().to_string(),
+            path: masked_path.clone(),
             reason: "檔案修改時間異常，跳過".to_string(),
         }]);
     };
@@ -1208,26 +1602,33 @@ fn process_single_file(path: &Path) -> ScanResult {
 
     let mut errors = Vec::new();
 
-    // SE7：封面預檢（在 lofty::read_from_path 之前偵測嵌入圖片；偵測到則直接拒絕入庫）
-    match has_embedded_cover_precheck(path) {
-        Ok(CoverStatus::HasCover) => {
-            errors.push(ScanError {
-                path: path.to_string_lossy().to_string(),
-                reason: "檔案包含嵌入封面，拒絕入庫".to_string(),
-            });
+    let native = match native_bounded_for_scan(path, &masked_path) {
+        Ok(result) => result,
+        Err(outcome) => return outcome,
+    };
+    let use_legacy_lofty = !matches!(
+        format.as_deref().and_then(meta_backend_for), Some(MetaBackend::Ffprobe),
+    );
+    if native.is_none() && use_legacy_lofty {
+        // SE7：封面預檢（在 lofty::read_from_path 之前偵測嵌入圖片；偵測到則直接拒絕入庫）
+        match has_embedded_cover_precheck(path) {
+            Ok(CoverStatus::HasCover) => {
+                errors.push(ScanError {
+                    path: masked_path.clone(),
+                    reason: "檔案包含嵌入封面，拒絕入庫".to_string(),
+                });
+                return ScanResult::Rejected(errors);
+            }
+            // NoCover / CheckFailed：fail-open，交由 lofty/ffprobe 後續處理；驗證失敗不自動拒絕
+            Ok(CoverStatus::NoCover) | Ok(CoverStatus::CheckFailed) | Err(_) => {}
+        }
+
+        // SE7：配置前標籤大小預檢（在 lofty::read_from_path 之前；總標籤超標則拒絕整檔）
+        if let Err(budget) = precheck_tag_budget(path) {
+            let reason = match budget { TagBudget::Over(r) | TagBudget::Unreadable(r) => r };
+            errors.push(ScanError { path: masked_path.clone(), reason });
             return ScanResult::Rejected(errors);
         }
-        // NoCover / CheckFailed：fail-open，交由 lofty/ffprobe 後續處理；驗證失敗不自動拒絕
-        Ok(CoverStatus::NoCover) | Ok(CoverStatus::CheckFailed) | Err(_) => {}
-    }
-
-    // SE7：配置前標籤大小預檢（在 lofty::read_from_path 之前；總標籤超標則拒絕整檔）
-    if let Err(reason) = precheck_tag_budget(path) {
-        errors.push(ScanError {
-            path: path.to_string_lossy().to_string(),
-            reason,
-        });
-        return ScanResult::Rejected(errors);
     }
 
     let mut duration_ms = 0i64;
@@ -1240,7 +1641,9 @@ fn process_single_file(path: &Path) -> ScanResult {
     const LOFTY_MAX_FILE_SIZE: u64 = 50 * 1024 * 1024; // 50 MB
 
     // 嘗試 lofty 讀取（≤ 50 MB，且未偵測到嵌入封面）
-    let lofty_result = if metadata.len() <= LOFTY_MAX_FILE_SIZE {
+    let lofty_result = if native.is_some() {
+        native
+    } else if use_legacy_lofty && metadata.len() <= LOFTY_MAX_FILE_SIZE {
         lofty::read_from_path(path).ok()
     } else {
         None
@@ -1261,8 +1664,8 @@ fn process_single_file(path: &Path) -> ScanResult {
                 (ItemKey::AlbumArtist, "album_artist"),
                 (ItemKey::Genre, "genre"),
                 (ItemKey::Year, "date"),
-                (ItemKey::TrackNumber, "track_number"),
-                (ItemKey::DiscNumber, "disc_number"),
+                (ItemKey::TrackNumber, "track"),
+                (ItemKey::DiscNumber, "disc"),
             ] {
                 match limited_tag(tag, &key, &mut total_tag_bytes) {
                     Ok(Some(s)) => {
@@ -1273,9 +1676,10 @@ fn process_single_file(path: &Path) -> ScanResult {
                     }
                     Err(_) => {
                         // 第二層裁切：單欄超長或總長超標，記錄 ScanError，繼續其他欄位
+                        // XF2：reason 不回顯標籤鍵名，改用靜態訊息
                         errors.push(ScanError {
-                            path: path.to_string_lossy().to_string(),
-                            reason: format!("標籤欄位 {:?} 超過大小上限，已捨棄", key),
+                            path: masked_path.clone(),
+                            reason: "標籤欄位超過大小上限，已捨棄".to_string(),
                         });
                     }
                 }
@@ -1324,40 +1728,20 @@ fn process_single_file(path: &Path) -> ScanResult {
 
     // ffprobe 後備（lofty 失敗或 >50 MB；標籤套用相同 4 KB/16 KB 預算，SE2）
     if !lofty_ok {
-        match ffprobe_meta(path) {
-            Ok(meta) => {
-                for (k, v) in meta.tags {
-                    if v.len() > TAG_FIELD_MAX {
-                        errors.push(ScanError {
-                            path: path.to_string_lossy().to_string(),
-                            reason: format!("ffprobe 標籤欄位 {k} 超過 {TAG_FIELD_MAX} bytes 上限，已捨棄"),
-                        });
-                        continue;
-                    }
-                    if total_tag_bytes + v.len() > TAG_TOTAL_MAX {
-                        errors.push(ScanError {
-                            path: path.to_string_lossy().to_string(),
-                            reason: "ffprobe 標籤總長超過上限，已捨棄後續欄位".to_string(),
-                        });
-                        break;
-                    }
-                    total_tag_bytes += v.len();
-                    let mut key = k.to_lowercase();
-                    let short = key.split(':').last().unwrap_or(&key).to_string();
-                    if (short.starts_with("replaygain_") || short.starts_with("r128_"))
-                        && (short.starts_with("replaygain_") || short.starts_with("r128_")) {
-                        key = short;
-                    }
-                    tags.insert(key, v);
-                }
+        match ffprobe_meta_limited(path) {
+            Ok((meta, tag_errors)) => {
+                errors.extend(tag_errors);
+                tags.extend(meta.tags);
                 duration_ms = meta.duration_ms;
                 sample_rate = meta.sample_rate;
                 channels = meta.channels;
                 bitrate = meta.bitrate;
             }
             Err(e) => {
+                // XF2：ffprobe 錯誤字串皆為既定的通用訊息（找不到執行檔、逾時、配額、JSON 解析失敗等），
+                // 不含子程序原始輸出，直接沿用
                 errors.push(ScanError {
-                    path: path.to_string_lossy().to_string(),
+                    path: masked_path.clone(),
                     reason: e,
                 });
                 return ScanResult::Rejected(errors);
@@ -1370,14 +1754,14 @@ fn process_single_file(path: &Path) -> ScanResult {
     match sample_rate {
         Some(0) => {
             errors.push(ScanError {
-                path: path.to_string_lossy().to_string(),
+                path: masked_path.clone(),
                 reason: "取樣率為 0，視為非法值".to_string(),
             });
             rejected = true;
         }
         Some(sr) if sr < SAMPLE_RATE_MIN || sr > SAMPLE_RATE_MAX => {
             errors.push(ScanError {
-                path: path.to_string_lossy().to_string(),
+                path: masked_path.clone(),
                 reason: format!("取樣率 {sr} Hz 超出有效範圍"),
             });
             rejected = true;
@@ -1387,14 +1771,14 @@ fn process_single_file(path: &Path) -> ScanResult {
     match channels {
         Some(0) => {
             errors.push(ScanError {
-                path: path.to_string_lossy().to_string(),
+                path: masked_path.clone(),
                 reason: "聲道為 0，視為非法值".to_string(),
             });
             rejected = true;
         }
         Some(ch) if ch < CHANNELS_MIN || ch > CHANNELS_MAX => {
             errors.push(ScanError {
-                path: path.to_string_lossy().to_string(),
+                path: masked_path.clone(),
                 reason: format!("聲道 {ch} 超出有效範圍"),
             });
             rejected = true;
@@ -1454,6 +1838,10 @@ fn process_single_file(path: &Path) -> ScanResult {
             track_number,
             disc_number,
             format,
+            file_path: None,
+            cue_path: None,
+            start_ms: 0,
+            end_ms: 0,
             bitrate,
             sample_rate,
             channels,
@@ -1461,11 +1849,6 @@ fn process_single_file(path: &Path) -> ScanResult {
             replaygain_track_peak: rg_track_peak,
             replaygain_album_gain: rg_album_gain,
             replaygain_album_peak: rg_album_peak,
-            missing: 0,
-            file_path: None,
-            cue_path: None,
-            start_ms: 0,
-            end_ms: 0,
         },
         errors,
     )
@@ -1630,6 +2013,342 @@ mod tests {
         assert!(within.len() <= TAG_TOTAL_MAX);
     }
 
+    #[test]
+    fn test_collect_limited_ffprobe_tags_applies_budget() {
+        let oversized = "v".repeat(TAG_FIELD_MAX + 1);
+        let value = serde_json::json!({
+            "format": {
+                "tags": {
+                    "title": oversized,
+                    "artist": "Artist"
+                }
+            }
+        });
+        let audio = serde_json::json!({
+            "tags": {
+                "album": "Album"
+            }
+        });
+        let (tags, errors) = collect_limited_ffprobe_tags("masked.flac", &value, &audio);
+        assert!(!tags.contains_key("title"));
+        assert_eq!(tags.get("artist").map(String::as_str), Some("Artist"));
+        assert_eq!(tags.get("album").map(String::as_str), Some("Album"));
+        assert!(errors.iter().any(|e| e.reason.contains("超過大小上限")));
+    }
+
+    /// XF2：早期拒絕（遠端路徑）時，ScanError.path 應為遮蔽後路徑，不外洩使用者目錄。
+    /// 選 UNC 路徑是因為 validate_local_path 的步驟 1 在任何檔案系統存取前就以字串檢查拒絕，
+    /// 測試結果與本機暫存檔或使用者檔案無關，任何環境下都一致。
+    #[test]
+    fn test_process_single_file_masks_path_on_early_unsupported() {
+        let path = Path::new(r"\\server\Users\alice\Music\song.mp3");
+        match process_single_file(path) {
+            ScanResult::Skipped(errors) => {
+                assert_eq!(errors.len(), 1, "遠端路徑應產生一筆 Skipped 錯誤");
+                assert_eq!(
+                    errors[0].path,
+                    r"\\server\Users\%USER%\Music\song.mp3",
+                    "使用者目錄應遮蔽為 %USER%"
+                );
+                assert_eq!(errors[0].reason, "路徑驗證失敗，跳過");
+            }
+            other => panic!("遠端路徑應走 Skipped，實際為 {:?}", other),
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本機 FFmpeg 產生跨頁註解的 Ogg Vorbis 與 Opus"]
+    fn bounded_ogg_scan_keeps_normal_tags_after_discarding_long_comments() {
+        let ffmpeg = crate::tools::locate("ffmpeg.exe").unwrap().0;
+        let folder = tempfile::tempdir().unwrap();
+        let metadata = folder.path().join("normal.ffmetadata");
+        std::fs::write(&metadata, format!(
+            ";FFMETADATA1\ncomment={}\ntitle=Ogg scan fixture\nREPLAYGAIN_TRACK_GAIN=-7.25 dB\n",
+            "q".repeat(270 * 1024),
+        )).unwrap();
+
+        for (name, codec) in [("comments.ogg", "libvorbis"), ("comments.opus", "libopus")] {
+            let path = folder.path().join(name);
+            let mut generate = std::process::Command::new(&ffmpeg);
+            generate.args([
+                "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.3", "-f", "ffmetadata", "-i",
+            ]).arg(&metadata).args(["-map_metadata", "1", "-c:a", codec]).arg(&path)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                generate.creation_flags(0x0800_0000);
+            }
+            assert!(generate.status().unwrap().success(), "failed to generate {name}");
+            assert!(path.metadata().unwrap().len() > 256 * 1024);
+            let tagged = native_bounded_for_scan(&path, "fixture").unwrap().unwrap();
+            let tag = tagged.primary_tag().unwrap();
+            assert_eq!(tag.get_string(&lofty::ItemKey::TrackTitle), Some("Ogg scan fixture"));
+            assert_eq!(tag.get_string(&lofty::ItemKey::Comment), None);
+            assert!(tagged.properties().audio_bitrate().is_some_and(|bitrate| bitrate <= 256));
+
+            match process_single_file(&path) {
+                ScanResult::Song(song, errors) => {
+                    assert!(errors.is_empty());
+                    assert_eq!(song.title.as_deref(), Some("Ogg scan fixture"));
+                    assert_eq!(song.sample_rate, Some(48_000));
+                    assert_eq!(song.channels, Some(1));
+                    assert_eq!(song.replaygain_track_gain, Some(-7.25));
+                    assert!((290..=310).contains(&song.duration_ms), "{name}: {}", song.duration_ms);
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本機 FFmpeg 產生帶有正常 APEv2 標籤的 WavPack"]
+    fn bounded_ape_tags_keep_wavpack_audio_properties_and_short_fields() {
+        let ffmpeg = crate::tools::locate("ffmpeg.exe").unwrap().0;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("fixture.wv");
+        let comment = format!("comment={}", "w".repeat(8_192));
+        let mut generate = std::process::Command::new(&ffmpeg);
+        generate.args([
+            "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3", "-c:a", "wavpack",
+            "-metadata", &comment, "-metadata", "title=WavPack scan fixture",
+            "-metadata", "REPLAYGAIN_TRACK_GAIN=-6.5 dB",
+        ]).arg(&path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            generate.creation_flags(0x0800_0000);
+        }
+        assert!(generate.status().unwrap().success());
+        let tagged = native_bounded_for_scan(&path, "fixture").unwrap().unwrap();
+        let tag = tagged.primary_tag().unwrap();
+        assert_eq!(tag.get_string(&lofty::ItemKey::Comment), None);
+        match process_single_file(&path) {
+            ScanResult::Song(song, errors) => {
+                assert!(errors.is_empty());
+                assert_eq!(song.title.as_deref(), Some("WavPack scan fixture"));
+                assert_eq!(song.sample_rate, Some(48_000));
+                assert_eq!(song.channels, Some(1));
+                assert_eq!(song.replaygain_track_gain, Some(-6.5));
+                assert_eq!(song.duration_ms, 300);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本機 FFmpeg 產生合成 ID3v2.3 與 ID3v2.4 MP3"]
+    fn bounded_id3_tags_keep_mpeg_title_and_properties() {
+        let ffmpeg = crate::tools::locate("ffmpeg.exe").unwrap().0;
+        let folder = tempfile::tempdir().unwrap();
+        for version in ["3", "4"] {
+            let path = folder.path().join(format!("fixture-v{version}.mp3"));
+            let comment = format!("comment={}", "m".repeat(8_192));
+            let mut generate = std::process::Command::new(&ffmpeg);
+            generate.args([
+                "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=44100:duration=0.3", "-c:a", "libmp3lame",
+                "-id3v2_version", version, "-metadata", &comment, "-metadata", "title=MP3 scan fixture",
+                "-metadata", "REPLAYGAIN_TRACK_GAIN=-5.0 dB",
+            ]).arg(&path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                generate.creation_flags(0x0800_0000);
+            }
+            assert!(generate.status().unwrap().success());
+            let tagged = native_bounded_for_scan(&path, "fixture").unwrap().unwrap();
+            let tag = tagged.primary_tag().unwrap();
+            assert_eq!(tag.get_string(&lofty::ItemKey::Comment), None);
+            match process_single_file(&path) {
+                ScanResult::Song(song, errors) => {
+                    assert!(errors.is_empty());
+                    assert_eq!(song.title.as_deref(), Some("MP3 scan fixture"));
+                    assert_eq!(song.sample_rate, Some(44_100));
+                    assert_eq!(song.channels, Some(1));
+                    assert_eq!(song.replaygain_track_gain, Some(-5.0));
+                    assert!((285..=370).contains(&song.duration_ms));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本機 FFmpeg 產生合成 WAV 與 AIFF"]
+    fn bounded_iff_scan_keeps_audio_properties_and_short_id3_fields() {
+        use lofty::TagExt;
+
+        let ffmpeg = crate::tools::locate("ffmpeg.exe").unwrap().0;
+        let folder = tempfile::tempdir().unwrap();
+        let mut tags = lofty::Tag::new(lofty::TagType::ID3v2);
+        assert!(tags.insert_text(lofty::ItemKey::TrackTitle, "IFF scan fixture".into()));
+        assert!(tags.insert_text(lofty::ItemKey::Comment, "t".repeat(8_192)));
+        let mut tag_bytes = Vec::new();
+        tags.dump_to(&mut tag_bytes).unwrap();
+        assert!(tag_bytes.len() > 4_096);
+
+        for (name, codec, little_endian) in [
+            ("tagged.wav", "pcm_s16le", true),
+            ("tagged.aiff", "pcm_s16be", false),
+        ] {
+            let path = folder.path().join(name);
+            let mut generate = std::process::Command::new(&ffmpeg);
+            generate.args([
+                "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.3", "-c:a", codec,
+            ]).arg(&path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                generate.creation_flags(0x0800_0000);
+            }
+            assert!(generate.status().unwrap().success());
+            let size_bytes = |size: usize| {
+                let size = u32::try_from(size).unwrap();
+                if little_endian { size.to_le_bytes() } else { size.to_be_bytes() }
+            };
+            let mut audio = std::fs::read(&path).unwrap();
+            audio.extend_from_slice(b"ID3 ");
+            audio.extend_from_slice(&size_bytes(tag_bytes.len()));
+            audio.extend_from_slice(&tag_bytes);
+            if tag_bytes.len() % 2 != 0 {
+                audio.push(0);
+            }
+            let size = size_bytes(audio.len() - 8);
+            audio[4..8].copy_from_slice(&size);
+            std::fs::write(&path, audio).unwrap();
+            let tagged = native_bounded_for_scan(&path, "fixture").unwrap().unwrap();
+            assert_eq!(tagged.primary_tag().unwrap().get_string(&lofty::ItemKey::Comment), None);
+            match process_single_file(&path) {
+                ScanResult::Song(song, errors) => {
+                    assert!(errors.is_empty());
+                    assert_eq!(song.title.as_deref(), Some("IFF scan fixture"));
+                    assert_eq!(song.sample_rate, Some(48_000));
+                    assert_eq!(song.channels, Some(1));
+                    assert_eq!(song.duration_ms, 300);
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本機 FFmpeg 產生有標題、曲號及封面的正常 AAC"]
+    fn bounded_mp4_scan_keeps_aac_properties_without_reading_cover_or_long_comment() {
+        let ffmpeg = crate::tools::locate("ffmpeg.exe").unwrap().0;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("fixture.m4a");
+        let artwork = folder.path().join("fixture.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([40, 80, 120])).save(&artwork).unwrap();
+        let comment = format!("comment={}", "p".repeat(8_192));
+        let mut generate = std::process::Command::new(&ffmpeg);
+        generate.args([
+            "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3", "-i",
+        ]).arg(&artwork).args([
+            "-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "png",
+            "-disposition:v", "attached_pic", "-movflags", "+faststart",
+            "-metadata", &comment, "-metadata", "title=MP4 scan fixture", "-metadata", "track=2/7",
+        ]).arg(&path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            generate.creation_flags(0x0800_0000);
+        }
+        assert!(generate.status().unwrap().success());
+        let default_tags = lofty::read_from_path(&path).unwrap();
+        let original = default_tags.primary_tag().unwrap();
+        assert!(!original.pictures().is_empty());
+        assert_eq!(original.get_string(&lofty::ItemKey::TrackNumber), Some("2"));
+        let tagged = native_bounded_for_scan(&path, "fixture").unwrap().unwrap();
+        let tag = tagged.primary_tag().unwrap();
+        assert!(tag.pictures().is_empty());
+        assert_eq!(tag.get_string(&lofty::ItemKey::Comment), None);
+        match process_single_file(&path) {
+            ScanResult::Song(song, errors) => {
+                assert!(errors.is_empty());
+                assert_eq!(song.title.as_deref(), Some("MP4 scan fixture"));
+                assert_eq!(song.track_number, Some(2));
+                assert_eq!(song.sample_rate, Some(48_000));
+                assert_eq!(song.channels, Some(1));
+                assert!((290..=350).contains(&song.duration_ms));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本機 FFmpeg 產生標準 ADTS AAC 與原生 FLAC"]
+    fn bounded_scan_keeps_audio_properties_with_external_id3_prefixes() {
+        use lofty::TagExt;
+
+        let ffmpeg = crate::tools::locate("ffmpeg.exe").unwrap().0;
+        let folder = tempfile::tempdir().unwrap();
+        let mut tags = lofty::Tag::new(lofty::TagType::ID3v2);
+        assert!(tags.insert_text(lofty::ItemKey::TrackTitle, "ID3 prefix fixture".into()));
+        assert!(tags.insert_text(lofty::ItemKey::Comment, "l".repeat(8_192)));
+        let mut prefix = Vec::new();
+        tags.dump_to(&mut prefix).unwrap();
+        for (name, codec, format) in [
+            ("prefixed.aac", "aac", "adts"),
+            ("prefixed.flac", "flac", "flac"),
+        ] {
+            let path = folder.path().join(name);
+            let mut generate = std::process::Command::new(&ffmpeg);
+            generate.args([
+                "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.3", "-c:a", codec, "-f", format,
+            ]).arg(&path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                generate.creation_flags(0x0800_0000);
+            }
+            assert!(generate.status().unwrap().success());
+            let mut file_bytes = prefix.clone();
+            file_bytes.extend_from_slice(&std::fs::read(&path).unwrap());
+            std::fs::write(&path, file_bytes).unwrap();
+
+            let tagged = native_bounded_for_scan(&path, "fixture").unwrap().unwrap();
+            let id3 = tagged.tag(lofty::TagType::ID3v2).unwrap();
+            assert_eq!(id3.get_string(&lofty::ItemKey::TrackTitle), Some("ID3 prefix fixture"));
+            assert_eq!(id3.get_string(&lofty::ItemKey::Comment), None);
+            match process_single_file(&path) {
+                ScanResult::Song(song, errors) => {
+                    assert!(errors.is_empty());
+                    assert_eq!(song.sample_rate, Some(48_000));
+                    assert_eq!(song.channels, Some(1));
+                    assert!((240..=400).contains(&song.duration_ms), "{name}: {}", song.duration_ms);
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test] fn native_flac_scan_reaches_song() {
+        use super::*;
+
+        use std::path::Path;
+        use std::env;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/sample_44100_stereo.flac");
+        assert!(native_bounded_for_scan(&path, "fixture").unwrap().is_some());
+
+        match process_single_file(&path) {
+            ScanResult::Song(song, errors) => {
+                assert!(errors.is_empty());
+                assert_eq!(song.sample_rate, Some(44100));
+                assert_eq!(song.channels, Some(2));
+                assert_eq!(song.duration_ms, 3000);
+                assert!(song.cover_path.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn scan_folders(dir: &Path) -> Vec<String> {
         vec![dir.to_string_lossy().to_string()]
     }
@@ -1637,6 +2356,27 @@ mod tests {
     fn write_cue(dir: &Path, name: &str, content: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// fmt chunk 的聲道數寫成 0，讓 lofty 的 IFF bounded reader 明確拒絕。
+    fn write_invalid_channel_wav(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
         path
     }
 
@@ -1667,7 +2407,6 @@ mod tests {
             replaygain_track_peak: None,
             replaygain_album_gain: None,
             replaygain_album_peak: None,
-            missing: 0,
             file_path: Some(r"C:\Music\Album.flac".to_string()),
             cue_path: Some(cue_path.to_string()),
             start_ms: 0,
@@ -1675,11 +2414,72 @@ mod tests {
         }
     }
 
-    fn song_id(result: crate::db::UpsertOutcome) -> i64 {
+    fn song_id(result: UpsertOutcome) -> i64 {
         match result {
-            crate::db::UpsertOutcome::Inserted(id) | crate::db::UpsertOutcome::Updated(id) => id,
-            crate::db::UpsertOutcome::SourceConflict { song_id, .. } => song_id,
+            UpsertOutcome::Inserted(id) | UpsertOutcome::Updated(id) => id,
+            UpsertOutcome::SourceConflict { song_id, .. } => song_id,
         }
+    }
+
+    #[test]
+    fn test_apply_physical_metadata_uses_lofty_duration_without_ffprobe() {
+        // 直接驗證 lofty 路徑可在不依賴 ffprobe 的情況下讀到 FLAC 時長。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/formats/sample_44100_stereo.flac");
+        let lofty_meta = lofty_meta_for_scan(&path, "fixture")
+            .expect("lofty 掃描不應回傳拒絕")
+            .expect("FLAC fixture 應由 lofty 讀取");
+        assert_eq!(lofty_meta.duration_ms, 3000);
+
+        let key = scan_path_key(&path);
+        let mut tracks = vec![NewSong::default()];
+        tracks[0].path = format!("{}#1", key);
+        tracks[0].file_path = Some(key);
+        tracks[0].start_ms = 0;
+        tracks[0].end_ms = 0;
+        let (errors, rejected) = apply_physical_metadata(&mut tracks);
+        assert!(errors.is_empty());
+        assert!(rejected.is_empty());
+        assert_eq!(tracks[0].duration_ms, 3000);
+        assert_eq!(tracks[0].sample_rate, Some(44_100));
+        assert_eq!(tracks[0].channels, Some(2));
+    }
+
+    /// 同一份遭 lofty bounded reader 拒絕的素材，一般掃描與 CUE 掃描都必須保留拒絕，
+    /// CUE 路徑還要排除該實體檔的所有虛擬曲目。
+    #[test]
+    fn rejected_wav_is_rejected_in_both_general_and_cue_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = write_invalid_channel_wav(dir.path(), "invalid.wav");
+
+        match process_single_file(&wav) {
+            ScanResult::Rejected(errors) => assert!(
+                errors.iter().any(|error| error.reason.contains("WAV／AIFF 中繼資料無效")),
+                "一般掃描應保留明確拒絕：{errors:?}"
+            ),
+            other => panic!("一般掃描不得吞掉拒絕：{other:?}"),
+        }
+
+        let content = r#"TITLE "Rejected Album"
+FILE "invalid.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "第一曲"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "第二曲"
+    INDEX 01 00:01:00
+"#;
+        let cue = write_cue(dir.path(), "invalid.cue", content);
+        let outcome = resolve_cue_tracks(&[cue], &scan_folders(dir.path()));
+        assert!(
+            outcome.errors.iter().any(|error| error.reason.contains("WAV／AIFF 中繼資料無效")),
+            "CUE 掃描應保留同一拒絕：{:?}", outcome.errors
+        );
+        assert!(outcome.accepted_tracks.is_empty(), "遭拒絕實體檔的虛擬曲目應全部排除");
+        assert!(
+            outcome.excluded_physical_keys.contains(&scan_path_key(&wav)),
+            "遭拒絕實體檔仍須進入排除集合"
+        );
     }
 
     #[test]
@@ -1745,7 +2545,7 @@ FILE "album.flac" WAVE
 
         assert!(outcome.errors.is_empty(), "合法缺檔不應記錯誤：{:?}", outcome.errors);
         assert_eq!(outcome.accepted_tracks.len(), 1);
-        assert_eq!(outcome.accepted_tracks[0].missing, 1);
+        assert!(outcome.missing_track_paths.contains(&outcome.accepted_tracks[0].path));
         assert!(outcome.accepted_tracks[0].title_pinyin.is_some(), "缺檔曲的拼音仍應產生");
         let declared = dir.path().join("album.flac");
         assert!(outcome.excluded_physical_keys.contains(&scan_path_key(&declared)));
@@ -1759,7 +2559,6 @@ FILE "album.flac" WAVE
         let folders = scan_folders(dir.path());
 
         assert!(validate_resolved_local(&file, &folders).is_ok());
-        // 合法缺檔仍以最近存在的上層目錄驗證，不應被最終驗證擋下。
         assert!(validate_resolved_local(&dir.path().join("missing.flac"), &folders).is_ok());
     }
 
@@ -1816,7 +2615,6 @@ FILE "album.flac" WAVE
         assert!(resolve_real_physical_path(&declared, &folders, &counting_read_dir).is_err());
         assert_eq!(calls.get(), 0, "宣告路徑安全檢查失敗時不得列舉目錄");
 
-        // 合法宣告路徑才會走到 read_dir 解析磁碟上的真實大小寫。
         std::fs::write(dir.path().join("Album.flac"), b"dummy").unwrap();
         let declared = dir.path().join("album.flac");
         assert!(resolve_real_physical_path(&declared, &folders, &counting_read_dir).is_ok());
@@ -1825,7 +2623,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_real_physical_path_rejects_unc_and_ads_before_enumeration() {
-        // IS-SEC1#1：惡意 FILE 在主機/目錄被列舉前就要拒絕。
         let dir = tempfile::tempdir().unwrap();
         let folders = scan_folders(dir.path());
         let calls = std::cell::Cell::new(0);
@@ -1848,8 +2645,6 @@ FILE "album.flac" WAVE
         }
         assert_eq!(calls.get(), 0, "驗證前不得列舉任何目錄");
 
-        // 越界相對路徑：純字串可通過，但界線檢查須在 read_dir 前擋下。
-        // 用 Path::join 逐段接 ..，避免 Windows 反斜線在 Unix 被視為一般字元。
         let outside = dir.path().join("..").join("..").join("album.flac");
         let result = resolve_real_physical_path(&outside, &folders, &counting_read_dir);
         assert!(result.is_err(), "掃描界線外的相對路徑應拒絕");
@@ -1858,7 +2653,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_cue_tracks_rejects_unc_and_ads_file_with_scan_error() {
-        // 從 CUE 內容走完整流程，確認 ScanError 被記錄且沒有 Track 被接受。
         let dir = tempfile::tempdir().unwrap();
         let uncs = [
             r"\\server\share\album.flac",
@@ -1882,7 +2676,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_real_physical_path_rejects_directory_entry_error() {
-        // IS-SEC1#5：任一 DirEntry 讀取錯誤即拒絕，不得 flatten 後當成缺檔。
         let dir = tempfile::tempdir().unwrap();
         let folders = scan_folders(dir.path());
         std::fs::write(dir.path().join("album.flac"), b"dummy").unwrap();
@@ -1899,8 +2692,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_real_physical_path_checks_file_attribute_only_for_matching_name() {
-        // 注入不含真實檔案的候選清單：非相符名稱不應被 is_file() 碰觸，相符者才會。
-        // 以不存在的相符檔名得到 Ok(None)（合法缺檔），證明不相符者未干擾結果。
         let dir = tempfile::tempdir().unwrap();
         let folders = scan_folders(dir.path());
         let declared = dir.path().join("wanted.flac");
@@ -1919,7 +2710,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_cue_tracks_rejects_file_outside_scan_folder() {
-        // c：FILE 用 .. 指到掃描資料夾外，拒絕並回報 ScanError
         let scan_dir = tempfile::tempdir().unwrap();
         let outside_dir = tempfile::tempdir().unwrap();
         let outside_name = outside_dir.path().file_name().unwrap().to_string_lossy();
@@ -1943,8 +2733,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_cue_tracks_uses_real_case_and_rejects_ambiguous_case() {
-        // d：大小寫不同時解析到磁碟真實檔名；Windows 無法建立僅大小寫不同的兩個檔案，
-        // 因此「多個相符」的分支用純選擇函式驗證。
         let dir = tempfile::tempdir().unwrap();
         let actual = dir.path().join("Album.flac");
         std::fs::write(&actual, b"dummy").unwrap();
@@ -1966,7 +2754,6 @@ FILE "album.flac" WAVE
         assert_eq!(track_index, "1");
         assert_eq!(declared_prefix, resolved, "path 前段必須與 file_path 一致");
         assert_eq!(declared_prefix, scan_path_key(&actual).as_str());
-        crate::commands::validate_virtual_track_path(&track.path, resolved).unwrap();
         assert!(outcome.excluded_physical_keys.contains(&scan_path_key(&actual)));
         assert!(!outcome.excluded_physical_keys.contains(&scan_path_key(&dir.path().join("album.flac"))));
 
@@ -1982,7 +2769,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_cue_tracks_rejects_same_track_after_case_resolution() {
-        // 不同大小寫的 CUE 宣告解析到同一實體檔時，以重建後的 path 擋下重複曲號
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Album.flac"), b"dummy").unwrap();
         let lower = write_cue(dir.path(), "lower.cue", r#"FILE "album.flac" WAVE
@@ -2009,7 +2795,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_cue_tracks_keeps_first_cue_on_same_track_conflict() {
-        // e：兩份 CUE 指同一實體檔同曲號，保留第一份並回報來源衝突
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("album.flac"), b"dummy").unwrap();
         let cue1 = write_cue(dir.path(), "cd1.cue", r#"FILE "album.flac" WAVE
@@ -2032,7 +2817,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_resolve_cue_tracks_isolates_damaged_cue() {
-        // f：損壞的 CUE 記錯誤，不影響同批次其他 CUE
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("album.flac"), b"dummy").unwrap();
         let good = write_cue(dir.path(), "good.cue", r#"FILE "album.flac" WAVE
@@ -2054,7 +2838,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_mark_removed_cue_tracks_marks_missing_without_delete() {
-        // 重掃移除軌：只標 missing=1，不刪列，song_id 保留
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::init_db(&conn).unwrap();
         let cue_path = r"C:\Music\Album.cue";
@@ -2080,7 +2863,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_mark_removed_cue_tracks_when_all_tracks_removed() {
-        // 重掃後沒有任何已接受曲目時，整張 CUE 的舊曲目仍要全部標為 missing
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::init_db(&conn).unwrap();
         let cue_path = r"C:\Music\Album.cue";
@@ -2100,7 +2882,6 @@ FILE "album.flac" WAVE
 
     #[test]
     fn test_playlist_survives_cue_rescan_add_remove_modify() {
-        // AC4 / §4.3：歌單加入虛擬曲目後重掃（增減改軌），playlist_items.song_id 不變、移除軌只標 missing
         let dir = tempfile::tempdir().unwrap();
         let flac_path = dir.path().join("Album.flac");
         std::fs::write(&flac_path, b"fake-flac-content").unwrap();
@@ -2134,7 +2915,7 @@ FILE "Album.flac" WAVE
                 "CUE 掃描不應有錯誤：{:?}",
                 outcome.errors
             );
-            let accepted_paths: std::collections::HashSet<String> = outcome
+            let accepted_paths: HashSet<String> = outcome
                 .accepted_tracks
                 .iter()
                 .map(|track| track.path.clone())
@@ -2148,7 +2929,6 @@ FILE "Album.flac" WAVE
             outcome
         };
 
-        // 1-2. 第一次掃描並寫入 DB；建立歌單並加入三首虛擬曲目
         let outcome_v1 = apply_cue_scan(&mut conn, std::slice::from_ref(&cue_path), &folders);
         assert_eq!(outcome_v1.accepted_tracks.len(), 3);
 
@@ -2184,7 +2964,6 @@ FILE "Album.flac" WAVE
         }
         assert_eq!(original_song_ids.len(), 3);
 
-        // 3. 改寫 CUE：第 1 軌改名、第 2 軌起點改 03:10:00、刪除第 3 軌、新增第 4 軌
         let cue_v2 = r#"TITLE "Album"
 PERFORMER "Artist"
 FILE "Album.flac" WAVE
@@ -2200,11 +2979,9 @@ FILE "Album.flac" WAVE
 "#;
         std::fs::write(&cue_path, cue_v2).unwrap();
 
-        // 4. 第二次掃描（同樣流程，含 mark_removed_cue_tracks）
         let outcome_v2 = apply_cue_scan(&mut conn, std::slice::from_ref(&cue_path), &folders);
         assert_eq!(outcome_v2.accepted_tracks.len(), 3);
 
-        // 5. 斷言
         let items = crate::db::list_playlist_items(&conn, playlist_id).unwrap();
         assert_eq!(items.len(), 3, "歌單項目數量不應改變");
         let playlist_song_ids: Vec<i64> = items.iter().map(|item| item.song_id).collect();
@@ -2351,7 +3128,6 @@ FILE "Album.flac" WAVE
         assert!(outcome.excluded_physical_keys.contains(&long_key));
         assert!(!outcome.excluded_physical_keys.contains(&other_key));
 
-        // 先有整軌：三首實體檔都入庫。
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::init_db(&conn).unwrap();
         for path in [&album_path, &long_path, &other_path] {
@@ -2366,17 +3142,16 @@ FILE "Album.flac" WAVE
         let before = crate::db::list_songs(&conn, 100, 0, "path", "ASC").unwrap();
         assert_eq!(before.len(), 3, "加 CUE 前應有三首實體曲目");
 
-        // 後加 CUE：寫入虛擬曲目，並確認列表只剩 5 首虛擬曲目 + other.flac。
         for track in &outcome.accepted_tracks {
             crate::db::upsert_song(&conn, track).unwrap();
         }
         let after = crate::db::list_songs(&conn, 100, 0, "path", "ASC").unwrap();
         assert_eq!(after.len(), 6, "加 CUE 後應列出 5 首虛擬曲目 + other.flac");
-        let after_keys: std::collections::HashSet<String> = after
+        let after_keys: HashSet<String> = after
             .iter()
             .map(|song| scan_path_key(std::path::Path::new(&song.path)))
             .collect();
-        let expected: std::collections::HashSet<String> = outcome
+        let expected: HashSet<String> = outcome
             .accepted_tracks
             .iter()
             .map(|track| track.path.clone())
@@ -2407,7 +3182,7 @@ FILE "Album.flac" WAVE
                 "真實 CUE 重掃不應有錯誤：{:?}",
                 outcome.errors
             );
-            let accepted: std::collections::HashSet<String> = outcome
+            let accepted: HashSet<String> = outcome
                 .accepted_tracks
                 .iter()
                 .map(|track| track.path.clone())
@@ -2460,7 +3235,6 @@ FILE "Album.flac" WAVE
             .unwrap();
         }
 
-        // 以 Big5 改寫第 2 軌標題，保留其餘位元組與 CRLF。
         let raw_v1 = std::fs::read(&cue_path).unwrap();
         let old_title = encoding_rs::BIG5.encode("第二首：夏夜").0;
         let new_title = encoding_rs::BIG5.encode("第二首：改名").0;
@@ -2482,7 +3256,6 @@ FILE "Album.flac" WAVE
             "改名重掃後歌單 song_id 應不變"
         );
 
-        // 刪除第 3 軌（該軌為 CUE 最後一塊），重掃後只標 missing。
         let track3_marker = encoding_rs::BIG5.encode("  TRACK 03 AUDIO").0;
         let track3_pos = ac_find_bytes(&raw_v2, &track3_marker).expect("真實 CUE 應含第 3 軌");
         std::fs::write(&cue_path, &raw_v2[..track3_pos]).unwrap();

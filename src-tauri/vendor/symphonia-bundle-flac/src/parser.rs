@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use symphonia_core::checksum::Crc16Ansi;
-use symphonia_core::errors::Result;
+use symphonia_core::errors::{limit_error, Error, Result};
 use symphonia_core::formats::Packet;
 use symphonia_core::io::{BufReader, Monitor, ReadBytes, SeekBuffered};
 use symphonia_core::util::bits;
@@ -15,6 +15,27 @@ use symphonia_utils_xiph::flac::metadata::StreamInfo;
 use log::warn;
 
 use crate::frame::*;
+
+#[cfg(test)]
+mod playback_packet_budget_tests {
+    use super::*;
+
+    #[test]
+    fn checks_fragment_accumulation_at_the_playback_budget() {
+        assert_eq!(bounded_frame_size(PLAYBACK_PACKET_LIMIT - 1, 1).unwrap(), 256 * 1024);
+        assert!(matches!(bounded_frame_size(PLAYBACK_PACKET_LIMIT, 1), Err(Error::LimitError(_))));
+        assert!(matches!(bounded_frame_size(usize::MAX, 1), Err(Error::LimitError(_))));
+    }
+}
+
+const PLAYBACK_PACKET_LIMIT: usize = 256 * 1024;
+
+fn bounded_frame_size(first: usize, second: usize) -> Result<usize> {
+    match first.checked_add(second) {
+        Some(size) if size <= PLAYBACK_PACKET_LIMIT => Ok(size),
+        _ => limit_error("flac: packet exceeds 256 KiB"),
+    }
+}
 
 struct MovingAverage<const N: usize> {
     samples: [usize; N],
@@ -229,12 +250,20 @@ impl PacketBuilder {
         self.frags.push(frag);
     }
 
-    fn try_build(&mut self, stream_info: &StreamInfo, frag: Fragment) -> Option<ParsedPacket> {
+    fn accumulated_size(&self, fragment_bytes: usize) -> Result<usize> {
+        self.frags.iter().try_fold(fragment_bytes, |total, fragment| {
+            bounded_frame_size(total, fragment.data.len())
+        })
+    }
+
+    fn try_build(&mut self, stream_info: &StreamInfo, frag: Fragment) -> Result<Option<ParsedPacket>> {
         let (header, data) = if frag.crc_match {
             // The fragment has a CRC that matches the expected CRC.
             (frag.parse_header(), frag.data)
         }
         else {
+            // Bound the pending fragment payload before retaining or merging another fragment.
+            self.accumulated_size(frag.data.len())?;
             // The fragment does not have a CRC that matches the expected CRC.
             //
             // For each existing fragment, update its running CRC with the payload of the new
@@ -246,7 +275,7 @@ impl PacketBuilder {
 
             if let Some(i) = start {
                 // A range of fragments has been found that forms a packet.
-                let total_len = self.frags[i].state.total_len;
+                let total_len = bounded_frame_size(self.frags[i].state.total_len, 0)?;
 
                 // debug!("merging {} fragments: total_len={}", self.frags.len() - i + 1, total_len);
 
@@ -265,7 +294,7 @@ impl PacketBuilder {
                 // A range of fragments has not been found that forms a packet.
                 self.push_fragment(frag);
 
-                return None;
+                return Ok(None);
             }
         };
 
@@ -276,7 +305,7 @@ impl PacketBuilder {
 
         self.last_header = Some(header);
 
-        Some(ParsedPacket { buf: data, sync })
+        Ok(Some(ParsedPacket { buf: data, sync }))
     }
 
     fn reset(&mut self) {
@@ -318,7 +347,10 @@ impl PacketParser {
         // For this we use the average frame size clamped to a reasonable size with an added bias of
         // the maximum frame header size so that if the frame size is constant we don't do a second
         // read to synchronize to the next frame header.
-        let init_read_size = avg_frame_size.clamp(1024, 32768) + FLAC_MAX_FRAME_HEADER_SIZE;
+        let retained = self.builder.accumulated_size(0)?;
+        let read_limit = PLAYBACK_PACKET_LIMIT - retained + FLAC_MAX_FRAME_HEADER_SIZE;
+        let init_read_size = (avg_frame_size.clamp(1024, 32768) + FLAC_MAX_FRAME_HEADER_SIZE)
+            .min(read_limit);
 
         // Buffer in which the fragment will be read.
         let mut buf: Vec<u8> = vec![0; init_read_size];
@@ -370,18 +402,16 @@ impl PacketParser {
                 pos += offset + 1;
             }
 
-            // If enough data has been read such even a FLAC frame of the maximum size should've
-            // been fully read, and the header for the next frame found, then synchronization has
-            // been lost.
-            if end >= FLAC_MAX_FRAME_SIZE + FLAC_MAX_FRAME_HEADER_SIZE {
-                return Ok(None);
+            // A frame and its fixed lookahead must fit beside already retained fragments.
+            if end >= read_limit {
+                return limit_error("flac: packet exceeds 256 KiB");
             }
 
-            // Calculate the required buffer size after reading a new 1kB chunk of data, and grow
-            // the buffer if necessary.
-            let next_read_end = end + 1024;
-
+            // Allow fixed header lookahead, without a second geometric allocation.
+            let next_read_end = (end + 1024).min(read_limit);
             if next_read_end > buf.len() {
+                buf.try_reserve_exact(next_read_end - buf.len())
+                    .map_err(|_| Error::LimitError("flac: packet allocation failed"))?;
                 buf.resize(next_read_end, 0);
             }
 
@@ -405,7 +435,8 @@ impl PacketParser {
         //     end - size
         // );
 
-        // Truncate the buffer at the start of the new frame header.
+        // Truncate only after validating the payload size separately from lookahead.
+        bounded_frame_size(retained, size)?;
         buf.truncate(size);
 
         Ok(Some(Fragment::new(buf.into_boxed_slice())))
@@ -441,7 +472,7 @@ impl PacketParser {
         let parsed = loop {
             let fragment = self.read_fragment(reader, avg_frame_size)?;
 
-            if let Some(packet) = self.builder.try_build(&self.info, fragment) {
+            if let Some(packet) = self.builder.try_build(&self.info, fragment)? {
                 break packet;
             }
         };

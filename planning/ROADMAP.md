@@ -14,7 +14,7 @@
 | 期 | 資料夾 | 主題 | 狀態 |
 |---|---|---|---|
 | P0 | `P0-daily-blockers/` | 名稱中性化、搜尋、格式、無縫播放 | `[#2]P0-SE7-lofty解析器限制` 已完成（Design v8 審查通過，實作 + cargo test 全過）；`[#3]P0-Imp1Imp3-長檔TrackResampler與DSP鏈` 已完成（Design v10，Spec/Code/Security 三階段審查通過，cargo test 54/54 全過） |
-| P1 | `P1-playback-quality/` | ReplayGain、音量曲線、淡入淡出、CUE、獨佔輸出、20 段等化器 | `[#5]P1-1-ReplayGain` 已完成（Design v6，Spec/Code/Security 三階段審查通過，cargo test 全過）；`[#6]P1-2-音量曲線與響度補償` 已完成（Design v6，Spec/Code/Security 三階段審查通過，cargo test 全過）；`[#8]P1-4-CUE整軌` 實作與審查完成、待實機驗收（Design v26；實作審查 Security 第 6 輪通過；cargo test 199、node 6 通過，exe 已重建；AC1–AC4 實機驗收未做） |
+| P1 | `P1-playback-quality/` | ReplayGain、音量曲線、淡入淡出、CUE、獨佔輸出、20 段等化器 | `[#5]P1-1-ReplayGain` 已完成（Design v6，Spec/Code/Security 三階段審查通過，cargo test 全過）；`[#6]P1-2-音量曲線與響度補償` 已完成（Design v6，Spec/Code/Security 三階段審查通過，cargo test 全過）；`[#8]P1-4-CUE整軌` 已移植到 v0.2.3 並完成審查（Design v27；Code 第 3 輪、Security 第 7 輪通過；cargo test 272 passed；AC1–AC4 實機驗收由使用者執行） |
 | P2 | `P2-library-playlists/` | 歌單分組與顯示、歌單工具、書籤、評分、智慧歌單編輯、快捷鍵 | 待做 |
 | P3 | `P3-tools/` | 標籤編輯補齊、批次轉檔、電台錄音、鬧鐘排程、頻譜視覺化、延伸格式 | 待做 |
 | P4 | （尚未開資料夾） | 連網與架構項目 | 排在 P3 之後 |
@@ -22,6 +22,10 @@
 每期資料夾內有 `Design.md`（設計與實作步驟、圖、完成條件）與 `Review.md`（分階段審查紀錄），流程見根目錄 `AGENTS.md`。期內順序以各 Design.md 開頭寫的為準；跨期依賴寫在項目裡。
 
 P1-5 音訊輸出已接入一般版並通過實作 Spec → Code → Security 三階段獨立審查，剩餘實機項目與 ASIO 另版待合法 SDK、驅動及呈現驗收。[P1-5 實作與驗證](<[#9]P1-5-輸出模式獨佔ASIO/Design.md#8-完成條件與驗收>)
+
+## Hermes #1～#7 修復交付
+
+2026-11-27 完成 #1～#7 本次修復、獨立複審與 Windows Release 自動驗收。Rust 187 項及前端 5 項測試全數通過，x64 執行檔、MSI 和 NSIS 安裝包已產生並核對雜湊。#6、#7 的實機聽感依原規劃另行驗收。範圍及證據見 [Design.md](hermes-1-7-remediation/Design.md) 與 [Review.md](hermes-1-7-remediation/Review.md)。
 
 ## P4 待辦（尚未展開）
 

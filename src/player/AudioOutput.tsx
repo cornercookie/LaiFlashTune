@@ -14,7 +14,7 @@ export function useAudioOutput() {
   const accept = useCallback((next: OutputStatus) => setStatus(current => latestOutput(current, next)), []);
   const acceptSnapshot = useCallback((snapshot: EngineSnapshot) => {
     accept(snapshot.output);
-    setPlaybackState(snapshot.playback_state);
+    setPlaybackState(snapshot.playbackState);
   }, [accept]);
   const refresh = useCallback(async (probe = false) => {
     const version = ++request.current;

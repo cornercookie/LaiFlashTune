@@ -16,7 +16,7 @@ use symphonia_core::errors::{
 use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::util::{SeekIndex, SeekSearchResult};
 use symphonia_core::io::*;
-use symphonia_core::meta::{Metadata, MetadataBuilder, MetadataLog};
+use symphonia_core::meta::{Metadata, MetadataLog};
 use symphonia_core::probe::{Descriptor, Instantiate, QueryDescriptor};
 
 use symphonia_utils_xiph::flac::metadata::*;
@@ -42,11 +42,9 @@ pub struct FlacReader {
 impl FlacReader {
     /// Reads all the metadata blocks, returning a fully populated `FlacReader`.
     fn init_with_metadata(source: MediaSourceStream) -> Result<Self> {
-        let mut metadata_builder = MetadataBuilder::new();
-
         let mut reader = source;
         let mut tracks = Vec::new();
-        let mut cues = Vec::new();
+        let cues = Vec::new();
         let mut index = None;
         let mut parser = Default::default();
 
@@ -58,9 +56,12 @@ impl FlacReader {
             let mut block_stream = ScopedStream::new(&mut reader, u64::from(header.block_len));
 
             match header.block_type {
-                MetadataBlockType::Application => {
-                    // TODO: Store vendor data.
-                    read_application_block(&mut block_stream, header.block_len)?;
+                // Playback uses the audio configuration and seek table, not label payloads.
+                MetadataBlockType::Application
+                | MetadataBlockType::VorbisComment
+                | MetadataBlockType::Cuesheet
+                | MetadataBlockType::Picture => {
+                    block_stream.ignore_bytes(u64::from(header.block_len))?;
                 }
                 // SeekTable blocks are parsed into a SeekIndex.
                 MetadataBlockType::SeekTable => {
@@ -75,18 +76,6 @@ impl FlacReader {
                     else {
                         return decode_error("flac: found more than one seek table block");
                     }
-                }
-                // VorbisComment blocks are parsed into Tags.
-                MetadataBlockType::VorbisComment => {
-                    read_comment_block(&mut block_stream, &mut metadata_builder)?;
-                }
-                // Cuesheet blocks are parsed into Cues.
-                MetadataBlockType::Cuesheet => {
-                    read_cuesheet_block(&mut block_stream, &mut cues)?;
-                }
-                // Picture blocks are read as Visuals.
-                MetadataBlockType::Picture => {
-                    read_picture_block(&mut block_stream, &mut metadata_builder)?;
                 }
                 // StreamInfo blocks are parsed into Streams.
                 MetadataBlockType::StreamInfo => {
@@ -119,9 +108,7 @@ impl FlacReader {
             }
         }
 
-        // Commit any read metadata to the metadata log.
-        let mut metadata = MetadataLog::default();
-        metadata.push(metadata_builder.metadata());
+        let metadata = MetadataLog::default();
 
         // Synchronize the packet parser to the first audio frame.
         let _ = parser.resync(&mut reader)?;

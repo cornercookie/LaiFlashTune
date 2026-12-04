@@ -634,6 +634,15 @@ mod tests {
             next_clear_epoch: 2,
             play_seq: 3,
             is_playing: true,
+            manual_load_token_high_water: 7,
+            last_manual_load_result: Some(crate::models::ManualLoadResult {
+                token: 7,
+                outcome: crate::models::ManualLoadOutcome::Loaded,
+            }),
+            next_request_result: Some(crate::models::NextRequestResult {
+                token: 10,
+                state: crate::models::NextRequestState::Ready,
+            }),
             ..Default::default()
         };
         let next = OutputStatus {
@@ -651,6 +660,9 @@ mod tests {
         assert_eq!(json["positionMs"], 1240);
         assert_eq!(json["nowToken"], 7);
         assert_eq!(json["nextClearEpoch"], 2);
+        assert_eq!(json["nextRequestResult"], serde_json::json!({"token": 10, "state": "ready"}));
+        assert_eq!(json["lastManualLoadResult"], serde_json::json!({"token": 7, "outcome": "loaded"}));
+        assert_eq!(json["manualLoadTokenHighWater"], 7);
         assert_eq!(json["output"]["requestedMode"], "wasapi_exclusive");
         assert_eq!(json["output"]["activeFormat"]["sampleType"], "pcm_float");
         assert!(json["output"]["requestedDeviceId"].is_null());

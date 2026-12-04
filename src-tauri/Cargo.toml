@@ -62,4 +62,8 @@ tempfile = "3"
 
 [patch.crates-io]
 asio-sys = { path = "vendor/asio-sys" }
+lofty = { path = "vendor/lofty" }
+symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4" }
+symphonia-format-ogg = { path = "vendor/symphonia-format-ogg" }
 symphonia-bundle-flac = { path = "vendor/symphonia-bundle-flac" }
+symphonia-format-riff = { path = "vendor/symphonia-format-riff" }

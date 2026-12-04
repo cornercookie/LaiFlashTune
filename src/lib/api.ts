@@ -34,9 +34,10 @@ export async function invokeCmd<T = any>(cmd: string, args: Record<string, any> 
 export const playerLoad = (path: string, songId: number, token: number) => invokeCmd('player_load', { path, songId, token });
 export const playerPrepare = (path: string, songId: number, positionMs: number, token: number) =>
   invokeCmd('player_prepare', { path, songId, positionMs, token });
-export const playerSetNext = (path: string, songId: number, token: number) =>
-  invokeCmd('player_set_next', { path, songId, token });
-export const playerClearNext = () => invokeCmd('player_clear_next');
+export const playerSetNext = (path: string, songId: number, token: number, playSeq?: number) =>
+  invokeCmd('player_set_next', { path, songId, token, playSeq });
+export const playerClearNext = (noNext?: boolean, playSeq?: number) =>
+  invokeCmd('player_clear_next', { noNext, playSeq });
 // 相容模式（不帶 token，由 Rust 端補 0），新流程請改用 playerSetNext
 export const playerPreload = (path: string, songId: number) => invokeCmd('player_preload', { path, songId });
 export const playerPlay = () => invokeCmd('player_play');
@@ -94,27 +95,7 @@ export const getConfig = (key: string) => invokeCmd<string | null>('get_config_c
 export const appPaths = () => invokeCmd<{ db: string; covers: string; config: string }>('app_paths');
 
 /* ---------- 事件 ---------- */
-const engineLegacyFields = {
-  position_ms: 'positionMs', duration_ms: 'durationMs', is_playing: 'isPlaying',
-  song_id: 'songId', stream_title: 'streamTitle', eq_bands: 'eqBands', eq_enabled: 'eqEnabled',
-  preamp_db: 'preampDb', crossfade_ms: 'crossfadeMs', applied_gain: 'appliedGain', band_hz: 'bandHz',
-  play_seq: 'playSeq', now_token: 'nowToken', loaded_token: 'loadedToken', next_token: 'nextToken',
-  next_clear_epoch: 'nextClearEpoch', playback_state: 'playbackState',
-  applied_replaygain_db: 'appliedReplaygainDb', has_replaygain: 'hasReplaygain',
-  rg_mode: 'rgMode', volume_norm_mode: 'volumeNormMode', rg_source: 'rgSource',
-} as const satisfies Partial<Record<keyof EngineSnapshot, string>>;
-
-type EngineFieldMap = typeof engineLegacyFields;
-type WireEngineSnapshot = Omit<EngineSnapshot, keyof EngineFieldMap> & {
-  [K in keyof EngineFieldMap as EngineFieldMap[K]]: EngineSnapshot[K];
-};
-
-export function mapEngineSnapshot(wire: WireEngineSnapshot): EngineSnapshot {
-  const mapped = Object.entries(engineLegacyFields).map(([field, wireField]) => [field, wire[wireField]]);
-  return Object.assign({}, wire, Object.fromEntries(mapped)) as EngineSnapshot;
-}
-
-export const playerStatus = () => invokeCmd<WireEngineSnapshot>('player_status').then(mapEngineSnapshot);
+export const playerStatus = () => invokeCmd<EngineSnapshot>('player_status');
 export const playerSetEq = (bands: number[]) => invokeCmd('player_set_eq', { bands });
 export const playerSetPreamp = (db: number) => invokeCmd('player_set_preamp', { db });
 export const playerSetEqEnabled = (enabled: boolean) => invokeCmd('player_set_eq_enabled', { enabled });

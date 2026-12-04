@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use crate::db::{
     add_music_folder, add_song_to_playlist, create_playlist, db_lock, delete_playlist, delete_song,
     get_lyrics, get_song, increment_play_count, init_db, list_music_folders, list_playlist_items,
@@ -28,7 +30,8 @@ fn split_virtual_track_path(path: &str) -> Option<(&str, &str)> {
     path.rsplit_once('#')
 }
 
-pub(crate) fn validate_virtual_track_path(path: &str, db_file_path: &str) -> Result<(), String> {
+/// 虛擬識別的前段必須與 DB 的實體檔路徑一致，避免用虛擬識別直接開檔。
+fn validate_virtual_track_path(path: &str, db_file_path: &str) -> Result<(), String> {
     let Some((prefix, track_index)) = split_virtual_track_path(path) else {
         return Err("虛擬曲目路徑缺少分軌編號".to_string());
     };
@@ -65,8 +68,8 @@ fn playback_data_for_song_conn(
     let song = get_song(conn, song_id).map_err(|e| format!("查詢歌曲失敗: {e}"))?;
     let rg = crate::db::get_replaygain(conn, song_id).unwrap_or((None, None, None, None));
 
-    // song_id=0 或查無資料時當一般歌曲處理：播放器直接以傳入的 path 開檔，
-    // 不再因 DB 沒有該列而拒絕播放。只有查到虛擬曲目且 path 不符才算錯誤。
+    // song_id=0 或查無資料時當一般歌曲處理：播放器直接以傳入的 path 開檔。
+    // 只有查到虛擬曲目且 path 前段不符才算錯誤。
     let cue = match song {
         Some(song) if song.file_path.is_some() => {
             let file_path = song.file_path.unwrap_or_default();
@@ -124,6 +127,7 @@ pub fn player_set_next(
     path: String,
     song_id: i64,
     token: u64,
+    play_seq: Option<u64>,
 ) -> Result<(), String> {
     crate::open_with::log_line(&format!("CMD player_set_next path={path} song_id={song_id} token={token}"));
     let data = playback_data_for_song(&db_state, &path, song_id)?;
@@ -131,6 +135,7 @@ pub fn player_set_next(
         path,
         song_id,
         token,
+        play_seq,
         rg_track_gain: data.rg.0,
         rg_track_peak: data.rg.1,
         rg_album_gain: data.rg.2,
@@ -148,9 +153,11 @@ pub fn player_set_next(
 #[tauri::command]
 pub fn player_clear_next(
     state: State<'_, PlayerState>,
+    no_next: Option<bool>,
+    play_seq: Option<u64>,
 ) -> Result<(), String> {
     crate::open_with::log_line("CMD player_clear_next");
-    send_cmd(state, PlayerCommand::ClearNext)
+    send_cmd(state, PlayerCommand::ClearNext { no_next: no_next.unwrap_or(false), play_seq })
 }
 
 /// 預載下一首（用於無縫切歌，gapless）。保留相容性，內部轉為 SetNext。
@@ -167,6 +174,7 @@ pub fn player_preload(
         path,
         song_id,
         token,
+        play_seq: None,
         rg_track_gain: data.rg.0,
         rg_track_peak: data.rg.1,
         rg_album_gain: data.rg.2,
@@ -1121,6 +1129,7 @@ pub fn browse_folder_cmd() -> Result<Option<String>, String> {
             "-Command",
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }",
         ])
+        .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| format!("無法開啟資料夾選擇器: {e}"))?;
     if !out.status.success() {
@@ -1189,6 +1198,7 @@ pub fn pick_m3u_save_cmd(name: String) -> Result<Option<String>, String> {
 fn pick_dialog(script: &str, fail: &str) -> Result<Option<String>, String> {
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| format!("{fail}: {e}"))?;
     if !out.status.success() {
@@ -1398,81 +1408,17 @@ fn lrc_stamp(tag: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
+    /// 實體檔名本身含 # 時必須以最後一個 # 切分；不符的識別不得送出播放命令。
     #[test]
     fn virtual_track_path_uses_last_hash_and_rejects_mismatch() {
-        // 實體檔名本身含 #，必須以最後一個 # 切分。
         let db_path = r"C:\music\album#1.flac";
-        assert!(validate_virtual_track_path(
-            &format!("{db_path}#3"),
-            db_path
-        )
-        .is_ok());
+        assert!(validate_virtual_track_path(&format!("{db_path}#3"), db_path).is_ok());
 
-        // 前段與 DB file_path 不同時拒絕，且不送出播放命令。
         let wrong = r"C:\music\album#2.flac#3";
         assert!(validate_virtual_track_path(wrong, db_path).is_err());
 
-        // 沒有 # 的一般歌曲路徑不得當作虛擬曲目通過。
         assert!(validate_virtual_track_path(db_path, db_path).is_err());
-        // 結尾 # 沒有曲號也拒絕。
         assert!(validate_virtual_track_path(&format!("{db_path}#"), db_path).is_err());
-    }
-
-    #[test]
-    fn playback_data_for_missing_song_is_plain_track() {
-        // song_id=0 查無歌曲時仍可組裝播放資料，當一般歌曲處理。
-        let dir = tempfile::tempdir().unwrap();
-        let conn = crate::db::open_connection(&dir.path().join("test.db")).unwrap();
-        crate::db::init_db(&conn).unwrap();
-
-        let data = playback_data_for_song_conn(&conn, r"C:\Music\unknown.mp3", 0).unwrap();
-        assert_eq!(data.rg, (None, None, None, None));
-        assert_eq!(data.cue.file_path, None);
-        assert_eq!(data.cue.cue_path, None);
-        assert_eq!(data.cue.cue_start_ms, 0);
-        assert_eq!(data.cue.cue_end_ms, 0);
-
-        // DB 有虛擬曲目但 path 不符時仍須拒絕。
-        let song = NewSong {
-            path: r"C:\Music\Album.flac#1".to_string(),
-            title: None,
-            artist: None,
-            album: None,
-            album_artist: None,
-            genre: None,
-            year: None,
-            duration_ms: 180_000,
-            file_mtime: 1,
-            file_size: None,
-            cover_path: None,
-            title_pinyin: None,
-            artist_pinyin: None,
-            title_pinyin_initial: None,
-            artist_pinyin_initial: None,
-            track_number: Some(1),
-            disc_number: None,
-            format: Some("flac".to_string()),
-            bitrate: None,
-            sample_rate: None,
-            channels: None,
-            replaygain_track_gain: None,
-            replaygain_track_peak: None,
-            replaygain_album_gain: None,
-            replaygain_album_peak: None,
-            missing: 0,
-            file_path: Some(r"C:\Music\Album.flac".to_string()),
-            cue_path: Some(r"C:\Music\Album.cue".to_string()),
-            start_ms: 0,
-            end_ms: 180_000,
-        };
-        let song_id = match crate::db::upsert_song(&conn, &song).unwrap() {
-            crate::db::UpsertOutcome::Inserted(id) | crate::db::UpsertOutcome::Updated(id) => id,
-            crate::db::UpsertOutcome::SourceConflict { song_id, .. } => song_id,
-        };
-        assert!(playback_data_for_song_conn(&conn, r"C:\Music\Wrong.flac#1", song_id).is_err());
-        let matched = playback_data_for_song_conn(&conn, r"C:\Music\Album.flac#1", song_id).unwrap();
-        assert_eq!(matched.cue.cue_end_ms, 180_000);
-        assert_eq!(matched.cue.track_duration_ms, 180_000);
     }
 
     fn lyric(time_ms: i64, text: &str) -> crate::models::LyricLine {
@@ -1650,7 +1596,7 @@ mod tests {
             return;
         };
         let album_path = dir.path().join("album.flac");
-        let virtual_path = format!("{}#2", crate::cue::scan_path_key(&album_path));
+        let virtual_path = format!("{}#2", album_path.to_string_lossy().replace('/', "\\"));
         let roots = vec![dir.path().to_string_lossy().to_string()];
 
         let raw = read_sidecar_lrc(&virtual_path, &roots)

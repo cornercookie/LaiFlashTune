@@ -238,8 +238,13 @@ mod tests {
             let flac = dir.path().join(format!("marker-{bits}.flac"));
             let data = source_frames(bits);
             write_marker_wave(&wave, 48000, bits, &data);
-            let status = std::process::Command::new(&ffmpeg)
-                .args(["-nostdin", "-v", "error", "-i"])
+            let mut command = std::process::Command::new(&ffmpeg);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            let status = command.args(["-nostdin", "-v", "error", "-i"])
                 .arg(&wave)
                 .args(["-c:a", "flac"])
                 .arg(&flac)

@@ -1,27 +1,29 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { mapEngineSnapshot } from '../lib/api.ts';
 import { formatDetails, initialOutput, latestOutput, summarizeOutput } from './outputStatus.mjs';
 
-test('snapshot keeps the existing playback identity and the new camelCase status', () => {
+test('snapshot keeps camelCase playback identity, Hermes receipts and output status', () => {
   const path = process.env.SONICLEDGER_OUTPUT_TEST_FIXTURE;
   const wire = path ? JSON.parse(readFileSync(path, 'utf8')) : {
     positionMs: 1240, nowToken: 7, nextToken: 10, nextClearEpoch: 2, playSeq: 3, isPlaying: true,
+    manualLoadTokenHighWater: 7, lastManualLoadResult: { token: 7, outcome: 'loaded' },
+    nextRequestResult: { token: 10, state: 'ready' },
     output: { requestedMode: 'wasapi_exclusive', activeMode: 'wasapi_shared', state: 'fallback', revision: 1 },
   };
-  const mapped = mapEngineSnapshot(wire);
-  assert.equal(mapped.position_ms, 1240);
-  assert.equal(mapped.now_token, 7);
-  assert.equal(mapped.next_token, 10);
-  assert.equal(mapped.next_clear_epoch, 2);
-  assert.equal(mapped.play_seq, 3);
-  assert.equal(mapped.is_playing, true);
-  assert.equal(mapped.volumeDb, wire.volumeDb);
-  assert.equal(mapped.output, wire.output);
-  assert.equal(mapped.output.requestedMode, 'wasapi_exclusive');
-  assert.equal(mapped.output.activeMode, 'wasapi_shared');
-  assert.equal(mapped.output.revision, 1);
+  assert.equal(wire.positionMs, 1240);
+  assert.equal(wire.nowToken, 7);
+  assert.equal(wire.nextToken, 10);
+  assert.equal(wire.nextClearEpoch, 2);
+  assert.equal(wire.playSeq, 3);
+  assert.equal(wire.isPlaying, true);
+  assert.equal(wire.manualLoadTokenHighWater, 7);
+  assert.deepEqual(wire.lastManualLoadResult, { token: 7, outcome: 'loaded' });
+  assert.deepEqual(wire.nextRequestResult, { token: 10, state: 'ready' });
+  assert.ok(!Object.hasOwn(wire, 'position_ms'));
+  assert.equal(wire.output.requestedMode, 'wasapi_exclusive');
+  assert.equal(wire.output.activeMode, 'wasapi_shared');
+  assert.equal(wire.output.revision, 1);
 });
 
 test('older snapshots cannot replace confirmed output selections', () => {

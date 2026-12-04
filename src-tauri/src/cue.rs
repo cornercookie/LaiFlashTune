@@ -468,7 +468,6 @@ pub fn build_virtual_tracks(
                     replaygain_track_peak: None,
                     replaygain_album_gain: None,
                     replaygain_album_peak: None,
-                    missing: 0, // 掃描端會根據實際情況設定
                     file_path: Some(physical_path.clone()),
                     cue_path: Some(sheet.cue_path.clone()),
                     start_ms: track.start_ms,
@@ -1150,7 +1149,6 @@ impl Default for crate::models::NewSong {
             replaygain_track_peak: None,
             replaygain_album_gain: None,
             replaygain_album_peak: None,
-            missing: 0,
             file_path: None,
             cue_path: None,
             start_ms: 0,

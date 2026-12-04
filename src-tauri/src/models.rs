@@ -74,8 +74,6 @@ pub struct NewSong {
     pub replaygain_track_peak: Option<f32>,
     pub replaygain_album_gain: Option<f32>,
     pub replaygain_album_peak: Option<f32>,
-    /// 掃描階段根據實體檔存在性決定：0=存在、1=缺檔
-    pub missing: i32,
     /// 虛擬曲目對應的實體檔路徑
     pub file_path: Option<String>,
     /// 來源 .cue 檔路徑
@@ -295,6 +293,43 @@ pub struct DbState {
     pub conn: std::sync::Mutex<rusqlite::Connection>,
 }
 
+/// 手動載入終態（序列化為小寫 loaded / failed）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManualLoadOutcome {
+    Loaded,
+    Failed,
+}
+
+/// 手動載入回執：手動 Load 以確切 token 記錄終態，前端用 token 比對自己要求的載入
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualLoadResult {
+    /// 手動 Load 指令攜帶的 token（原樣記錄）
+    pub token: u64,
+    /// 終態：loaded（成功）或 failed（失敗）
+    pub outcome: ManualLoadOutcome,
+}
+
+/// 下一個請求狀態
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NextRequestState {
+    Accepted,
+    Ready,
+    Rejected,
+    Failed,
+}
+
+/// 下一個請求回執
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextRequestResult {
+    /// 請求 token
+    pub token: u64,
+    /// 請求狀態
+    pub state: NextRequestState,
+}
+
 /// 音訊執行緒回報的即時狀態。player_position 固定回 0，前端改讀這個。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,14 +369,15 @@ pub struct EngineSnapshot {
     pub play_seq: u64,
     /// 當前軌 token
     pub now_token: u64,
-    /// 最後一次成功完成載入的 token；開檔／解碼失敗時不更新。
-    pub loaded_token: u64,
     /// 下一首 token（已排入待播槽）
     pub next_token: u64,
     /// 播放狀態機
     pub playback_state: String, // "Playing" | "WaitingForNext" | "Paused" | "Finished"
     /// 下一首清除 epoch（引擎自行清除時遞增）
     pub next_clear_epoch: u64,
+    pub next_request_result: Option<NextRequestResult>,
+    #[serde(default)]
+    pub next_capacity_epoch: u64,
     /// 真實音量增益 dB（靜音為 None，前端顯示「靜音」）
     pub volume_db: Option<f32>,
     /// 音量曲線
@@ -364,6 +400,10 @@ pub struct EngineSnapshot {
     pub gap_ms: i64,
     /// 去除靜音
     pub silence_removal: bool,
+    /// 最近一次手動載入回執（null 表示尚無；保留至下一次手動載入終態被記錄）
+    pub last_manual_load_result: Option<ManualLoadResult>,
+    /// 手動載入最高受理 token 水位（前端據此捨棄過期或亂序的手動 Load 意圖；預設 0）
+    pub manual_load_token_high_water: u64,
 }
 
 impl Default for EngineSnapshot {
@@ -401,10 +441,11 @@ impl Default for EngineSnapshot {
             rg_source: "Unknown".to_string(),
             play_seq: 0,
             now_token: 0,
-            loaded_token: 0,
             next_token: 0,
             playback_state: "Finished".into(),
             next_clear_epoch: 0,
+            next_request_result: None,
+            next_capacity_epoch: 0,
             volume_db: None,
             volume_curve: VolumeCurve::default(),
             loudness_compensation: false,
@@ -416,6 +457,8 @@ impl Default for EngineSnapshot {
             fade_switch_ms: 300,
             gap_ms: 0,
             silence_removal: false,
+            last_manual_load_result: None,
+            manual_load_token_high_water: 0,
         }
     }
 }
@@ -473,112 +516,10 @@ impl CuePlaybackInfo {
     pub fn absolute_position_ms(&self, relative_ms: i64) -> i64 {
         cue_absolute_position_ms(self.cue_start_ms, self.cue_end_ms, self.track_duration_ms, relative_ms)
     }
-}
 
-/// 播放交接用曲目身分：帶判斷相鄰分軌與延續交接所需的欄位，不碰資料庫。
-/// 身分比對一律只比 (token, song_id)，不可用 PartialEq 比較整個結構。
-#[derive(Debug, Clone, PartialEq)]
-pub struct CueIdentity {
-    pub song_id: i64,
-    pub token: u64,
-    /// 引擎播放序號；由呼叫端指定，與對外 play_seq 一致。
-    pub seq: u64,
-    /// 虛擬 path（含 #曲號）；一般歌曲為實際路徑。
-    pub path: String,
-    pub file_path: Option<String>,
-    /// CUE 檔路徑；供晚到相鄰待播直接載入時還原完整曲目資訊。
-    pub cue_path: Option<String>,
-    pub cue_start_ms: i64,
-    pub cue_end_ms: i64,
-    pub is_cue: bool,
-    /// 對外時長（ms）；未知為 0。
-    pub duration_ms: i64,
-    pub rg_track_gain: Option<f32>,
-    pub rg_track_peak: Option<f32>,
-    pub rg_album_gain: Option<f32>,
-    pub rg_album_peak: Option<f32>,
-}
-
-impl CueIdentity {
-    /// 以既有分軌資料建立身分；一般歌曲的 file_path 統一存成 None。
-    /// 延續所需欄位預設為空值，呼叫端須再以 with_playback 填入。
-    pub fn new(
-        song_id: i64,
-        token: u64,
-        path: &str,
-        file_path: Option<String>,
-        cue_path: Option<String>,
-        cue_start_ms: i64,
-        cue_end_ms: i64,
-    ) -> Self {
-        let is_cue = Self::is_cue_track(
-            path,
-            file_path.as_deref(),
-            cue_path.as_deref(),
-            cue_start_ms,
-            cue_end_ms,
-        );
-        Self {
-            song_id,
-            token,
-            seq: 0,
-            path: path.to_string(),
-            file_path: if is_cue { file_path } else { None },
-            cue_path,
-            cue_start_ms,
-            cue_end_ms,
-            is_cue,
-            duration_ms: 0,
-            rg_track_gain: None,
-            rg_track_peak: None,
-            rg_album_gain: None,
-            rg_album_peak: None,
-        }
-    }
-
-    /// 補上延續交接所需的播放資料。
-    pub fn with_playback(
-        mut self,
-        seq: u64,
-        duration_ms: i64,
-        rg: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
-    ) -> Self {
-        self.seq = seq;
-        self.duration_ms = duration_ms;
-        self.rg_track_gain = rg.0;
-        self.rg_track_peak = rg.1;
-        self.rg_album_gain = rg.2;
-        self.rg_album_peak = rg.3;
-        self
-    }
-
-    /// 與播放器其他路徑共用的虛擬曲目判定，避免各處條件不一致。
-    pub fn is_cue_track(
-        path: &str,
-        file_path: Option<&str>,
-        cue_path: Option<&str>,
-        cue_start_ms: i64,
-        cue_end_ms: i64,
-    ) -> bool {
-        cue_path.is_some()
-            || cue_start_ms > 0
-            || cue_end_ms > 0
-            || file_path.is_some_and(|p| p != path)
-    }
-
-    /// Q6：同一實體檔、目前軌有明確終點、且下一軌起點接上終點才算相鄰分軌。
-    pub fn is_adjacent_next(&self, next: &Self) -> bool {
-        self.is_cue
-            && next.is_cue
-            && self.file_path.is_some()
-            && self.file_path == next.file_path
-            && self.cue_end_ms > 0
-            && next.cue_start_ms == self.cue_end_ms
-    }
-
-    /// 身分比對：只比 (token, song_id)，供待播去重與忽略同身分命令使用。
-    pub fn matches_token_song(&self, token: u64, song_id: i64) -> bool {
-        self.token == token && self.song_id == song_id
+    /// 是否為 CUE 分軌；首軌起點為 0 時仍須靠實體路徑或 .cue 路徑判定。
+    pub fn is_cue(&self) -> bool {
+        self.file_path.is_some() || self.cue_path.is_some() || self.cue_start_ms > 0 || self.cue_end_ms > 0
     }
 }
 
@@ -634,11 +575,11 @@ pub struct PendingLoad {
     pub song_id: i64,
     pub token: u64,
     pub rg: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
-    pub cue_file_path: Option<String>,
-    pub cue_path: Option<String>,
-    pub cue_start_ms: i64,
-    pub cue_end_ms: i64,
-    pub cue_duration_ms: i64,
+    /// 手動載入意圖：SwitchLoad 淡出由手動載入發起時為 true，淡出完成執行 Load 後
+    /// 以確切 token 記錄終態回執；非手動來源（auto）為 false，不發布回執
+    pub manual: bool,
+    /// 分軌播放資料；一般歌曲為預設值。
+    pub cue: CuePlaybackInfo,
 }
 
 /// 待安裝的串流來源（已由命令執行緒背景開流完成，等候曲終/gap 耗盡安裝）
@@ -652,16 +593,75 @@ pub struct StreamMeta {
     pub decoder: String,
     pub position_ms: i64,
     pub gen: u64,                 // 開流啟動時攜帶的世代，交付與安裝前均與 stream_gen 比對
-    /// 實際開檔用的實體路徑；一般歌曲與 path 相同。
-    pub file_path: String,
-    pub cue_path: Option<String>,
-    pub cue_start_ms: i64,
-    pub cue_end_ms: i64,
-    /// 解碼器開流所用的絕對位置（含分軌起點）。
+    /// 分軌播放資料；一般歌曲為預設值。path 仍是含 #曲號的虛擬識別。
+    pub cue: CuePlaybackInfo,
+    /// 解碼器開流所用的來源絕對起點（含分軌起點）。
     pub source_start_ms: i64,
 }
 
-/// FadeGate 淡入淡出狀態機
+/// 播放交接用的曲目身分。比對一律只用 (token, song_id)，不可用 PartialEq 比較整個結構。
+#[derive(Debug, Clone)]
+pub struct CueIdentity {
+    pub song_id: i64,
+    pub token: u64,
+    /// 引擎內部序號（載入時配發）；與對外播放事件 play_seq 分離。
+    pub seq: u64,
+    /// 虛擬識別（含 #曲號）；一般歌曲為實際路徑。
+    pub path: String,
+    /// 對外時長（ms）；未知為 0。
+    pub duration_ms: i64,
+    /// 分軌播放資料；實體開檔路徑放在 file_path。
+    pub cue: CuePlaybackInfo,
+    pub replaygain_track_gain: Option<f32>,
+    pub replaygain_track_peak: Option<f32>,
+    pub replaygain_album_gain: Option<f32>,
+    pub replaygain_album_peak: Option<f32>,
+}
+
+impl CueIdentity {
+    /// 是否為同一個待播要求；重送沿用原 token，必須靠兩欄一起比對。
+    pub fn matches_token_song(&self, token: u64, song_id: i64) -> bool {
+        self.token == token && self.song_id == song_id
+    }
+
+    /// 是否可沿著目前來源延續解碼：兩者都是 CUE、同一實體檔、目前軌有明確終點，
+    /// 且下一軌起點恰好等於該終點。末軌 end=0 循環回首軌不算相鄰。
+    pub fn is_adjacent_next(&self, next: &Self) -> bool {
+        if !self.cue.is_cue() || !next.cue.is_cue() {
+            return false;
+        }
+        match (&self.cue.file_path, &next.cue.file_path) {
+            (Some(current), Some(following)) if current == following => {}
+            _ => return false,
+        }
+        self.cue.cue_end_ms > 0 && self.cue.cue_end_ms == next.cue.cue_start_ms
+    }
+}
+
+/// 提交目前身分時對待播身分的處理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityCommitMode {
+    /// 自動交接（含延續）：只清與 consumed 身分配對的待播，保留交接途中排入的較新待播。
+    Consumed,
+    /// load／prepare／seek／stop：無條件撤銷待播。
+    Cancel,
+}
+
+/// SetNext 登記結果；相鄰候選只登記身分，不預載第二個來源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextRegistration {
+    Ignored,
+    AdjacentNoPreload,
+    Preload,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NextRegistrationOutcome {
+    pub registration: NextRegistration,
+    pub seq: u64,
+}
+
+/// FadeGate 淡入淡出與交接狀態機
 pub struct FadeGate {
     pub active: Option<FadeSegment>, // 目前執行中的淡段
     pub base_gain: f32,              // 段落結束後鎖定的增益（預設 1.0，段落結束後設為 to_gain）
@@ -673,35 +673,16 @@ pub struct FadeGate {
     pub stream_install_ready: Option<u64>,   // 由 next() 在回呼中設定，攜帶當時的 stream_gen；命令執行緒 tick 在同一同步區段核對世代、交接狀態及 gap，再取出來源並消費 ready（僅消費一次）
     pub done_target: Option<(FadeTarget, u64)>, // (動作, 完成世代)，命令迴圈處理
     pub gap_remaining: u64,          // 曲間停頓剩餘樣本數（固定 48 kHz 雙聲道交錯樣本），不累計 played_out_frames
-    /// 待播、目前軌的交接身分；只在 fade_gate 鎖內讀寫。
-    pub next_identity: Option<CueIdentity>,
+    /// 目前播放中的曲目身分（交接鎖內取樣，供相鄰判定與去重）。
     pub current_identity: Option<CueIdentity>,
-    /// 已判定過的 (目前 token, 待播 token)；換待播才重新判定相鄰。
-    pub gap_decided_for: Option<(u64, u64)>,
-    /// 目前 next_identity 是否由 register_next 判定為相鄰不預載。
-    /// 任何清除或替換 next_identity 的地方都必須同步更新。
+    /// 最新待播身分；自動交接採配對清除，主動取消採無條件清除。
+    pub next_identity: Option<CueIdentity>,
+    /// 待播是相鄰分軌且刻意不預載；晚到時改走命令執行緒直接載入。
     pub next_is_adjacent_no_preload: bool,
-}
-
-impl Default for FadeGate {
-    fn default() -> Self {
-        Self {
-            active: None,
-            base_gain: 1.0,
-            fade_gen: 0,
-            pending_load: None,
-            pending_stream_source: None,
-            pending_stream_meta: None,
-            stream_gen: 0,
-            stream_install_ready: None,
-            done_target: None,
-            gap_remaining: 0,
-            next_identity: None,
-            current_identity: None,
-            gap_decided_for: None,
-            next_is_adjacent_no_preload: false,
-        }
-    }
+    /// 已判定的停頓配對鍵 (current_token, next_token)；配對清除時只清仍相符者。
+    pub gap_decided_for: Option<(u64, u64)>,
+    /// 相鄰不預載候選的回執 (generation, token)；延續提交時藉此結案為 ready。
+    pub next_request_generation: Option<(u64, u64)>,
 }
 
 /// 播放控制命令（音訊執行緒透過 mpsc 接收，避免在 UI 執行緒解碼）
@@ -725,19 +706,17 @@ pub enum PlayerCommand {
         rg_track_peak: Option<f32>,
         rg_album_gain: Option<f32>,
         rg_album_peak: Option<f32>,
-        /// DB 查得的實體音檔路徑；一般歌曲為 None。
         cue_file_path: Option<String>,
         cue_path: Option<String>,
         cue_start_ms: i64,
         cue_end_ms: i64,
-        /// DB 的分軌長度；末軌 seek／prepare 的上界依據。
         cue_duration_ms: i64,
     },
     /// 載入並停在指定位置，不開始播放。重新開啟時接進度用。
+    /// position_ms 是曲內相對時間，不是整軌絕對位置。
     Prepare {
         path: String,
         song_id: i64,
-        /// 曲內相對位置（ms），不是整軌絕對位置。
         position_ms: i64,
         token: u64,
         rg_track_gain: Option<f32>,
@@ -761,6 +740,7 @@ pub enum PlayerCommand {
         path: String,
         song_id: i64,
         token: u64,
+        play_seq: Option<u64>,
         rg_track_gain: Option<f32>,
         rg_track_peak: Option<f32>,
         rg_album_gain: Option<f32>,
@@ -772,7 +752,7 @@ pub enum PlayerCommand {
         cue_duration_ms: i64,
     },
     /// 清除下一首
-    ClearNext,
+    ClearNext { no_next: bool, play_seq: Option<u64> },
     Seek { position_ms: i64 },
     SetVolume { volume: f32 },
     SetMode { mode: PlayMode },
@@ -926,24 +906,116 @@ pub struct ConvertRequest {
 mod tests {
     use super::*;
 
+    #[test]
+    fn next_request_snapshot_serializes_receipt_and_capacity() {
+        let mut snapshot = EngineSnapshot::default();
+        snapshot.next_request_result = Some(NextRequestResult {
+            token: 42,
+            state: NextRequestState::Ready,
+        });
+        snapshot.next_capacity_epoch = 8;
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["nextRequestResult"], serde_json::json!({"token": 42, "state": "ready"}));
+        assert_eq!(json["nextCapacityEpoch"], 8);
+        let _ = json.as_object_mut().unwrap().remove("nextRequestResult");
+        let _ = json.as_object_mut().unwrap().remove("nextCapacityEpoch");
+        let deserialized: EngineSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(deserialized.next_request_result, None);
+        assert_eq!(deserialized.next_capacity_epoch, 0);
+    }
+
+    #[test]
+    fn engine_snapshot_serde_keys_exact() {
+        let snapshot = EngineSnapshot::default();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        // 驗證 camelCase 鍵名（與 #[serde(rename_all = "camelCase")] 對應）
+        assert!(json.contains("\"positionMs\""), "positionMs 鍵缺失");
+        assert!(json.contains("\"durationMs\""), "durationMs 鍵缺失");
+        assert!(json.contains("\"isPlaying\""), "isPlaying 鍵缺失");
+        assert!(json.contains("\"appliedReplaygainDb\""), "appliedReplaygainDb 鍵缺失");
+        assert!(json.contains("\"appliedPreampDb\""), "appliedPreampDb 鍵缺失");
+        assert!(json.contains("\"hasReplaygain\""), "hasReplaygain 鍵缺失");
+        assert!(json.contains("\"rgMode\""), "rgMode 鍵缺失");
+        assert!(json.contains("\"volumeNormMode\""), "volumeNormMode 鍵缺失");
+        assert!(json.contains("\"rgSource\""), "rgSource 鍵缺失");
+        assert!(json.contains("\"playSeq\""), "playSeq 鍵缺失");
+        assert!(json.contains("\"nowToken\""), "nowToken 鍵缺失");
+        assert!(json.contains("\"nextToken\""), "nextToken 鍵缺失");
+        assert!(json.contains("\"playbackState\""), "playbackState 鍵缺失");
+        assert!(json.contains("\"nextClearEpoch\""), "nextClearEpoch 鍵缺失");
+        assert!(json.contains("\"lastManualLoadResult\""), "lastManualLoadResult 鍵缺失");
+        assert!(
+            json.contains("\"manualLoadTokenHighWater\""),
+            "manualLoadTokenHighWater 鍵缺失"
+        );
+    }
+
+    /// 手動載入回執：camelCase 鍵名、預設 null、終態小寫 loaded/failed、可回讀
+    #[test]
+    fn engine_snapshot_manual_load_result_serde() {
+        // 預設值：鍵存在且為 null
+        let json = serde_json::to_string(&EngineSnapshot::default()).unwrap();
+        assert!(json.contains("\"lastManualLoadResult\":null"), "lastManualLoadResult 預設應為 null");
+
+        // loaded 終態：camelCase 鍵 + 小寫 outcome + 確切 token
+        let mut snapshot = EngineSnapshot::default();
+        snapshot.last_manual_load_result = Some(ManualLoadResult { token: 42, outcome: ManualLoadOutcome::Loaded });
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            json.contains("\"lastManualLoadResult\":{\"token\":42,\"outcome\":\"loaded\"}"),
+            "loaded 回執序列化不符: {json}"
+        );
+
+        // failed 終態
+        snapshot.last_manual_load_result = Some(ManualLoadResult { token: 43, outcome: ManualLoadOutcome::Failed });
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(json.contains("\"outcome\":\"failed\""), "failed 終態序列化不符: {json}");
+
+        // 回讀：token 與終態原樣還原
+        let back: EngineSnapshot = serde_json::from_str(&json).unwrap();
+        let receipt = back.last_manual_load_result.expect("回執應存在");
+        assert_eq!(receipt.token, 43);
+        assert_eq!(receipt.outcome, ManualLoadOutcome::Failed);
+    }
+
+    /// 手動載入 token 高水位：camelCase 鍵、預設 0、可回讀
+    #[test]
+    fn engine_snapshot_manual_load_token_high_water_serde() {
+        // 預設為 0 且鍵存在
+        let json = serde_json::to_string(&EngineSnapshot::default()).unwrap();
+        assert!(
+            json.contains("\"manualLoadTokenHighWater\":0"),
+            "manualLoadTokenHighWater 預設應為 0: {json}"
+        );
+
+        // 設定後序列化與回讀
+        let mut snapshot = EngineSnapshot::default();
+        snapshot.manual_load_token_high_water = 123;
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            json.contains("\"manualLoadTokenHighWater\":123"),
+            "manualLoadTokenHighWater 序列化不符: {json}"
+        );
+
+        let back: EngineSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.manual_load_token_high_water, 123,
+            "manualLoadTokenHighWater 回讀不符"
+        );
+    }
+
     /// 測試案例 e：曲內相對時間轉絕對時間時，只加一次起點並限制在分軌範圍內；
     /// 負值與起點之前的來源位置一律顯示為 0。
     #[test]
     fn cue_position_conversion_clamps_and_adds_start_once() {
-        // 1000..2000 ms 的分軌：500 ms 曲內位置 → 1500 ms 絕對位置。
         assert_eq!(cue_absolute_position_ms(1000, 2000, 1000, 500), 1500);
-        // 超出分軌長度時，限制在終點，不讀界外資料。
         assert_eq!(cue_absolute_position_ms(1000, 2000, 1000, 9000), 2000);
-        // 負的曲內位置視為 0，絕對位置仍是起點，不會變成負數。
         assert_eq!(cue_absolute_position_ms(1000, 2000, 1000, -500), 1000);
-        // 首軌起點為 0 時不得重複加起點。
         assert_eq!(cue_absolute_position_ms(0, 2000, 2000, 500), 500);
 
-        // 來源位置早於分軌起點時，對外進度為 0。
         assert_eq!(cue_relative_position_ms(900, 1000), 0);
         assert_eq!(cue_relative_position_ms(1500, 1000), 500);
 
-        // 終點為 0 時，時長退回「檔案總長 − 起點」。
         assert_eq!(cue_duration_ms(1000, 0, 5000), 4000);
         assert_eq!(cue_duration_ms(1000, 2000, 5000), 1000);
     }

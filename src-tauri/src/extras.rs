@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use crate::db::{db_lock, get_song};
 use crate::models::{ConvertRequest, DbState, LibraryFacet, Song, TagEdit};
 use crate::open_with::sanitize_log;
@@ -13,8 +15,7 @@ const SONG_COLS: &str = "id, path, title, artist, album, album_artist, genre, ye
     file_mtime, file_size, cover_path, title_pinyin, artist_pinyin, title_pinyin_initial, \
     artist_pinyin_initial, added_at, play_count, last_played_at, track_number, disc_number, \
     format, bitrate, sample_rate, channels, missing, replaygain_track_gain, replaygain_track_peak, \
-    replaygain_album_gain, replaygain_album_peak, \
-    file_path, cue_path, start_ms, end_ms";
+    replaygain_album_gain, replaygain_album_peak, file_path, cue_path, start_ms, end_ms";
 
 fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
     Ok(Song {
@@ -73,7 +74,7 @@ fn facet_column(field: &str) -> Result<&'static str, String> {
     }
 }
 
-/// 演出者 / 專輯 / 曲風計數。空值併成「未知」。排除被虛擬曲目引用的實體檔。
+/// 演出者 / 專輯 / 曲風計數。空值併成「未知」。
 pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>, String> {
     if field == "folder" {
         return folder_facets(state);
@@ -92,8 +93,7 @@ pub fn library_facets(state: &DbState, field: &str) -> Result<Vec<LibraryFacet>,
 
 fn folder_facets(state: &DbState) -> Result<Vec<LibraryFacet>, String> {
     let conn = db_lock(state);
-    let sql = "SELECT path FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)";
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT path FROM songs WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)").map_err(|e| e.to_string())?;
     let paths = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?
@@ -107,7 +107,7 @@ fn folder_facets(state: &DbState) -> Result<Vec<LibraryFacet>, String> {
     Ok(map.into_iter().map(|(key, count)| LibraryFacet { key, count }).collect())
 }
 
-/// 依欄位取出歌曲。folder 用路徑前綴，其餘用等值。排除被虛擬曲目引用的實體檔。
+/// 依欄位取出歌曲。folder 用路徑前綴，其餘用等值。
 pub fn songs_by_field(
     state: &DbState,
     field: &str,
@@ -229,10 +229,15 @@ pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, St
     let output = dir.join(format!("{safe}.{ext}"));
     let kbps = req.bitrate_kbps.unwrap_or(320).clamp(64, 320);
     let rate = format!("{kbps}k");
+    let input_path = PathBuf::from(&song.path);
+    let source_handle = crate::open_with::open_validated_file(&input_path)?;
+    let input = crate::open_with::get_final_path_from_handle(&source_handle)?;
+
     let mut cmd = Command::new(&ffmpeg_path);
-    cmd.arg("-y").arg("-i").arg(&song.path).arg("-vn");
-    // SE11：本機轉檔只允許 file/pipe 協議
-    cmd.args(["-protocol_whitelist", "file,pipe"]);
+    cmd.creation_flags(0x0800_0000);
+    // SE11：本機轉檔只允許 file/pipe 協議，且白名單必須在 -i 之前。
+    cmd.args(["-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i"]);
+    cmd.arg(&input).arg("-vn");
     match ext {
         "mp3" => { cmd.args(["-c:a", "libmp3lame", "-b:a", &rate]); }
         "flac" => { cmd.args(["-c:a", "flac"]); }
@@ -241,9 +246,13 @@ pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, St
         _ => {}
     }
     cmd.arg(&output);
-    
+
     // SE3-1: 使用獨立 stderr 讀取執行緒與持久化 Sanitizer，避免 ffmpeg 因 stderr 緩衝區滿而阻塞
-    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("無法執行 ffmpeg: {e}"))?;
 
     let stderr = child.stderr.take().ok_or("ffmpeg 無 stderr")?;
@@ -251,7 +260,8 @@ pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, St
 
     let status = child.wait().map_err(|e| format!("ffmpeg 等待失敗: {e}"))?;
     let _ = stderr_thread.join();
-    
+    drop(source_handle);
+
     if !status.success() {
         // stderr 已在執行緒中清洗並記錄，這裡只回傳通用錯誤
         return Err("轉檔失敗（詳細錯誤請見 open-with.log）".into());
@@ -282,6 +292,7 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
     }
     Command::new("explorer")
         .arg(format!("/select,{path}"))
+        .creation_flags(0x0800_0000)
         .spawn()
         .map_err(|e| format!("無法開啟檔案總管: {e}"))?;
     Ok(())

@@ -6,6 +6,8 @@
 //! 只有受信任本機位置的工具才會被執行並記錄路徑、版本、來源到 `open-with.log`。
 
 use crate::open_with::{log_line, sanitize_log as open_with_sanitize_log};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
@@ -199,7 +201,11 @@ fn locate_in(name: &str, dirs: &[PathBuf], path_env: Option<String>) -> Option<(
         let tool_path = dir.join(name);
         if tool_path.exists() && is_trusted_local_path(&tool_path) {
             // 執行 -version 取得版本
-            if let Ok(output) = Command::new(&tool_path).arg("-version").output() {
+            if let Ok(output) = Command::new(&tool_path)
+                .arg("-version")
+                .creation_flags(0x0800_0000)
+                .output()
+            {
                 if output.status.success() {
                     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     let source = if dir == std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default() {
@@ -268,5 +274,302 @@ mod tests {
     fn test_is_trusted_local_path_rejects_extended_unc() {
         let unc = Path::new(r"\\?\UNC\server\share");
         assert!(!is_trusted_local_path(unc));
+    }
+
+    const COMMAND_NEW: &[char] = &['C', 'o', 'm', 'm', 'a', 'n', 'd', ':', ':', 'n', 'e', 'w'];
+    const CREATION_FLAGS: &[char] = &[
+        'c', 'r', 'e', 'a', 't', 'i', 'o', 'n', '_', 'f', 'l', 'a', 'g', 's',
+    ];
+    const FLAG_VALUE: &[char] = &['0', 'x', '0', '8', '0', '0', '_', '0', '0', '0', '0'];
+
+    fn find_all(haystack: &[char], needle: &[char]) -> Vec<usize> {
+        let mut found = Vec::new();
+        if needle.is_empty() {
+            return found;
+        }
+        let mut i = 0;
+        while i + needle.len() <= haystack.len() {
+            if &haystack[i..i + needle.len()] == needle {
+                found.push(i);
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        found
+    }
+
+    /// 保留換行、把註解與字串（含 raw／byte／char literal）填成空白，避免誤報字串裡的範例。
+    fn blank_non_code(source: &str) -> Vec<char> {
+        let chars: Vec<char> = source.chars().collect();
+        let mut out = chars.clone();
+        let len = chars.len();
+        let mut i = 0;
+        while i < len {
+            if chars[i] == '/' && i + 1 < len && chars[i + 1] == '/' {
+                while i < len && chars[i] != '\n' {
+                    out[i] = ' ';
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
+                let mut depth = 1usize;
+                out[i] = ' ';
+                out[i + 1] = ' ';
+                i += 2;
+                while i < len && depth > 0 {
+                    if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
+                        out[i] = ' ';
+                        out[i + 1] = ' ';
+                        depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
+                        out[i] = ' ';
+                        out[i + 1] = ' ';
+                        depth -= 1;
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] != '\n' {
+                        out[i] = ' ';
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // char literal（包含跳脫）；lifetime 沒有結尾引號，不會誤判。
+            if chars[i] == '\'' {
+                let end = if i + 2 < len && chars[i + 2] == '\'' {
+                    Some(i + 3)
+                } else if i + 3 < len && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    Some(i + 4)
+                } else {
+                    None
+                };
+                if let Some(end) = end {
+                    for slot in &mut out[i..end] {
+                        *slot = ' ';
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            let mut hashes = 0usize;
+            let mut quote = None;
+            if chars[i] == 'r' {
+                let mut j = i + 1;
+                while j < len && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && chars[j] == '"' {
+                    quote = Some(j);
+                }
+            } else if (chars[i] == 'b' || chars[i] == 'c') && i + 1 < len && chars[i + 1] == 'r' {
+                let mut j = i + 2;
+                while j < len && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && chars[j] == '"' {
+                    quote = Some(j);
+                }
+            } else if chars[i] == '"' {
+                quote = Some(i);
+            } else if (chars[i] == 'b' || chars[i] == 'c') && i + 1 < len && chars[i + 1] == '"' {
+                quote = Some(i + 1);
+            }
+            if let Some(q) = quote {
+                for slot in &mut out[i..=q] {
+                    if *slot != '\n' {
+                        *slot = ' ';
+                    }
+                }
+                i = q + 1;
+                if hashes > 0 {
+                    while i < len {
+                        if chars[i] == '"' {
+                            let mut j = i + 1;
+                            let mut closed = true;
+                            for _ in 0..hashes {
+                                if j >= len || chars[j] != '#' {
+                                    closed = false;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if closed {
+                                for slot in &mut out[i..j] {
+                                    if *slot != '\n' {
+                                        *slot = ' ';
+                                    }
+                                }
+                                i = j;
+                                break;
+                            }
+                        }
+                        if chars[i] != '\n' {
+                            out[i] = ' ';
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < len {
+                        if chars[i] == '\\' {
+                            out[i] = ' ';
+                            if i + 1 < len {
+                                if chars[i + 1] != '\n' {
+                                    out[i + 1] = ' ';
+                                }
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if chars[i] == '"' {
+                            out[i] = ' ';
+                            i += 1;
+                            break;
+                        }
+                        if chars[i] != '\n' {
+                            out[i] = ' ';
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn function_bounds(code: &[char], pos: usize) -> (usize, usize) {
+        let fn_word = ['f', 'n', ' '];
+        let mut fn_pos = 0usize;
+        for start in (0..pos).rev() {
+            if start + fn_word.len() <= pos && &code[start..start + fn_word.len()] == &fn_word {
+                fn_pos = start;
+                break;
+            }
+        }
+        let mut open = pos;
+        for i in fn_pos..code.len() {
+            if code[i] == '{' {
+                open = i;
+                break;
+            }
+        }
+        let mut depth = 0i32;
+        let mut end = code.len();
+        for i in open..code.len() {
+            match code[i] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fn_pos, end)
+    }
+
+    fn has_creation_flag(code: &[char], start: usize, end: usize) -> bool {
+        let segment = &code[start..end];
+        for flag_at in find_all(segment, CREATION_FLAGS) {
+            let mut i = flag_at + CREATION_FLAGS.len();
+            while i < segment.len() && segment[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= segment.len() || segment[i] != '(' {
+                continue;
+            }
+            i += 1;
+            while i < segment.len() && segment[i].is_whitespace() {
+                i += 1;
+            }
+            if i + FLAG_VALUE.len() > segment.len()
+                || &segment[i..i + FLAG_VALUE.len()] != FLAG_VALUE
+            {
+                continue;
+            }
+            i += FLAG_VALUE.len();
+            while i < segment.len() && segment[i].is_whitespace() {
+                i += 1;
+            }
+            if i < segment.len() && segment[i] == ')' {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn line_col(code: &[char], index: usize) -> (usize, usize) {
+        let mut line = 1usize;
+        let mut col = 1usize;
+        for &ch in &code[..index] {
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    }
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("讀取 src-tauri/src 失敗") {
+            let path = entry.expect("讀取目錄項目失敗").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_command_new_sites_set_creation_flags() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        files.sort();
+        assert!(!files.is_empty(), "應讀取到 src-tauri/src 下的 .rs 原始碼");
+
+        let mut violations = Vec::new();
+        let mut checked = 0usize;
+        for file in &files {
+            let source = std::fs::read_to_string(file).expect("讀取原始碼失敗");
+            let code = blank_non_code(&source);
+            let sites = find_all(&code, COMMAND_NEW);
+            for (index, &pos) in sites.iter().enumerate() {
+                checked += 1;
+                let (_, function_end) = function_bounds(&code, pos);
+                let limit = sites.get(index + 1).copied().unwrap_or(function_end);
+                let limit = limit.min(function_end);
+                if !has_creation_flag(&code, pos, limit) {
+                    let (line, col) = line_col(&code, pos);
+                    violations.push(format!("{}:{}:{}", file.display(), line, col));
+                }
+            }
+        }
+        assert!(
+            !violations.is_empty() || checked > 0,
+            "沒有找到任何 Command::new，測試疑似失效"
+        );
+        assert!(
+            violations.is_empty(),
+            "下列 Command::new 在下一個 Command::new 或函式結束前沒有 creation_flags(0x0800_0000):\n{}",
+            violations.join("\n")
+        );
     }
 }

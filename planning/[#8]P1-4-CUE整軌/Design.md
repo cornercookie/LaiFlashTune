@@ -12,7 +12,7 @@
 | 對應 Planning | [本任務規劃](planning.md)的預期行為與驗收條件 |
 | 設計依據 | [P1 播放品質設計](../P1-playback-quality/Design.md#4-cue-整軌)第 4 項。依賴前期的無縫排入（P0-3） |
 | 程式基準 | `be94cf4`（P1-3）。提交版將整軌顯示為單首。現有 CUE 工作區變更列於第 15 節 |
-| 版本／狀態 | v26。設計審查三階段通過。實作審查：Spec 第 3 輪無阻擋（2 項重要修正後結束，未再送審）；Code 第 4 輪無阻擋（1 項重要依審查者建議修正後結束，未再送審）；Security 第 6 輪通過。cargo test 199、node 6、tsc 通過，release exe 已重建（2026-11-29）。AC1–AC4 使用者實機驗收待執行 |
+| 版本／狀態 | v27。移植至 v0.2.3 完成。實作審查 Code 第 3 輪通過、Security 第 7 輪通過。cargo test 272 passed、node 5 passed、cargo build --release 通過。AC1–AC4 實機驗收由使用者執行 |
 | 建立時間 | 2026-11-26 |
 | 更新時間 | 2026-11-29 |
 
@@ -686,3 +686,11 @@ flowchart TD
 - **v24 (2026-11-29)**：吸收 v23 設計複審第 4 輪 DV23-1：前端 epoch 重送沿用原待播 token；`SetNext` 與目前軌同 `(token, song_id)` 時忽略；`poll_completion` 入槽與 `commit_current_identity` 配對清除時丟棄同身分項目，鎖序交接鎖 → 槽鎖；§11 補測試列；修正 v23「重送沿用同 token」的錯誤前提
 - **v25 (2026-11-29)**：吸收 v24 設計複審第 5 輪：DV24-1 提交時槽內同身分項目一律移除，不以待播配對為前提；DV24-2 §4.4 鎖順序改為允許指定的「交接鎖 → 槽鎖」短臨界區；DV24-3 槽鎖內不寫 log、不析構，`set_next`／`clear_next` 改為釋放槽鎖後記錄；整理 §4.4.1 第 3 點條列順序；實作核對補三點：`load_at` 的目前身分 token 與對外 `now_token` 一致、前端 token 全程單調遞增不歸零、相鄰待播晚於分界到達時改為直接載入
 - **v26 (2026-11-29)**：實作審查 Code 第 1 輪後新增 §4.4.3：相鄰待播晚到改每次 tick 檢查、去除靜音不套用於 CUE 分軌、停頓安裝後不再對新管線排尾、音訊執行緒改用回收佇列、gap=0 等待分支消費晚到預載、CUE 時間溢位、前端待播生命週期與行為測試；並補 §4.4.3 第 8、9 點（Code 第 2 輪：手動點播排下一首、enqueueNext 世代核對、毫秒範圍、回收工作者）
+
+- **v27 (2026-11-29)**：移植至 v0.2.3 播放架構。背景：CUE 實作基於 be94cf4，期間 origin/main 已發布 v0.2.3（`98d75c9`，重寫播放交接）。移植計畫見 `scratch/cue_merge/port_plan.md`（Codex 唯讀分析）。規則：
+  1. **以 origin/main 為骨架**，不把 feat 的播放補丁搬回：丟棄 `loaded_token`、`manualLoadTokenRef`、`nextResend.ts` 的 token 重用與 epoch 重送、`reclaim_inflight`／`pending_preload`、`DeferredDrop` 工作者、非相鄰串流 workaround、snake_case 快照欄位。改用 main 的 `lastManualLoadResult`、後端 token 配號、`nextRequestResult`／`nextCapacityEpoch`、來源配額與有界回收、自然交接單一入口、camelCase 快照。
+  2. **必須移植的 CUE 專屬行為不變**：CUE 解析與編碼、DB 四欄、掃描與整軌隱藏、宣告路徑逐層本機驗證（與 main 的 `open_validated_file` 互補，先驗證後開檔）、相對／絕對時間換算、CUE 終點以 `source_position_ms` 判定、同檔相鄰延續解碼（不重開來源、無停頓、不重建重取樣器）、相鄰 SetNext 不預載與晚到相鄰載入、DV22-1 配對清除、同 `(token, song_id)` 去重、CUE 不去除靜音、B3 路徑分離、FFmpeg 分軌起點、歌詞整軌載入轉曲內時間。
+  3. **整合契約**：延續交接走 main 的交接入口——配發新 `playSeq`、發 `nextRequestResult`、發布快照與播放事件，但**不重開來源、不重設來源時間、不插入停頓**；相鄰候選的回執在不預載的情況下也要結案，避免前端重送。
+  4. **本輪一併修正**：所有 ffmpeg／ffprobe 子程序加 `CREATE_NO_WINDOW`（0x0800_0000）並以測試釘住；CUE 整軌中繼資料先 lofty、失敗才 ffprobe；查 FLAC CUE 分軌退回 ffmpeg 的原因，是產品缺陷就修，目標是常見格式與 CUE 不依賴 ffmpeg。
+  5. **批次**：見移植計畫第 4 節（批次 0–8）。每批完成須 `cargo test --release` 與 `node --test` 全過，並 `git fetch` 確認未再落後。播放相關批次完成後重新送實作審查 Code 與 Security（播放部分）。
+  6. **安全**：CUE 錯誤輸出套用 main 的 `mask_local_path`；CUE 補中繼資料遵守 main 的標籤預算與拒絕界線。
