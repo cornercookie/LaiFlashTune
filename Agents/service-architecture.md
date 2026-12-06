@@ -37,11 +37,13 @@ flowchart TB
 
 ## 功能歸屬
 
+本節於 2026-12-06 更新 #10 的等化器取樣率發布與預覽責任。
+
 | 功能 | 前端負責 | 後端負責 |
 |---|---|---|
 | 播放控制 | 依播放模式決定下一首、要不要預載；手動上一首／下一首；畫面時鐘（讀 `player_status`） | 解碼、輸出、seek、音量、交叉淡化、結束偵測（`ended`）。`player_next` 與 `player_prev` 是空操作 |
 | 工作階段 | 組出 `session` JSON、決定寫入時機（暫停、切歌、關閉、每 5 秒一次位置） | `save_config_cmd` 存進 `app_config` |
-| 等化器與音效 | 面板、預設、情境、自動套用的比對（`fx.ts` `pickAutoPreset`）、曲風建議 | `EqShared` 參數、濾波器設計（`design_gains`）、`DspSource`、頻率響應曲線（`eq_response_cmd`） |
+| 等化器與音效 | 面板、預設、情境、自動套用的比對（`fx.ts` `pickAutoPreset`）、曲風建議。用快照的 `eqSampleRateHz` 判定停用推桿並請求同率曲線 | `EqShared` 參數、濾波器設計（`design_gains`）、`DspSource`、`player_status` 發布等化器實際取樣率、`eq_response_cmd` 依指定取樣率算頻率響應 |
 | 曲庫 | 檢視切換、排序鍵、搜尋框、虛擬捲動 | 掃描、標籤與封面縮圖、缺檔標記、搜尋（FTS5）、facet 統計 |
 | 歌單 | 頁籤、拖曳排序、多選、右鍵選單 | CRUD、排序寫入（用 `playlist_items.id`）、智慧歌單規則與查詢、m3u 匯入匯出 |
 | 歌詞 | 目前句計算（加上偏移）、貼上 LRC | 讀資料庫、同資料夾的 `.lrc`、解析、偏移儲存 |

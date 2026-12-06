@@ -339,6 +339,10 @@ pub struct EngineSnapshot {
     pub output_state: String,
     pub active_output_mode: Option<String>,
     pub active_output_rate_hz: Option<u32>,
+    /// 實際執行等化器的取樣率：本地一般路徑 48000、電台 44100、原生獨佔 detach 時為輸出率；
+    /// idle、載入失敗、Finished、電台尚未建立時為 None。前端據此判定停用段並畫預覽。
+    #[serde(default)]
+    pub eq_sample_rate_hz: Option<u32>,
     pub bit_perfect: bool,
     pub bit_perfect_reason: Option<String>,
     pub position_ms: i64,
@@ -413,6 +417,7 @@ impl Default for EngineSnapshot {
             output_state: "idle".into(),
             active_output_mode: None,
             active_output_rate_hz: None,
+            eq_sample_rate_hz: None,
             bit_perfect: false,
             bit_perfect_reason: Some("not_playing".into()),
             position_ms: 0,
@@ -948,6 +953,30 @@ mod tests {
             json.contains("\"manualLoadTokenHighWater\""),
             "manualLoadTokenHighWater 鍵缺失"
         );
+    }
+
+    /// EQ 取樣率：預設 None、序列化鍵為 eqSampleRateHz、可回讀；舊快照缺鍵時回讀為 None。
+    #[test]
+    fn engine_snapshot_eq_sample_rate_serde() {
+        let snapshot = EngineSnapshot::default();
+        assert_eq!(snapshot.eq_sample_rate_hz, None);
+        assert_eq!(snapshot.eq_bands.len(), crate::eq::BANDS);
+        assert_eq!(snapshot.band_hz.len(), crate::eq::BANDS);
+        assert_eq!(snapshot.band_hz.last(), Some(&22000));
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["eqSampleRateHz"], serde_json::Value::Null);
+        assert!(json.get("eq_sample_rate_hz").is_none());
+
+        let mut snapshot = EngineSnapshot::default();
+        snapshot.eq_sample_rate_hz = Some(44100);
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["eqSampleRateHz"], 44100);
+        let back: EngineSnapshot = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.eq_sample_rate_hz, Some(44100));
+
+        let _ = json.as_object_mut().unwrap().remove("eqSampleRateHz");
+        let back: EngineSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back.eq_sample_rate_hz, None);
     }
 
     /// 手動載入回執：camelCase 鍵名、預設 null、終態小寫 loaded/failed、可回讀

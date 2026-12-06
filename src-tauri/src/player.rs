@@ -1934,18 +1934,42 @@ impl AudioEngine {
             && current_track.is_some()
             && self.error.is_empty()
             && self.core.playback_state() != PlaybackState::Finished;
+        // EQ 取樣率的本機條件獨立於 ReplayGain：不看 self.error。下一首預載失敗等非致命錯誤時，
+        // 目前曲目仍由核心處理器（一般路徑 48000，原生 detach 為輸出率）處理，須照常發布其率。
+        let eq_rate_local = matches!(self.kind.as_str(), "file")
+            && current_track.is_some()
+            && self.core.playback_state() != PlaybackState::Finished;
 
         // 模式一律從 EqShared 讀取（保留模式）
         s.rg_mode = eq.rg_mode;
         s.volume_norm_mode = eq.volume_norm_mode;
 
-        if is_valid_local {
-            let published = self.core.eq_processor.lock().ok().and_then(|mut ep| {
+        // 兩種讀取需求任一成立才鎖一次 eq_processor：同一次鎖內取得處理器率，
+        // ReplayGain 的 refresh_published 與發布仍只在原 is_valid_local 條件下執行。
+        let processor = if eq_rate_local || is_valid_local {
+            self.core.eq_processor.lock().ok().and_then(|mut ep| {
                 ep.as_mut().map(|p| {
-                    p.refresh_published();
-                    (p.current_rg_effective_gain_db(), p.current_rg_preamp_db(), p.has_rg(), p.current_rg_source())
+                    let rate = p.sample_rate();
+                    let rg = is_valid_local.then(|| {
+                        p.refresh_published();
+                        (p.current_rg_effective_gain_db(), p.current_rg_preamp_db(), p.has_rg(), p.current_rg_source())
+                    });
+                    (rate, rg)
                 })
-            });
+            })
+        } else {
+            None
+        };
+        s.eq_sample_rate_hz = if self.kind == "radio" {
+            self.radio.as_ref().map(|radio| radio.source.eq_sample_rate())
+        } else if eq_rate_local {
+            processor.as_ref().map(|(rate, _)| *rate)
+        } else {
+            None
+        };
+
+        if is_valid_local {
+            let published = processor.and_then(|(_, rg)| rg);
             if let Some((db, preamp, has, src)) = published {
                 s.applied_replaygain_db = db;
                 s.applied_preamp_db = preamp;
@@ -5765,6 +5789,74 @@ mod tests {
         assert_eq!(engine.pending_seek, Some((700, true)));
         engine.stop_now();
         assert_eq!(engine.core.playback_state(), PlaybackState::Finished);
+    }
+
+    fn eq_rate_of(engine: &AudioEngine) -> Option<u32> {
+        let mut snapshot = crate::models::EngineSnapshot::default();
+        engine.fill_snapshot(&mut snapshot);
+        snapshot.eq_sample_rate_hz
+    }
+
+    /// 電台：讀該 RadioPlayback 的 DspSource 自帶 EQ 率（44100）；kind 為 radio 但尚未建立時為 None。
+    #[test]
+    fn eq_sample_rate_snapshot_radio_uses_its_own_processor() {
+        let mut engine = test_audio_engine();
+        engine.init_dsp();
+        engine.kind = "radio".into();
+        assert_eq!(eq_rate_of(&engine), None, "電台尚未建立時應為 None");
+        let (_feed, input) = bounded(1);
+        engine.radio = Some(RadioPlayback::new(input, &engine.core.eq_shared));
+        engine.core.set_playback_state(PlaybackState::Playing);
+        assert_eq!(eq_rate_of(&engine), Some(RADIO_SAMPLE_RATE));
+        assert_eq!(eq_rate_of(&engine), Some(44100));
+        // 核心處理器的率與電台無關
+        engine.core.set_output_dsp_rate(96000);
+        assert_eq!(eq_rate_of(&engine), Some(44100));
+    }
+
+    /// 本地：讀核心 eq_processor 的率。一般路徑 48000；原生 detach 改率（以 set_output_dsp_rate 模擬，
+    /// 與 detach 時實際呼叫相同）時發布 44100／96000。非致命錯誤（含下一首預載失敗）並存時仍發布運作中的率，
+    /// 而 ReplayGain 欄位維持既有 is_valid_local 行為（有錯誤即清除）。Finished、idle、真正載入失敗為 None。
+    #[test]
+    fn eq_sample_rate_snapshot_local_paths_and_nonfatal_errors() {
+        let mut engine = play_seq_test_engine();
+        assert_eq!(eq_rate_of(&engine), None, "idle／無當前軌應為 None");
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_test_wav(&dir);
+        engine.load(&path.to_string_lossy(), 3, 300, (None, None, None, None)).unwrap();
+        assert_eq!(engine.kind, "file");
+        assert!(engine.core.current_track_meta().is_some());
+        assert_eq!(eq_rate_of(&engine), Some(INTERNAL_SAMPLE_RATE));
+        assert_eq!(eq_rate_of(&engine), Some(48000));
+
+        for rate in [44100u32, 96000] {
+            engine.core.set_output_dsp_rate(rate);
+            engine.error.clear();
+            assert_eq!(eq_rate_of(&engine), Some(rate));
+
+            // 非致命錯誤：目前曲目仍在處理，EQ 率照常發布
+            engine.error = "下一首載入失敗".into();
+            let mut snapshot = crate::models::EngineSnapshot::default();
+            engine.fill_snapshot(&mut snapshot);
+            assert_eq!(snapshot.eq_sample_rate_hz, Some(rate), "非致命錯誤時應仍讀到 {rate}");
+            // ReplayGain 既有行為不變：有錯誤即清除發布欄位
+            assert_eq!(snapshot.applied_replaygain_db, None);
+            assert!(!snapshot.has_replaygain);
+            assert_eq!(snapshot.rg_source, "");
+        }
+
+        engine.error.clear();
+        engine.core.set_output_dsp_rate(INTERNAL_SAMPLE_RATE);
+        assert_eq!(eq_rate_of(&engine), Some(48000), "離開原生路徑還原 48000");
+
+        engine.core.set_playback_state(PlaybackState::Finished);
+        assert_eq!(eq_rate_of(&engine), None, "Finished 應為 None");
+
+        engine.core.set_playback_state(PlaybackState::Playing);
+        assert_eq!(eq_rate_of(&engine), Some(48000));
+        engine.fail_load("fixture error");
+        assert_eq!(engine.kind, "idle");
+        assert_eq!(eq_rate_of(&engine), None, "真正載入失敗應為 None");
     }
 
     fn test_audio_engine() -> AudioEngine {

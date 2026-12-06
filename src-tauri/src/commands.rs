@@ -749,9 +749,31 @@ pub fn player_status(state: State<'_, PlayerState>) -> Result<crate::models::Eng
     Ok(status.clone())
 }
 
-/// 設定 18 段等化器增益（dB，-15 到 15）。本地檔與電台都會套用，即時生效不重開音源。
+/// 等化器增益向量必須剛好 BANDS（20）個值；舊 18 段陣列若被當前綴寫入，43 Hz 之後會全部錯位。
+fn check_eq_bands_len(bands: &[f32]) -> Result<(), String> {
+    if bands.len() != crate::eq::BANDS {
+        return Err(format!("等化器需要 {} 段增益", crate::eq::BANDS));
+    }
+    Ok(())
+}
+
+/// 預覽取樣率必須在引擎接受的範圍（8000–384000 Hz）。
+fn check_preview_rate(sample_rate: u32) -> Result<(), String> {
+    if !(crate::eq::PREVIEW_MIN_RATE_HZ..=crate::eq::PREVIEW_MAX_RATE_HZ).contains(&sample_rate) {
+        return Err(format!(
+            "預覽取樣率需在 {}–{} Hz",
+            crate::eq::PREVIEW_MIN_RATE_HZ,
+            crate::eq::PREVIEW_MAX_RATE_HZ
+        ));
+    }
+    Ok(())
+}
+
+/// 設定 20 段等化器增益（dB，-15 到 15），必須剛好 20 個值。本地檔與電台都會套用，即時生效不重開音源。
+/// 停用段（中心頻率不低於 0.48 × 實際 EQ 取樣率）的值照樣保存，只是 DSP 不作用。
 #[tauri::command]
 pub fn player_set_eq(state: State<'_, PlayerState>, bands: Vec<f32>) -> Result<(), String> {
+    check_eq_bands_len(&bands)?;
     send_cmd(state, PlayerCommand::SetEq { bands })
 }
 
@@ -775,13 +797,19 @@ pub fn player_set_fx(state: State<'_, PlayerState>, fx: crate::dsp::FxParams) ->
 }
 
 /// 依音訊執行緒相同的濾波器設計算出頻率響應曲線，畫面用來畫曲線。回傳 [Hz, dB]。
+/// `bands` 必須剛好 20 個；`sampleRate` 應傳快照的 EQ 取樣率，需在 8000–384000，省略時沿用 44100。
 #[tauri::command]
-pub fn eq_response_cmd(bands: Vec<f32>, preamp: f32, enabled: bool, sample_rate: Option<u32>) -> Vec<[f32; 2]> {
-    let mut params = crate::eq::EqParams { enabled, preamp_db: preamp.clamp(-15.0, 15.0), ..Default::default() };
-    for (i, g) in bands.into_iter().take(crate::eq::BANDS).enumerate() {
-        params.bands[i] = if g.is_finite() { g.clamp(-15.0, 15.0) } else { 0.0 };
+pub fn eq_response_cmd(bands: Vec<f32>, preamp: f32, enabled: bool, sample_rate: Option<u32>) -> Result<Vec<[f32; 2]>, String> {
+    check_eq_bands_len(&bands)?;
+    let sample_rate = sample_rate.unwrap_or(44100);
+    check_preview_rate(sample_rate)?;
+    let limit = crate::eq::GAIN_LIMIT_DB;
+    let norm = |g: f32| if g.is_finite() { g.clamp(-limit, limit) } else { 0.0 };
+    let mut params = crate::eq::EqParams { enabled, preamp_db: norm(preamp), ..Default::default() };
+    for (i, g) in bands.into_iter().enumerate() {
+        params.bands[i] = norm(g);
     }
-    crate::eq::response_curve(&params, sample_rate.unwrap_or(44100), 160)
+    Ok(crate::eq::response_curve(&params, sample_rate, 160))
 }
 
 /// 列出本機輸出裝置。列不出就回錯誤，前端不要畫下拉。
@@ -1407,6 +1435,50 @@ fn lrc_stamp(tag: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// player_set_eq／eq_response_cmd 的向量長度必須剛好 20。
+    #[test]
+    fn eq_bands_length_must_be_exactly_bands() {
+        assert_eq!(crate::eq::BANDS, 20);
+        assert!(check_eq_bands_len(&[0.0; 20]).is_ok());
+        for n in [0usize, 10, 18, 19, 21] {
+            assert!(check_eq_bands_len(&vec![0.0; n]).is_err(), "長度 {n} 應被拒絕");
+        }
+    }
+
+    /// 預覽命令：長度 19／21、取樣率 7999／384001 回 Err；8000／384000 可用；省略取樣率沿用 44100；
+    /// 非有限前級與增益不產生 NaN。
+    #[test]
+    fn eq_response_cmd_validates_and_normalizes() {
+        let flat = vec![0.0f32; 20];
+        assert!(eq_response_cmd(vec![0.0; 19], 0.0, true, Some(48000)).is_err());
+        assert!(eq_response_cmd(vec![0.0; 21], 0.0, true, Some(48000)).is_err());
+        assert!(eq_response_cmd(vec![0.0; 18], 0.0, true, None).is_err());
+        assert!(eq_response_cmd(flat.clone(), 0.0, true, Some(7999)).is_err());
+        assert!(eq_response_cmd(flat.clone(), 0.0, true, Some(384001)).is_err());
+        assert!(eq_response_cmd(flat.clone(), 0.0, true, Some(0)).is_err());
+        for rate in [8000u32, 384000] {
+            let curve = eq_response_cmd(flat.clone(), 0.0, true, Some(rate)).unwrap();
+            assert!(!curve.is_empty());
+            assert!(curve.first().unwrap()[0] < curve.last().unwrap()[0], "rate={rate}: 曲線須遞增");
+        }
+        let default_rate = eq_response_cmd(flat.clone(), 0.0, true, None).unwrap();
+        assert!((default_rate.last().unwrap()[0] - 21168.0).abs() < 0.5, "省略取樣率沿用 44100");
+
+        let mut wild = vec![3.0f32; 20];
+        wild[0] = f32::NAN;
+        wild[1] = f32::INFINITY;
+        wild[2] = 99.0;
+        for preamp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 99.0] {
+            let curve = eq_response_cmd(wild.clone(), preamp, true, Some(48000)).unwrap();
+            assert!(curve.iter().all(|p| p[0].is_finite() && p[1].is_finite()), "preamp={preamp} 不得產生非有限值");
+        }
+        // 前級非有限→0：平直曲線全為 0 dB；超界夾到 ±15
+        let curve = eq_response_cmd(flat.clone(), f32::NAN, true, Some(48000)).unwrap();
+        assert!(curve.iter().all(|p| p[1].abs() < 1e-6));
+        let curve = eq_response_cmd(flat, 99.0, true, Some(48000)).unwrap();
+        assert!(curve.iter().all(|p| (p[1] - 15.0).abs() < 1e-4));
+    }
 
     /// 實體檔名本身含 # 時必須以最後一個 # 切分；不符的識別不得送出播放命令。
     #[test]

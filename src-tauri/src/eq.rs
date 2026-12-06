@@ -1,20 +1,28 @@
-//! 18 段等化器（對標 參考播放器 的 18 段、±15 dB、前級、開關）。
+//! 20 段等化器（對標 參考播放器 的 20 個標稱中心頻率、±15 dB、前級、開關）。
 //!
 //! 參數放在共享的 `EqShared`，播放中的音源每個 frame 檢查版本號，
 //! 拖推桿只換係數、不重開音源，所以不會斷音。
 //! 各段之間有重疊，直接把推桿 dB 丟給 peaking 濾波器會疊出比推桿大得多的增益
-//!（18 段全 +12 實測中心點會到 +25 dB）。`design_gains` 解互相干擾矩陣，
+//!（舊版 18 段全 +12 實測中心點會到 +25 dB）。`design_gains` 解互相干擾矩陣，
 //! 讓每段中心頻率的實際響應等於推桿值；畫面上的曲線也用同一套算出來。
+//! 中心頻率不低於 `USABLE_RATIO × 取樣率` 的段在該取樣率下停用（`band_usable`）。
 
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-pub const BANDS: usize = 18;
+pub const BANDS: usize = 20;
 pub const EQ_HZ: [f32; BANDS] = [
-    31.0, 63.0, 87.0, 125.0, 175.0, 250.0, 350.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2800.0, 4000.0, 5600.0,
-    8000.0, 11200.0, 16000.0,
+    31.0, 43.0, 63.0, 87.0, 125.0, 175.0, 250.0, 350.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2800.0, 4000.0,
+    5600.0, 8000.0, 11200.0, 16000.0, 22000.0,
 ];
+/// 段可用條件：中心頻率必須嚴格小於 `USABLE_RATIO × 實際 EQ 取樣率`。
+pub const USABLE_RATIO: f64 = 0.48;
+/// 預覽曲線的頻率軸上限（Hz）；實際曲線上限為 `min(PREVIEW_MAX_HZ, USABLE_RATIO × 取樣率)`。
+pub const PREVIEW_MAX_HZ: f64 = 24000.0;
+/// 預覽命令接受的取樣率範圍（與引擎接受的取樣率一致）。
+pub const PREVIEW_MIN_RATE_HZ: u32 = 8000;
+pub const PREVIEW_MAX_RATE_HZ: u32 = 384000;
 pub const GAIN_LIMIT_DB: f32 = 15.0;
 /// 半八度間距用 Q=2.0：比 2.87 平滑，互相干擾交給 design_gains 補償。
 const Q: f64 = 2.0;
@@ -151,8 +159,14 @@ struct Coef {
     a2: f64,
 }
 
+/// 該中心頻率在此 EQ 取樣率下是否可用（`hz < USABLE_RATIO × sample_rate`，嚴格小於）。
+/// 濾波器設計、補償矩陣遮罩與預覽上限共用這一條規則。
+pub fn band_usable(hz: f64, sample_rate: f64) -> bool {
+    hz < sample_rate * USABLE_RATIO
+}
+
 fn peaking(sample_rate: f64, freq: f64, gain_db: f64) -> Option<Coef> {
-    if gain_db.abs() < 0.01 || sample_rate <= 0.0 || freq >= sample_rate * 0.48 {
+    if gain_db.abs() < 0.01 || sample_rate <= 0.0 || !band_usable(freq, sample_rate) {
         return None;
     }
     let a = 10f64.powf(gain_db / 40.0);
@@ -219,8 +233,8 @@ pub fn design_gains(bands: &[f32; BANDS], sample_rate: f64) -> [f64; BANDS] {
     if target.iter().all(|g| g.abs() < 0.01) {
         return [0.0; BANDS];
     }
-    // 超出取樣率能表達的頻段（例如 22.05k 取樣的 11.2k/16k）不參與求解。
-    let usable: [bool; BANDS] = std::array::from_fn(|i| (EQ_HZ[i] as f64) < sample_rate * 0.48);
+    // 超出取樣率能表達的頻段（例如 44.1k 的 22k、22.05k 取樣的 11.2k/16k）不參與求解，補償增益為 0。
+    let usable: [bool; BANDS] = std::array::from_fn(|i| band_usable(EQ_HZ[i] as f64, sample_rate));
     let mut g = target;
     for _ in 0..3 {
         let mut m = [[0.0; BANDS]; BANDS];
@@ -346,6 +360,11 @@ impl EqProcessor {
         p.refresh();
         p.gain_now = p.gain_target;
         p
+    }
+
+    /// 此處理器實際執行等化器的取樣率（快照發布 `eq_sample_rate_hz` 用）。
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
     pub(crate) fn set_sample_rate(&mut self, rate: u32) {
@@ -538,13 +557,13 @@ impl EqProcessor {
     }
 }
 
-/// 畫面曲線：用與音訊執行緒相同的設計算 20Hz–20kHz 響應（含前級）。
+/// 畫面曲線：用與音訊執行緒相同的設計算 20 Hz 到 min(24 kHz, 0.48 × 取樣率) 的響應（含前級）。
 pub fn response_curve(params: &EqParams, sample_rate: u32, points: usize) -> Vec<[f32; 2]> {
     let fs = sample_rate.max(1) as f64;
     let internal = if params.enabled { design_gains(&params.bands, fs) } else { [0.0; BANDS] };
     let pre = if params.enabled { params.preamp_db as f64 } else { 0.0 };
     let n = points.clamp(16, 512);
-    let top = 20000f64.min(fs * 0.48);
+    let top = PREVIEW_MAX_HZ.min(fs * USABLE_RATIO);
     (0..n)
         .map(|k| {
             let f = 20.0 * (top / 20.0).powf(k as f64 / (n - 1) as f64);
@@ -561,27 +580,144 @@ mod tests {
         chain_db(&design_gains(bands, fs as f64), fs as f64, f)
     }
 
-    #[test]
-    fn center_response_matches_sliders() {
-        let patterns: [[f32; BANDS]; 4] = [
+    /// 以頻率查索引，避免頻率表變動後固定索引錯位。
+    fn idx(hz: f32) -> usize {
+        EQ_HZ.iter().position(|h| *h == hz).expect("頻率表應含此中心頻率")
+    }
+
+    /// 四種現行 pattern。前兩種與第三種沿用索引式寫法：20 段表下第三種前五段的頻率
+    /// 由 31/63/87/125/175 變為 31/43/63/87/125；第四種以頻率定位 1 kHz（舊索引 9 現為 700 Hz）。
+    fn patterns() -> [[f32; BANDS]; 4] {
+        let k1 = idx(1000.0);
+        [
             [12.0; BANDS],
             std::array::from_fn(|i| if i % 3 == 0 { 9.0 } else { -4.0 }),
             std::array::from_fn(|i| if i < 5 { 15.0 - i as f32 * 3.0 } else { 0.0 }),
-            std::array::from_fn(|i| if i == 9 { 15.0 } else { 0.0 }),
-        ];
+            std::array::from_fn(|i| if i == k1 { 15.0 } else { 0.0 }),
+        ]
+    }
+
+    /// 有效段的後端中心響應對推桿目標誤差 < 0.6 dB（前級 0）；停用段不斷言。
+    #[test]
+    fn center_response_matches_sliders() {
         for fs in [44100u32, 48000, 96000] {
-            for p in patterns.iter() {
+            for p in patterns().iter() {
                 for i in 0..BANDS {
+                    if !band_usable(EQ_HZ[i] as f64, fs as f64) {
+                        continue;
+                    }
                     let got = at(p, fs, EQ_HZ[i] as f64);
-                    assert!((got - p[i] as f64).abs() < 0.6, "fs={fs} band {i}: want {} got {got:.2}", p[i]);
+                    assert!((got - p[i] as f64).abs() < 0.6, "fs={fs} band {i} ({} Hz): want {} got {got:.2}", EQ_HZ[i], p[i]);
                 }
             }
+        }
+    }
+
+    /// 44.1k／48k／96k 的有效段數為 19／20／20；44.1k 只有 22 kHz（索引 19）停用。
+    #[test]
+    fn usable_band_counts_per_rate() {
+        let count = |fs: f64| EQ_HZ.iter().filter(|h| band_usable(**h as f64, fs)).count();
+        assert_eq!(count(44100.0), 19);
+        assert_eq!(count(48000.0), 20);
+        assert_eq!(count(96000.0), 20);
+        assert_eq!(idx(22000.0), BANDS - 1);
+        for (i, h) in EQ_HZ.iter().enumerate() {
+            assert_eq!(band_usable(*h as f64, 44100.0), i != BANDS - 1, "44.1k band {i}");
+        }
+    }
+
+    /// 嚴格小於的邊界：22 kHz 在 45833 停用、45834 有效；16 kHz 在 33333 停用、33334 有效。
+    #[test]
+    fn band_usable_boundaries() {
+        assert!(!band_usable(22000.0, 45833.0));
+        assert!(band_usable(22000.0, 45834.0));
+        assert!(!band_usable(16000.0, 33333.0));
+        assert!(band_usable(16000.0, 33334.0));
+        assert!(!band_usable(22000.0, 0.0));
+    }
+
+    /// 頻率表為 D1 定案的 20 點，舊 18 點皆在其中。
+    #[test]
+    fn frequency_table_is_d1() {
+        assert_eq!(BANDS, 20);
+        assert_eq!(
+            EQ_HZ,
+            [
+                31.0, 43.0, 63.0, 87.0, 125.0, 175.0, 250.0, 350.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2800.0,
+                4000.0, 5600.0, 8000.0, 11200.0, 16000.0, 22000.0,
+            ]
+        );
+        assert!(EQ_HZ.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// 44.1k 的 22 kHz 真停用：單獨推 22 kHz 不產生濾波器；混合 pattern 下改 22 kHz 不影響其他段，補償增益為 0。
+    /// 48k 同樣設定則產生濾波器且中心誤差 < 0.6 dB。
+    #[test]
+    fn band_22k_disabled_at_44k_and_active_at_48k() {
+        let top = idx(22000.0);
+        for g in [12.0f32, -12.0] {
+            let mut only = [0.0f32; BANDS];
+            only[top] = g;
+            assert!(make_chain(&only, 44100).is_empty(), "44.1k 單推 22 kHz {g} dB 不得產生濾波器");
+            assert!(!make_chain(&only, 48000).is_empty(), "48k 單推 22 kHz {g} dB 應產生濾波器");
+            let got = at(&only, 48000, 22000.0);
+            assert!((got - g as f64).abs() < 0.6, "48k 22 kHz: want {g} got {got:.2}");
+        }
+
+        let base = patterns()[1];
+        let reference = {
+            let mut b = base;
+            b[top] = 0.0;
+            design_gains(&b, 44100.0)
+        };
+        assert_eq!(reference[top], 0.0);
+        for g in [-15.0f32, -6.0, 6.0, 15.0] {
+            let mut b = base;
+            b[top] = g;
+            let got = design_gains(&b, 44100.0);
+            assert_eq!(got[top], 0.0, "44.1k 停用段補償增益應為 0");
+            assert_eq!(got, reference, "44.1k 改 22 kHz 值不得影響其他段");
+            let chain = make_chain(&b, 44100);
+            let chain_ref = make_chain(&{ let mut r = base; r[top] = 0.0; r }, 44100);
+            assert_eq!(chain.len(), chain_ref.len());
+            for (x, y) in chain.iter().zip(chain_ref.iter()) {
+                assert_eq!((x.b0, x.b1, x.b2, x.a1, x.a2), (y.b0, y.b1, y.b2, y.a1, y.a2));
+            }
+        }
+    }
+
+    /// 預覽曲線末點＝min(24000, 0.48·fs)，輸出全為有限值。
+    #[test]
+    fn response_curve_top_follows_rate() {
+        let mut params = EqParams::default();
+        params.bands = patterns()[1];
+        params.preamp_db = -3.0;
+        for (fs, want) in [(44100u32, 21168.0f32), (48000, 23040.0), (96000, 24000.0), (8000, 3840.0)] {
+            let curve = response_curve(&params, fs, 160);
+            assert_eq!(curve.len(), 160);
+            let first = curve.first().unwrap();
+            let last = curve.last().unwrap();
+            assert!((first[0] - 20.0).abs() < 0.01);
+            assert!((last[0] - want).abs() < 0.5, "fs={fs}: top want {want} got {}", last[0]);
+            assert!(curve.windows(2).all(|w| w[0][0] < w[1][0]), "fs={fs}: 頻率須遞增");
+            assert!(curve.iter().all(|p| p[0].is_finite() && p[1].is_finite()), "fs={fs}: 輸出須為有限值");
         }
     }
 
     #[test]
     fn flat_is_bypass() {
         assert!(make_chain(&[0.0; BANDS], 44100).is_empty());
+    }
+
+    #[test]
+    fn processor_reports_its_sample_rate() {
+        let shared = std::sync::Arc::new(EqShared::new());
+        let mut p = EqProcessor::new(shared, 48000, 2, 1.0);
+        assert_eq!(p.sample_rate(), 48000);
+        p.set_sample_rate(44100);
+        assert_eq!(p.sample_rate(), 44100);
+        p.set_sample_rate(96000);
+        assert_eq!(p.sample_rate(), 96000);
     }
 
     #[test]
@@ -600,7 +736,8 @@ mod tests {
             (acc / 22050.0).sqrt()
         };
         let flat = rms(&mut p, 0);
-        shared.update(|e| e.bands[1] = 12.0);
+        let i63 = idx(63.0);
+        shared.update(|e| e.bands[i63] = 12.0);
         let boosted = rms(&mut p, 44100);
         let db = 20.0 * (boosted / flat).log10();
         assert!((db - 12.0).abs() < 1.0, "63Hz +12 dB should be audible live, got {db:.2} dB");

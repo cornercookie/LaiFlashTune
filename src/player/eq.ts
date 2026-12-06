@@ -1,11 +1,57 @@
 /** 與 src-tauri/src/eq.rs 的 EQ_HZ 相同。改段數時兩邊一起改。 */
-export const EQ_HZ = [31, 63, 87, 125, 175, 250, 350, 500, 700, 1000, 1400, 2000, 2800, 4000, 5600, 8000, 11200, 16000];
-export const EQ_LABELS = ['31', '63', '87', '125', '175', '250', '350', '500', '700', '1K', '1.4K', '2K', '2.8K', '4K', '5.6K', '8K', '11K', '16K'];
+export const EQ_HZ = [31, 43, 63, 87, 125, 175, 250, 350, 500, 700, 1000, 1400, 2000, 2800, 4000, 5600, 8000, 11200, 16000, 22000];
+export const EQ_LABELS = ['31', '43', '63', '87', '125', '175', '250', '350', '500', '700', '1K', '1.4K', '2K', '2.8K', '4K', '5.6K', '8K', '11K', '16K', '22K'];
 export const EQ_BANDS = EQ_HZ.length;
 export const EQ_LIMIT = 15;
 
-/** 舊版 10 段的中心頻率，用來把舊工作階段與舊預設換算成 18 段。 */
+/** 段可用條件，與 eq.rs 的 USABLE_RATIO／band_usable 相同：中心頻率嚴格小於 0.48 × 實際 EQ 取樣率。 */
+export const EQ_USABLE_RATIO = 0.48;
+/** 預覽曲線的頻率軸上限，與 eq.rs 的 PREVIEW_MAX_HZ 相同。 */
+export const EQ_AXIS_MAX_HZ = 24000;
+/** 預覽命令接受的取樣率範圍，與 eq.rs 的 PREVIEW_MIN_RATE_HZ／PREVIEW_MAX_RATE_HZ 相同。 */
+export const EQ_RATE_MIN_HZ = 8000;
+export const EQ_RATE_MAX_HZ = 384000;
+/** 快照沒有 EQ 取樣率（尚未播放）時，只用於畫面顯示的取樣率（本地路徑的預設率）；絕不送進 DSP。 */
+export const EQ_DISPLAY_FALLBACK_HZ = 48000;
+
+/** 舊版 10 段的中心頻率，用來把舊工作階段與舊預設換算成 20 段。 */
 const OLD_HZ = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+/** 舊版 18 段的中心頻率。新表中與其相同的頻點直接取值，不經內插。 */
+const OLD18_HZ = [31, 63, 87, 125, 175, 250, 350, 500, 700, 1000, 1400, 2000, 2800, 4000, 5600, 8000, 11200, 16000];
+
+/** 該中心頻率在此 EQ 取樣率下是否可用（與後端 band_usable 同一規則）。 */
+export function bandUsable(hz: number, sampleRate: number): boolean {
+  return hz < sampleRate * EQ_USABLE_RATIO;
+}
+
+/** 各段在此取樣率下的可用遮罩。只用於畫面，不改寫任何增益。 */
+export function usableMask(sampleRate: number): boolean[] {
+  return EQ_HZ.map((hz) => bandUsable(hz, sampleRate));
+}
+
+/** 快照的 EQ 取樣率（可能為 null）→ 畫面與預覽用的取樣率。null 或超出範圍時以 48 kHz 顯示。 */
+export function effectiveEqRate(snapshotRate: number | null | undefined): number {
+  return typeof snapshotRate === 'number' && Number.isInteger(snapshotRate)
+    && snapshotRate >= EQ_RATE_MIN_HZ && snapshotRate <= EQ_RATE_MAX_HZ
+    ? snapshotRate : EQ_DISPLAY_FALLBACK_HZ;
+}
+
+/** Hz → 「44.1 kHz」這類顯示文字。 */
+export function formatKhz(hz: number): string {
+  return `${Math.round(hz / 100) / 10} kHz`;
+}
+
+/** 依對數頻率在 (fromHz, values) 之間內插出 toHz 各點；超出兩端取端點值。 */
+function logInterp(fromHz: number[], values: number[], toHz: number[]): number[] {
+  return toHz.map((f) => {
+    if (f <= fromHz[0]) return values[0];
+    if (f >= fromHz[fromHz.length - 1]) return values[values.length - 1];
+    let i = 0;
+    while (fromHz[i + 1] < f) i += 1;
+    const t = Math.log(f / fromHz[i]) / Math.log(fromHz[i + 1] / fromHz[i]);
+    return clampDb(values[i] + (values[i + 1] - values[i]) * t);
+  });
+}
 
 /** 參考播放器 式綁定：播到這個檔案／專輯／曲風時自動套用這個預設。 */
 export type PresetBind = { kind: 'file' | 'album' | 'genre'; value: string };
@@ -30,20 +76,23 @@ export function flatBands(): number[] {
   return Array(EQ_BANDS).fill(0);
 }
 
-/** 18 段直接夾範圍；10 段依對數頻率內插成 18 段；其他長度視為壞資料。 */
+/**
+ * 20 段直接夾範圍；舊 18 段的 18 個頻點原值保留、43 Hz 在 31 與 63 Hz 間依對數頻率內插、
+ * 22 kHz 延續 16 kHz；更舊的 10 段依對數頻率內插成 20 段；其他長度視為壞資料。
+ * 只在記憶體換算，不寫回；停用段（例如 44.1k 下的 22 kHz）的值照樣保留。
+ */
 export function migrateBands(raw: unknown): number[] | null {
   if (!Array.isArray(raw)) return null;
   if (raw.length === EQ_BANDS) return raw.map(clampDb);
+  if (raw.length === OLD18_HZ.length) {
+    const old = raw.map(clampDb);
+    return EQ_HZ.map((f) => {
+      const k = OLD18_HZ.indexOf(f);
+      return k >= 0 ? old[k] : logInterp(OLD18_HZ, old, [f])[0];
+    });
+  }
   if (raw.length !== OLD_HZ.length) return null;
-  const old = raw.map(clampDb);
-  return EQ_HZ.map((f) => {
-    if (f <= OLD_HZ[0]) return old[0];
-    if (f >= OLD_HZ[OLD_HZ.length - 1]) return old[old.length - 1];
-    let i = 0;
-    while (OLD_HZ[i + 1] < f) i += 1;
-    const t = Math.log(f / OLD_HZ[i]) / Math.log(OLD_HZ[i + 1] / OLD_HZ[i]);
-    return clampDb(old[i] + (old[i + 1] - old[i]) * t);
-  });
+  return logInterp(OLD_HZ, raw.map(clampDb), EQ_HZ);
 }
 
 export function parsePresets(raw: string | null | undefined): EqPreset[] {
@@ -70,7 +119,7 @@ export function parsePresets(raw: string | null | undefined): EqPreset[] {
   return out;
 }
 
-/** 種子值是這個播放器自己調的曲線，不是 參考播放器 內建預設。以 10 段寫，載入時換算成 18 段。 */
+/** 種子值是這個播放器自己調的曲線，不是 參考播放器 內建預設。以 10 段寫，載入時換算成 20 段。 */
 const SEED_10: Array<[string, number[]]> = [
   ['平直', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
   ['人聲', [-2, -1, 0, 2, 3, 3, 2, 1, 0, -1]],

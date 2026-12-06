@@ -54,7 +54,7 @@ export function parseSession(raw: string | null | undefined): Session {
   const row = value as Record<string, unknown>;
   const volume = typeof row.volume === 'number' && Number.isFinite(row.volume) ? clamp(row.volume, 0, 1) : base.volume;
   const mode = MODES.includes(row.mode as PlayMode) ? (row.mode as PlayMode) : base.mode;
-  // 舊版存 10 段，換算成 18 段，不要把使用者的曲線歸零。
+  // 舊版存 10 段或 18 段，換算成 20 段，不要把使用者的曲線歸零。
   const eq = migrateBands(row.eq) ?? flatBands();
   const preamp = typeof row.preamp === 'number' && Number.isFinite(row.preamp)
     ? clampDb(clamp(row.preamp, -EQ_LIMIT, EQ_LIMIT)) : 0;

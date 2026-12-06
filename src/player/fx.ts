@@ -148,25 +148,25 @@ export function parseAuto(raw: string | null | undefined): AutoEq {
 
 export type Scene = { id: string; name: string; why: string; bands: number[]; preamp: number; fx: Partial<Fx> };
 
-/** 情境用 10 段寫，與舊資料同一套換算成 18 段。 */
-const b18 = (ten: number[]) => migrateBands(ten) ?? flatBands();
+/** 情境用 10 段寫，與舊資料同一套換算成 20 段。 */
+const b20 = (ten: number[]) => migrateBands(ten) ?? flatBands();
 
 export const SCENES: Scene[] = [
   {
     id: 'night', name: '夜間小音量',
     why: '音量小時耳朵對低頻和高頻比較不敏感，補回兩端，人聲不變。前級降 3 dB 避免削波。',
-    bands: b18([5, 4, 1, 0, -1, -1, 0, 2, 4, 5]), preamp: -3, fx: {},
+    bands: b20([5, 4, 1, 0, -1, -1, 0, 2, 4, 5]), preamp: -3, fx: {},
   },
   {
     id: 'headphone', name: '耳機長時間聆聽',
     why: '稍降 2.8k–5.6k 容易刺耳的區段，加一點點小房間殘響，減少「聲音在腦袋裡」的悶感。',
-    bands: b18([1, 1, 0, 0, 0, 0, -1, -2, -1, 0]), preamp: 0,
+    bands: b20([1, 1, 0, 0, 0, 0, -1, -2, -1, 0]), preamp: 0,
     fx: { reverbOn: true, reverbRoom: 0.3, reverbDamp: 0.6, reverbMix: 0.12 },
   },
   {
     id: 'concert', name: '演唱會現場',
     why: '中頻往前、加大廳殘響，模擬在場館裡聽。',
-    bands: b18([-2, 0, 2, 3, 3, 3, 2, 1, 1, 1]), preamp: -3,
+    bands: b20([-2, 0, 2, 3, 3, 3, 2, 1, 1, 1]), preamp: -3,
     fx: { reverbOn: true, reverbRoom: 0.85, reverbDamp: 0.3, reverbMix: 0.35 },
   },
   {
@@ -178,19 +178,19 @@ export const SCENES: Scene[] = [
   {
     id: 'speech', name: '人聲清晰（Podcast／有聲書）',
     why: '收掉 125Hz 以下的轟聲，把 1k–4k 的咬字區往前推，稍微加高音增強。',
-    bands: b18([-6, -4, -2, 0, 1, 3, 4, 3, 1, 0]), preamp: -2,
+    bands: b20([-6, -4, -2, 0, 1, 3, 4, 3, 1, 0]), preamp: -2,
     fx: { enhancerOn: true, enhancer: 0.2 },
   },
   {
     id: 'party', name: '重低音派對',
-    why: '18 段的低頻加上 80Hz 低音增強。前級降 6 dB，否則鼓點會削波。',
-    bands: b18([6, 5, 3, 1, 0, 0, 0, 1, 2, 2]), preamp: -6,
+    why: '20 段的低頻加上 80Hz 低音增強。前級降 6 dB，否則鼓點會削波。',
+    bands: b20([6, 5, 3, 1, 0, 0, 0, 1, 2, 2]), preamp: -6,
     fx: { bassOn: true, bassDb: 6, bassHz: 80 },
   },
   {
     id: 'vintage', name: '老錄音修飾',
     why: '切掉 63Hz 以下的嗡聲與唱盤轟聲，用高音增強補回被壓縮掉的空氣感。',
-    bands: b18([-8, -4, 0, 0, 0, 0, 1, 1, 1, 0]), preamp: 0,
+    bands: b20([-8, -4, 0, 0, 0, 0, 1, 1, 1, 0]), preamp: 0,
     fx: { enhancerOn: true, enhancer: 0.45 },
   },
   {

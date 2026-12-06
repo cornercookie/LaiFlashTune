@@ -188,6 +188,8 @@ export interface EngineSnapshot {
   crossfadeMs: number;
   appliedGain: number;
   bandHz: number[];
+  /** 實際執行等化器的取樣率；無播放路徑時為 null。停用段判定與預覽曲線都用這個值。 */
+  eqSampleRateHz: number | null;
   mode: PlayMode;
   playSeq: number;
   nowToken: number;

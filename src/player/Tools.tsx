@@ -1,5 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { EQ_HZ, EQ_LABELS, EQ_LIMIT, clampDb, type EqPreset, type PresetBind } from './eq.ts';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  EQ_AXIS_MAX_HZ, EQ_HZ, EQ_LABELS, EQ_LIMIT, EQ_USABLE_RATIO, clampDb, effectiveEqRate, formatKhz, usableMask,
+  type EqPreset, type PresetBind,
+} from './eq.ts';
 import { FX_DEFAULT, SCENES, fxActive, sceneFx, suggestForGenre, type AutoEq, type Fx, type Scene } from './fx.ts';
 import type { Song, TagEdit } from '../types';
 import {
@@ -54,7 +57,7 @@ const pctFmt = (v: number) => `${Math.round(v * 100)}%`;
 const xFmt = (v: number) => `${v.toFixed(2)}×`;
 
 export function EqPanel({
-  bands, preamp, enabled, normalize, crossfade, gain, fx, isRadio,
+  bands, preamp, enabled, normalize, crossfade, gain, eqSampleRateHz, fx, isRadio,
   presets, selectedPreset, presetDraft, song, auto, autoNote,
   onBands, onPreamp, onEnabled, onNormalize, onCrossfade, onFx, onScene, onAuto,
   onApplyPreset, onSavePreset, onDeletePreset, onPresetNameChange, onClose,
@@ -81,6 +84,8 @@ export function EqPanel({
   normalize: boolean;
   crossfade: number;
   gain: number;
+  /** 後端快照的實際 EQ 取樣率；null 表示尚無播放路徑。 */
+  eqSampleRateHz: number | null;
   fx: Fx;
   isRadio: boolean;
   presets: EqPreset[];
@@ -138,21 +143,33 @@ export function EqPanel({
   onSilenceRemovalChange: (v: boolean) => void;
 }) {
   const [tab, setTab] = useState<PanelTab>('eq');
-  const [curve, setCurve] = useState<Array<[number, number]>>([]);
+  // 曲線點連同請求時的 EQ 取樣率一起存；只在與目前有效率相符時才畫，避免換率後短暫畫出舊率曲線。
+  const [curveData, setCurveData] = useState<{ rate: number; pts: Array<[number, number]> } | null>(null);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const [bindKind, setBindKind] = useState<'' | PresetBind['kind']>('');
   const drag = useRef<{ dx: number; dy: number } | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
 
-  // 曲線由後端用音訊執行緒同一套濾波器設計算出，畫的就是聽到的。
+  // 停用段判定與預覽共用同一個取樣率：後端快照的實際 EQ 取樣率；尚未播放時只為顯示以 48 kHz 代入。
+  const effectiveRate = effectiveEqRate(eqSampleRateHz);
+  const rateKnown = eqSampleRateHz !== null && effectiveRate === eqSampleRateHz;
+  const usable = useMemo(() => usableMask(effectiveRate), [effectiveRate]);
+  const usableTopHz = effectiveRate * EQ_USABLE_RATIO;
+
+  // 曲線由後端用音訊執行緒同一套濾波器設計與同一個取樣率算出，畫的就是聽到的。
   useEffect(() => {
     if (tab !== 'eq') return;
     let alive = true;
+    const rate = effectiveRate;
     const id = window.requestAnimationFrame(() => {
-      eqResponse(bands, preamp, enabled).then((pts) => { if (alive) setCurve(pts); }).catch(() => { if (alive) setCurve([]); });
+      eqResponse(bands, preamp, enabled, rate)
+        .then((pts) => { if (alive) setCurveData({ rate, pts }); })
+        .catch(() => { if (alive) setCurveData({ rate, pts: [] }); });
     });
     return () => { alive = false; window.cancelAnimationFrame(id); };
-  }, [bands, preamp, enabled, tab]);
+  }, [bands, preamp, enabled, tab, effectiveRate]);
+  // 率不相符（換率後新曲線尚未回來）時視同無曲線：path 與峰值都不使用舊率的點。
+  const curve = curveData && curveData.rate === effectiveRate ? curveData.pts : [];
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -161,6 +178,8 @@ export function EqPanel({
   }, [onClose]);
 
   const set = (i: number, v: number) => {
+    // 停用段不接受單段調整（縱深防禦；推桿本身已 disabled）。整條套用與歸零不經過這裡。
+    if (!usable[i]) return;
     const next = bands.slice();
     next[i] = clampDb(v);
     onBands(next);
@@ -171,7 +190,7 @@ export function EqPanel({
   const W = 1000;
   const H = 120;
   const RANGE = 20;
-  const xOf = (f: number) => (Math.log(f / 20) / Math.log(20000 / 20)) * W;
+  const xOf = (f: number) => (Math.log(f / 20) / Math.log(EQ_AXIS_MAX_HZ / 20)) * W;
   const yOf = (db: number) => H / 2 - (Math.max(-RANGE, Math.min(RANGE, db)) / RANGE) * (H / 2 - 4);
   const path = curve.map(([f, db], i) => `${i ? 'L' : 'M'}${xOf(f).toFixed(1)},${yOf(db).toFixed(1)}`).join(' ');
   const peak = curve.reduce((m, [, db]) => Math.max(m, db), -Infinity);
@@ -238,7 +257,10 @@ export function EqPanel({
               <input type="checkbox" checked={enabled} onChange={(e) => onEnabled(e.target.checked)} className="accent-[#e23b2f]" />
               等化器{enabled ? '已啟用' : '已關閉'}
             </label>
-            <span className="text-[11px] text-[#8a847a]">18 段 · ±15 dB · 本地檔與電台皆套用 · 雙擊推桿歸零</span>
+            <span className="text-[11px] text-[#8a847a]">20 段 · ±15 dB · 本地檔與電台皆套用 · 雙擊推桿歸零</span>
+            <span className="text-[11px] text-[#8a847a]" title="停用段判定與曲線所用的等化器實際取樣率">
+              {rateKnown ? `等化器取樣率 ${formatKhz(effectiveRate)}` : `尚未播放，以 ${formatKhz(effectiveRate)} 顯示`}
+            </span>
             <button type="button" className="round w-auto px-3 text-xs ml-auto" onClick={() => { onBands(Array(bands.length).fill(0)); onPreamp(0); }}>歸零</button>
           </div>
           <div className={`px-4 pt-2 ${enabled ? '' : 'opacity-50'}`}>
@@ -246,15 +268,19 @@ export function EqPanel({
               {[-15, 0, 15].map((db) => (
                 <line key={db} x1={0} x2={W} y1={yOf(db)} y2={yOf(db)} stroke={db === 0 ? '#3a3631' : '#221f1c'} strokeWidth={1} vectorEffect="non-scaling-stroke" />
               ))}
-              {EQ_HZ.map((f) => (
-                <line key={f} x1={xOf(f)} x2={xOf(f)} y1={0} y2={H} stroke="#1c1a17" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+              {EQ_HZ.map((f, i) => (
+                <line
+                  key={f} x1={xOf(f)} x2={xOf(f)} y1={0} y2={H}
+                  stroke={usable[i] ? '#1c1a17' : '#3a3631'} strokeWidth={1}
+                  strokeDasharray={usable[i] ? undefined : '3 3'} vectorEffect="non-scaling-stroke"
+                />
               ))}
               {path && <path d={path} fill="none" stroke="#e23b2f" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>
             <div className="flex justify-between text-[10px] text-[#8a847a] mt-1">
               <span>20 Hz</span>
               <span>{curve.length ? `最高 ${fmt(Math.round(peak * 10) / 10)} dB${peak > 0.5 ? '，過高會削波，可降前級' : ''}` : '曲線不可用'}</span>
-              <span>20 kHz</span>
+              <span>24 kHz</span>
             </div>
           </div>
 
@@ -274,20 +300,27 @@ export function EqPanel({
               <span>+15</span><span>0</span><span>−15</span>
             </div>
             <div className="grid flex-1 min-w-0" style={{ gridTemplateColumns: `repeat(${EQ_LABELS.length}, minmax(0, 1fr))` }}>
-              {EQ_LABELS.map((label, i) => (
-                <div key={label} className="flex flex-col items-center gap-1 min-w-0">
-                  <span className="num text-[10px] text-[#e23b2f] h-4">{fmt(bands[i] ?? 0)}</span>
-                  <input
-                    aria-label={`${label} Hz`} title={`${label} Hz（雙擊歸零）`}
-                    type="range" min={-EQ_LIMIT} max={EQ_LIMIT} step={0.5}
-                    value={bands[i] ?? 0}
-                    onChange={(e) => set(i, Number(e.target.value))}
-                    onDoubleClick={() => set(i, 0)}
-                    className={vslider}
-                  />
-                  <span className="text-[10px] text-[#8a847a] whitespace-nowrap">{label}</span>
-                </div>
-              ))}
+              {EQ_LABELS.map((label, i) => {
+                // 停用段：保留已存值（dimmed 顯示，不顯示成 0），推桿 disabled 不接受拖曳、鍵盤、雙擊。
+                const off = !usable[i];
+                const offTitle = `${formatKhz(EQ_HZ[i])}：此取樣率不適用（目前 ${formatKhz(effectiveRate)}，上限 ${formatKhz(usableTopHz)}）`;
+                return (
+                  <div key={label} className="flex flex-col items-center gap-1 min-w-0" title={off ? offTitle : undefined}>
+                    <span className={`num text-[10px] h-4 ${off ? 'text-[#5d5850]' : 'text-[#e23b2f]'}`}>{fmt(bands[i] ?? 0)}</span>
+                    <input
+                      aria-label={`${label} Hz`} title={off ? offTitle : `${label} Hz（雙擊歸零）`}
+                      type="range" min={-EQ_LIMIT} max={EQ_LIMIT} step={0.5}
+                      value={bands[i] ?? 0}
+                      disabled={off} aria-disabled={off}
+                      onChange={(e) => set(i, Number(e.target.value))}
+                      onDoubleClick={() => set(i, 0)}
+                      className={`${vslider} ${off ? 'opacity-30 cursor-not-allowed' : ''}`}
+                    />
+                    <span className={`text-[10px] whitespace-nowrap ${off ? 'text-[#5d5850]' : 'text-[#8a847a]'}`}>{label}</span>
+                    {off && <span className="text-[8px] leading-tight text-[#8a847a] text-center break-all">此取樣率不適用</span>}
+                  </div>
+                );
+              })}
             </div>
           </div>
 

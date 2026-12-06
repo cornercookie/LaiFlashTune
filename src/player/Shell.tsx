@@ -153,6 +153,9 @@ export default function Shell() {
   const [normalize, setNormalize] = useState(false);
     const [crossfade, setCrossfade] = useState(0);
     const [gain, setGain] = useState(1);
+    // 後端快照的實際 EQ 取樣率（null＝無播放路徑）；只在值改變時更新，避免每 250 ms 重繪。
+    const [eqSampleRateHz, setEqSampleRateHz] = useState<number | null>(null);
+    const eqSampleRateRef = useRef<number | null>(null);
     const [rgMode, setRgMode] = useState<'off' | 'track' | 'album' | 'auto'>('auto');
     const [volumeNormMode, setVolumeNormMode] = useState<'replaygain' | 'peak' | 'off'>('replaygain');
     const [rgPreampHas, setRgPreampHas] = useState(0);
@@ -431,7 +434,7 @@ export default function Shell() {
           if (lyricsFlag === '0') setLyricsOpen(false);
         } catch { /* 沒有存過頁籤就維持全部歌曲 */ }
         try {
-          // 舊版 10 段預設換算成 18 段保留；種子只補沒有同名的，使用者覆寫或刪掉的不動。
+          // 舊版 10 段／18 段預設換算成 20 段保留；種子只補沒有同名的，使用者覆寫或刪掉的不動。
           const raw = await getConfig('eq_presets');
           const seeded = await getConfig('eq_presets_seed').catch(() => null);
           const parsed = parsePresets(raw);
@@ -885,6 +888,11 @@ export default function Shell() {
               }
               setPlaying(s.isPlaying);
               setGain(s.appliedGain);
+              const nextEqRate = s.eqSampleRateHz ?? null;
+              if (nextEqRate !== eqSampleRateRef.current) {
+                eqSampleRateRef.current = nextEqRate;
+                setEqSampleRateHz(nextEqRate);
+              }
               // ReplayGain 狀態同步
               if (s.appliedReplaygainDb !== undefined) setAppliedRgDb(s.appliedReplaygainDb);
               if (s.appliedPreampDb !== undefined) setAppliedPreampDb(s.appliedPreampDb);
@@ -1910,6 +1918,7 @@ export default function Shell() {
       {eqOpen && !mini && (
               <EqPanel
                 bands={eq} preamp={preamp} enabled={eqEnabled} normalize={normalize} crossfade={crossfade} gain={gain}
+                eqSampleRateHz={eqSampleRateHz}
                 presets={eqPresets} selectedPreset={selectedPreset} presetDraft={presetDraft}
                 onBands={changeBands} onPreamp={changePreamp} onEnabled={changeEqEnabled}
                 onNormalize={changeNormalize} onCrossfade={changeCrossfade}

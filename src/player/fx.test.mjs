@@ -28,9 +28,9 @@ assert.equal(suggestForGenre('Polka'), null);
 // 自動套用順序：檔案 > 專輯 > 曲風綁定 > 內建建議 > 回退。
 const presets = [
   ...seedPresets(),
-  { name: '這首', bands: Array(18).fill(1), bind: { kind: 'file', value: 'C:/m/a.flac' } },
-  { name: '這張', bands: Array(18).fill(2), bind: { kind: 'album', value: 'Blue' } },
-  { name: '我的搖滾', bands: Array(18).fill(3), bind: { kind: 'genre', value: 'rock' } },
+  { name: '這首', bands: Array(20).fill(1), bind: { kind: 'file', value: 'C:/m/a.flac' } },
+  { name: '這張', bands: Array(20).fill(2), bind: { kind: 'album', value: 'Blue' } },
+  { name: '我的搖滾', bands: Array(20).fill(3), bind: { kind: 'genre', value: 'rock' } },
 ];
 const on = { enabled: true, fallback: '平直' };
 assert.equal(pickAutoPreset({ path: 'c:/M/A.flac', album: 'Blue', genre: 'Rock' }, presets, on).preset.name, '這首');
@@ -47,11 +47,16 @@ assert.deepEqual(parseAuto('garbage'), { enabled: false, fallback: '' });
 const saved = parsePresets(JSON.stringify(presets));
 assert.deepEqual(saved.find((p) => p.name === '這張').bind, { kind: 'album', value: 'Blue' });
 
-// 情境：每個都是 18 段，音效從預設值開始覆寫（不殘留上一個情境的殘響）。
+// 情境：每個都是 20 段，音效從預設值開始覆寫（不殘留上一個情境的殘響）。
 for (const s of SCENES) {
-  assert.equal(s.bands.length, 18, s.name);
+  assert.equal(s.bands.length, 20, s.name);
   assert.ok(s.why.length > 10, s.name);
 }
+for (const id of ['karaoke', 'practice', 'reset']) {
+  assert.deepEqual(SCENES.find((s) => s.id === id).bands, Array(20).fill(0), id);
+}
+// 預設經存讀後仍為 20 段。
+assert.ok(saved.every((p) => p.bands.length === 20));
 assert.equal(sceneFx(SCENES.find((s) => s.id === 'practice')).tempo, 0.8);
 assert.equal(sceneFx(SCENES.find((s) => s.id === 'practice')).reverbOn, false);
 assert.deepEqual(sceneFx(SCENES.find((s) => s.id === 'reset')), FX_DEFAULT);

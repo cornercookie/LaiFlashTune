@@ -600,7 +600,7 @@ impl RateStage {
 
 pub(crate) const BLOCK: usize = 1024;
 
-/// 解碼後的音訊經過：速度/節奏/音高 → 正規化 + 前級 + 18 段等化器 → 響度補償 → 音效 → 限幅。
+/// 解碼後的音訊經過：速度/節奏/音高 → 正規化 + 前級 + 20 段等化器 → 響度補償 → 音效 → 限幅。
 pub struct DspSource<S: Iterator<Item = f32>> {
     inner: S,
     channels: u16,
@@ -673,6 +673,11 @@ impl<S: Iterator<Item = f32>> DspSource<S> {
 
     pub fn ended(&self) -> bool {
         self.ended && self.pos >= self.out.len()
+    }
+
+    /// 此音源自帶等化器實際執行的取樣率（電台快照發布 `eq_sample_rate_hz` 用）。
+    pub(crate) fn eq_sample_rate(&self) -> u32 {
+        self.eq.sample_rate()
     }
 
     fn refresh(&mut self) {

@@ -119,10 +119,12 @@ erDiagram
 
 ## `app_config` 的 key
 
+本節於 2026-12-06 更新 #10 的等化器向量格式、舊資料遷移與回存時機。
+
 | key | 值 | 寫入時機 |
 |---|---|---|
-| `session` | JSON：volume、muted、mode、eq（18 段）、eqEnabled、fx、preamp、normalize、crossfade、songId、positionMs、queueIds | 暫停、切歌、關閉時；位置最多每 5 秒寫一次。不在 250ms 輪詢時寫 |
-| `eq_presets` | JSON 陣列 `{ name, bands(18), preamp?, bind? }` | 儲存或刪除預設時 |
+| `session` | JSON：volume、muted、mode、eq（20 段）、eqEnabled、fx、preamp、normalize、crossfade、songId、positionMs、queueIds | 暫停、切歌、關閉時；位置最多每 5 秒寫一次。不在 250ms 輪詢時寫 |
+| `eq_presets` | JSON 陣列，每筆含名稱 `name`、20 段增益 `bands`、選填前級 `preamp` 與綁定 `bind` | 儲存、刪除或載入成功後確認需遷移或合併種子時 |
 | `eq_presets_seed` | 種子版本（目前是 `"2"`） | 補種子時 |
 | `eq_auto` | `{ enabled, fallback }` | 切換自動套用時 |
 | `playlist_tabs` | 開著的歌單頁籤 id | 開、關頁籤時 |
@@ -131,4 +133,6 @@ erDiagram
 | `audio_output` | `{"version":1,"mode":"wasapi_shared","deviceRef":null}`，最多 4096 位元組 | `db::load_audio_output_pref`／`save_audio_output_pref` 專用，切換接受後更新。`AppConfig` 不含此值，通用指令拒絕保留鍵及前後空白變體 |
 | `loudness_compensation` | `"true"` 或 `"false"`（預設 `"false"`） | `player_set_loudness_compensation` command 呼叫時，由 `save_config_kv` 寫入 |
 
-舊資料的相容處理：`session.eq` 與預設如果是 10 段，依對數頻率換算成 18 段（`eq.ts` 的 `migrateBands`）。**新增的兩 key 載入時缺欄回退 Default：`volume_curve = "log"`、`loudness_compensation = false`**（見 `db.rs:load_config` 以 `AppConfig::default()` 開場、缺欄保留預設）。
+`session.eq` 與預設由 `eq.ts` 的 `migrateBands` 在讀取時換算成 20 段。10 段依對數頻率內插。18 段保留原中心點增益，43 Hz 依 31 與 63 Hz 內插，22 kHz 沿用 16 kHz。寫回 20 段後，本任務前的 18 段版本無法解讀該向量。
+
+設定缺欄時，`db.rs` 的 `load_config` 沿用 `AppConfig::default()` 的 `volume_curve = "log"` 與 `loudness_compensation = false`。
