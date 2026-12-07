@@ -36,6 +36,14 @@ pub enum StreamRead {
     Failed(StreamFailure),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FrameRead {
+    Frame([f32; FRAME_SIZE]),
+    Pending,
+    End,
+    Failed(StreamFailure),
+}
+
 /// Events sent from the producer to the consumer.
 #[derive(Debug, Clone, Copy)]
 pub enum StreamEvent {
@@ -211,6 +219,140 @@ impl PreparedStream {
         self.terminal = Some(failure);
         self.signal_cancel();
         failure
+    }
+
+    pub(crate) fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub(crate) fn has_partial_sample(&self) -> bool {
+        let ch = usize::from(self.channels);
+        self.current_idx > 0 && self.current_idx < ch
+    }
+
+    /// 窺看第一幀：把事件讀入 `current_frame` 但不推進游標，留在槽內也不會遺失。
+    pub(crate) fn peek_first_frame(&mut self) -> FrameRead {
+        if let Some(terminal) = self.terminal {
+            return match terminal {
+                StreamRead::End => FrameRead::End,
+                StreamRead::Failed(reason) => FrameRead::Failed(reason),
+                _ => FrameRead::Pending,
+            };
+        }
+        let ch = usize::from(self.channels);
+        if ch == 0 || ch > FRAME_SIZE {
+            self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        if self.current_idx == 0 {
+            if self.current_frame[..ch].iter().all(|s| s.is_finite()) {
+                return FrameRead::Frame(self.current_frame);
+            }
+            self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        if self.current_idx < ch {
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        match self.rx.try_recv() {
+            Ok(StreamEvent::Frame(frame)) => {
+                if frame[..ch].iter().all(|s| s.is_finite()) {
+                    self.current_frame = frame;
+                    self.current_idx = 0;
+                    FrameRead::Frame(frame)
+                } else {
+                    self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+                    FrameRead::Failed(StreamFailure::Decode)
+                }
+            }
+            Ok(StreamEvent::End) => {
+                self.terminal = Some(StreamRead::End);
+                FrameRead::End
+            }
+            Ok(StreamEvent::Failed(reason)) => {
+                self.terminal = Some(StreamRead::Failed(reason));
+                FrameRead::Failed(reason)
+            }
+            Err(TryRecvError::Empty) => FrameRead::Pending,
+            Err(TryRecvError::Disconnected) => {
+                self.terminal = Some(StreamRead::Failed(StreamFailure::Disconnected));
+                FrameRead::Failed(StreamFailure::Disconnected)
+            }
+        }
+    }
+
+    /// 以完整原生幀輪詢串流，沿用 10 秒 Stall 判定；Failed 記於來源上，之後一直回 Failed。
+    pub(crate) fn poll_playing_frame(
+        &mut self,
+        playback_epoch: u64,
+        clock: impl FnOnce() -> Instant,
+    ) -> FrameRead {
+        if let Some(terminal) = self.terminal {
+            return match terminal {
+                StreamRead::End => FrameRead::End,
+                StreamRead::Failed(reason) => FrameRead::Failed(reason),
+                _ => FrameRead::Pending,
+            };
+        }
+        let ch = usize::from(self.channels);
+        if ch == 0 || ch > FRAME_SIZE {
+            self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        if self.current_idx == 0 {
+            self.current_idx = ch;
+            self.pending_since = None;
+            if self.current_frame[..ch].iter().all(|s| s.is_finite()) {
+                return FrameRead::Frame(self.current_frame);
+            }
+            self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        if self.current_idx < ch {
+            self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        match self.rx.try_recv() {
+            Ok(StreamEvent::Frame(frame)) => {
+                self.pending_since = None;
+                if frame[..ch].iter().all(|s| s.is_finite()) {
+                    FrameRead::Frame(frame)
+                } else {
+                    self.terminal = Some(StreamRead::Failed(StreamFailure::Decode));
+                    FrameRead::Failed(StreamFailure::Decode)
+                }
+            }
+            Ok(StreamEvent::End) => {
+                self.pending_since = None;
+                self.terminal = Some(StreamRead::End);
+                FrameRead::End
+            }
+            Ok(StreamEvent::Failed(reason)) => {
+                self.pending_since = None;
+                self.terminal = Some(StreamRead::Failed(reason));
+                FrameRead::Failed(reason)
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pending_since = None;
+                self.terminal = Some(StreamRead::Failed(StreamFailure::Disconnected));
+                FrameRead::Failed(StreamFailure::Disconnected)
+            }
+            Err(TryRecvError::Empty) => {
+                let now = clock();
+                let (_, start) = self
+                    .pending_since
+                    .filter(|(epoch, _)| *epoch == playback_epoch)
+                    .unwrap_or((playback_epoch, now));
+                self.pending_since = Some((playback_epoch, start));
+                if now.saturating_duration_since(start) < PLAYING_STALL_LIMIT {
+                    return FrameRead::Pending;
+                }
+                let failure = StreamRead::Failed(StreamFailure::Stall);
+                self.terminal = Some(failure);
+                self.signal_cancel();
+                FrameRead::Failed(StreamFailure::Stall)
+            }
+        }
     }
 
     /// Polls for the next sample. Returns a stable terminal result if available.

@@ -298,6 +298,150 @@ pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// 回傳增益決策的結構體，包含增益目標與 RG 診斷資訊。
+/// 此函數從 EqProcessor 邏輯抽出，供 EQ 既有路徑與交叉淡化共用。
+/// 保留原有 Replaygain 模式、標籤、peak 邏輯和診斷字串，勿用猜測的預設實作。
+#[derive(Clone, Debug)]
+pub struct GainDecision {
+    /// 經過正規化後的增益目標（線性值），有限則回傳，否則 1.0
+    pub gain_target: f32,
+    /// 是否有效 ReplayGain（有標籤時 true，無標籤/Off 時 false）
+    pub has_rg: bool,
+    /// ReplayGain 前級增益（dB），永遠有限
+    pub rg_preamp_db: f32,
+    /// 實際應用的有效增益（dB），含峰值夾擊後的結果；無 RG 時 None
+    pub effective_gain_db: Option<f32>,
+    /// RG 來源標籤："RG_Track"、"RG_Album"、"RG_None"、"Peak" 等
+    pub rg_source: String,
+}
+
+/// 計算增益目標的純函式：從 EqProcessor 的邏輯抽出，供 EQ 既有路徑與交叉淡化共用。
+/// 參數對應 EqParams 的相關欄位與當前軌的 RG/正規化資訊。
+/// 回傳包含增益目標與 RG 診斷資訊的結構體；輸入非有限時 gain_target 回傳 1.0。
+/// 保留原有 Replaygain 模式、標籤、peak 邏輯和診斷字串，勿用猜測的預設實作。
+pub fn compute_gain_decision(
+    volume_norm_mode: crate::models::VolumeNormalization,
+    rg_mode: crate::models::ReplayGainMode,
+    rg_preamp_has: f32,
+    rg_preamp_none: f32,
+    preamp_db: f32,
+    enabled: bool,
+    norm_gain: f32,
+    rg_track_gain_db: Option<f32>,
+    rg_track_peak: Option<f32>,
+    rg_album_gain_db: Option<f32>,
+    rg_album_peak: Option<f32>,
+    has_rg_track: bool,
+    has_rg_album: bool,
+    is_album_playback_context: bool,
+) -> GainDecision {
+    // 先驗證所有輸入有限
+    let preamp_lin = if enabled && preamp_db.is_finite() {
+        db_to_linear(preamp_db.clamp(-GAIN_LIMIT_DB, GAIN_LIMIT_DB))
+    } else {
+        1.0
+    };
+    let rg_preamp_has = if rg_preamp_has.is_finite() { rg_preamp_has } else { 0.0 };
+    let rg_preamp_none = if rg_preamp_none.is_finite() { rg_preamp_none } else { -6.0 };
+    let norm_gain = if norm_gain.is_finite() && norm_gain > 0.0 { norm_gain } else { 1.0 };
+
+    // 逐一計算各模式的結果，避免變數跨臨界使用
+    let (gain_target, has_rg, rg_preamp_db_out, effective_gain_db, rg_source) = match volume_norm_mode {
+        crate::models::VolumeNormalization::Peak => {
+            (norm_gain * preamp_lin, false, 0.0, None, "Peak".to_string())
+        }
+        crate::models::VolumeNormalization::Off => {
+            (1.0 * preamp_lin, false, 0.0, None, "Off".to_string())
+        }
+        crate::models::VolumeNormalization::Replaygain => {
+            if matches!(rg_mode, crate::models::ReplayGainMode::Off) {
+                (1.0 * preamp_lin, false, 0.0, None, "RG_Off".to_string())
+            } else {
+                // 決定 RG 來源與參數
+                let (rg_gain_db, rg_peak, has_rg_flag, rg_src) = match rg_mode {
+                    crate::models::ReplayGainMode::Track => {
+                        if has_rg_track {
+                            (rg_track_gain_db, rg_track_peak, true, "RG_Track".to_string())
+                        } else {
+                            (None, None, false, "RG_None".to_string())
+                        }
+                    }
+                    crate::models::ReplayGainMode::Album => {
+                        if has_rg_album {
+                            (rg_album_gain_db, rg_album_peak, true, "RG_Album".to_string())
+                        } else if has_rg_track {
+                            (rg_track_gain_db, rg_track_peak, true, "RG_Track_Fallback".to_string())
+                        } else {
+                            (None, None, false, "RG_None".to_string())
+                        }
+                    }
+                    crate::models::ReplayGainMode::Auto => {
+                        let is_album_ctx = is_album_playback_context;
+                        if is_album_ctx && has_rg_album {
+                            (rg_album_gain_db, rg_album_peak, true, "RG_Album".to_string())
+                        } else if has_rg_track {
+                            (rg_track_gain_db, rg_track_peak, true, if is_album_ctx { "RG_Track_Fallback".to_string() } else { "RG_Track".to_string() })
+                        } else {
+                            (None, None, false, "RG_None".to_string())
+                        }
+                    }
+                    _ => (None, None, false, "RG_Off".to_string()),
+                };
+
+                if has_rg_flag {
+                    let gain_with_preamp = rg_gain_db.unwrap_or(0.0) + rg_preamp_has;
+                    let requested = db_to_linear(gain_with_preamp);
+                    let norm_gain_final = if let Some(peak) = rg_peak {
+                        let max_gain = 1.0 / peak.max(0.0001);
+                        requested.min(max_gain)
+                    } else {
+                        requested
+                    };
+                    let effective_db = 20.0 * (norm_gain_final as f64).log10() as f32;
+                    (norm_gain_final * preamp_lin, true, rg_preamp_has, Some(effective_db), rg_src)
+                } else {
+                    // RG_None：無標籤，只套用 rg_preamp_none
+                    let norm_gain_final = db_to_linear(rg_preamp_none);
+                    let effective_db = rg_preamp_none;
+                    (norm_gain_final * preamp_lin, false, rg_preamp_none, Some(effective_db), "RG_None".to_string())
+                }
+            }
+        }
+    };
+
+    GainDecision {
+        gain_target,
+        has_rg,
+        rg_preamp_db: rg_preamp_db_out,
+        effective_gain_db,
+        rg_source,
+    }
+}
+
+/// 計算交叉淡化增益比率 cB = gainB / gainA，用於重疊期間 B 的貢獻縮放。
+/// 兩個增益皆由 compute_gain_target 得出；非有限或除零時回傳 1.0。
+pub fn crossfade_gain_ratio(gain_a: f32, gain_b: f32) -> f32 {
+    if gain_a.is_finite() && gain_b.is_finite() && gain_a != 0.0 {
+        let ratio = gain_b / gain_a;
+        if ratio.is_finite() && ratio <= f32::MAX { ratio } else { 1.0 }
+    } else {
+        1.0
+    }
+}
+
+/// 等功率交叉淡化曲線：gA = cos(πt/2)，gB = sin(πt/2)，t = (k + 0.5) / L
+/// k 為已混幀數（0-based），L 為總重疊幀數（A 時基）。
+/// 回傳 (gA, gB)，兩者皆 > 0。
+pub fn crossfade_curve(k: u64, l: u64) -> (f32, f32) {
+    if l == 0 {
+        return (0.0, 1.0);
+    }
+    let t = ((k as f64 + 0.5) / l as f64).clamp(0.0, 1.0);
+    let g_a = (std::f64::consts::PI * t / 2.0).cos() as f32;
+    let g_b = (std::f64::consts::PI * t / 2.0).sin() as f32;
+    (g_a.max(0.0), g_b.max(0.0))
+}
+
 /// 每個聲道一條濾波鏈，跟著 EqShared 的版本即時換係數。
 pub struct EqProcessor {
     shared: std::sync::Arc<EqShared>,
@@ -325,6 +469,23 @@ pub struct EqProcessor {
     current_rg_preamp_db: f32,
     current_rg_effective_gain_db: Option<f32>,
     current_rg_source: String,
+}
+
+impl EqProcessor {
+    /// 重置濾波器歷史狀態（z1, z2 歸零），參數保留。用於交叉淡化接手時切換到 B 的增益情境。
+    pub fn reset_history(&mut self) {
+        for ch in &mut self.chains {
+            for f in ch {
+                f.z1 = 0.0;
+                f.z2 = 0.0;
+            }
+        }
+    }
+
+    /// 令 gain_now = gain_target，不經平滑。用於交叉淡化接手時拿掉 cB。
+    pub fn retarget_now(&mut self) {
+        self.gain_now = self.gain_target;
+    }
 }
 
 impl EqProcessor {
@@ -396,92 +557,30 @@ impl EqProcessor {
             self.volume_norm_mode = params.volume_norm_mode;
             self.is_album_playback_context = params.is_album_playback_context;
 
-            // 決定 norm_gain 來源與前級
-            match self.volume_norm_mode {
-            crate::models::VolumeNormalization::Peak => {
-                let eq_preamp = if params.enabled { db_to_linear(params.preamp_db) } else { 1.0 };
-                self.gain_target = self.norm_gain * eq_preamp;
-                self.has_rg = false;
-                self.current_rg_preamp_db = 0.0;
-                self.current_rg_effective_gain_db = None;
-                self.current_rg_source = "Peak".to_string();
-            }
-            crate::models::VolumeNormalization::Off => {
-                let eq_preamp = if params.enabled { db_to_linear(params.preamp_db) } else { 1.0 };
-                self.gain_target = 1.0 * eq_preamp;
-                self.has_rg = false;
-                self.current_rg_preamp_db = 0.0;
-                self.current_rg_effective_gain_db = None;
-                self.current_rg_source = "Off".to_string();
-            }
-            crate::models::VolumeNormalization::Replaygain => {
-                if matches!(self.rg_mode, crate::models::ReplayGainMode::Off) {
-                    let eq_preamp = if params.enabled { db_to_linear(params.preamp_db) } else { 1.0 };
-                    self.gain_target = 1.0 * eq_preamp;
-                    self.has_rg = false;
-                    self.current_rg_preamp_db = 0.0;
-                    self.current_rg_effective_gain_db = None;
-                    self.current_rg_source = "RG_Off".to_string();
-                } else {
-                    let (selected_gain_db, selected_peak, rg_source, has_rg) = match self.rg_mode {
-                        crate::models::ReplayGainMode::Track => {
-                            if self.has_rg_track {
-                                (self.rg_track_gain_db, self.rg_track_peak, "RG_Track".to_string(), true)
-                            } else {
-                                (None, None, "RG_None".to_string(), false)
-                            }
-                        }
-                        crate::models::ReplayGainMode::Album => {
-                            if self.has_rg_album {
-                                (self.rg_album_gain_db, self.rg_album_peak, "RG_Album".to_string(), true)
-                            } else if self.has_rg_track {
-                                (self.rg_track_gain_db, self.rg_track_peak, "RG_Track_Fallback".to_string(), true)
-                            } else {
-                                (None, None, "RG_None".to_string(), false)
-                            }
-                        }
-                        crate::models::ReplayGainMode::Auto => {
-                            let is_album_ctx = self.is_album_playback_context;
-                            if is_album_ctx && self.has_rg_album {
-                                (self.rg_album_gain_db, self.rg_album_peak, "RG_Album".to_string(), true)
-                            } else if self.has_rg_track {
-                                let source = if is_album_ctx { "RG_Track_Fallback".to_string() } else { "RG_Track".to_string() };
-                                (self.rg_track_gain_db, self.rg_track_peak, source, true)
-                            } else {
-                                (None, None, "RG_None".to_string(), false)
-                            }
-                        }
-                        crate::models::ReplayGainMode::Off => unreachable!(),
-                    };
+            // 使用共用純函式計算 gain_target 與 RG 診斷資訊
+            let decision = compute_gain_decision(
+                self.volume_norm_mode,
+                self.rg_mode,
+                self.rg_preamp_has,
+                self.rg_preamp_none,
+                params.preamp_db,
+                params.enabled,
+                self.norm_gain,
+                self.rg_track_gain_db,
+                self.rg_track_peak,
+                self.rg_album_gain_db,
+                self.rg_album_peak,
+                self.has_rg_track,
+                self.has_rg_album,
+                self.is_album_playback_context,
+            );
 
-                    let (requested_gain_linear, rg_preamp_db, effective_gain_db) = if has_rg {
-                        let gain_with_preamp = selected_gain_db.unwrap_or(0.0) + self.rg_preamp_has;
-                        let requested = db_to_linear(gain_with_preamp);
-                        let norm_gain_final = if let Some(peak) = selected_peak {
-                            let max_gain = 1.0 / peak.max(0.0001);
-                            requested.min(max_gain)
-                        } else {
-                            requested
-                        };
-                        let effective_db = 20.0 * (norm_gain_final as f64).log10() as f32;
-                        (norm_gain_final, self.rg_preamp_has, Some(effective_db))
-                    } else {
-                        // RG_None：無標籤，只套用 rg_preamp_none
-                        let norm_gain_final = db_to_linear(self.rg_preamp_none);
-                        let effective_db = self.rg_preamp_none;
-                        (norm_gain_final, self.rg_preamp_none, Some(effective_db))
-                    };
-
-                    let eq_preamp = if params.enabled { db_to_linear(params.preamp_db) } else { 1.0 };
-                    self.gain_target = requested_gain_linear * eq_preamp;
-                    self.has_rg = has_rg;
-                    self.current_rg_preamp_db = rg_preamp_db;
-                    self.current_rg_effective_gain_db = effective_gain_db;
-                    self.current_rg_source = rg_source;
-                }
-            }
-        };
-
+            // 更新發布欄位
+            self.gain_target = decision.gain_target;
+            self.has_rg = decision.has_rg;
+            self.current_rg_preamp_db = decision.rg_preamp_db;
+            self.current_rg_effective_gain_db = decision.effective_gain_db;
+            self.current_rg_source = decision.rg_source;
         let chain = if params.enabled { make_chain(&params.bands, self.sample_rate) } else { Vec::new() };
         let reuse = self.enabled == params.enabled && self.chains.first().map(|c| c.len()) == Some(chain.len());
         if reuse {
@@ -913,5 +1012,253 @@ mod tests {
         assert_eq!(p.current_rg_effective_gain_db(), None);
         assert_eq!(p.current_rg_preamp_db(), 0.0);
         assert_eq!(p.volume_norm_mode(), crate::models::VolumeNormalization::Peak);
+    }
+
+    /// compute_gain_decision：重playgain Track 模式，有標籤
+    #[test]
+    fn compute_gain_decision_track_with_tag() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Track,
+            6.0,           // rg_preamp_has
+            -6.0,          // rg_preamp_none
+            -3.0,          // preamp_db
+            true,          // enabled
+            1.0,           // norm_gain
+            Some(-3.0),    // rg_track_gain_db
+            Some(0.8),     // rg_track_peak
+            None,          // rg_album_gain_db
+            None,          // rg_album_peak
+            true,          // has_rg_track
+            false,         // has_rg_album
+            false,         // is_album_playback_context
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(decision.has_rg);
+        assert_eq!(decision.rg_source, "RG_Track");
+    }
+
+    /// compute_gain_decision：重playgain Album 模式，有專輯標籤
+    #[test]
+    fn compute_gain_decision_album_with_tag() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Album,
+            0.0,           // rg_preamp_has
+            -6.0,          // rg_preamp_none
+            -5.0,          // preamp_db
+            true,          // enabled
+            1.0,           // norm_gain
+            None,          // rg_track_gain_db
+            None,          // rg_track_peak
+            Some(-5.0),    // rg_album_gain_db
+            Some(0.6),     // rg_album_peak
+            false,         // has_rg_track
+            true,          // has_rg_album
+            false,         // is_album_playback_context
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(decision.has_rg);
+        assert_eq!(decision.rg_source, "RG_Album");
+    }
+
+    /// compute_gain_decision：重playgain Auto 模式，專輯上下文
+    #[test]
+    fn compute_gain_decision_auto_album_context() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Auto,
+            0.0,           // rg_preamp_has
+            -6.0,          // rg_preamp_none
+            -3.0,          // preamp_db
+            true,          // enabled
+            1.0,           // norm_gain
+            None,          // rg_track_gain_db
+            None,          // rg_track_peak
+            Some(-5.0),    // rg_album_gain_db
+            Some(0.6),     // rg_album_peak
+            false,         // has_rg_track
+            true,          // has_rg_album
+            true,          // is_album_playback_context
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(decision.has_rg);
+        assert_eq!(decision.rg_source, "RG_Album");
+    }
+
+    /// compute_gain_decision：重playgain Auto 模式，曲目上下文
+    #[test]
+    fn compute_gain_decision_auto_track_context() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Auto,
+            0.0,           // rg_preamp_has
+            -6.0,          // rg_preamp_none
+            -3.0,          // preamp_db
+            true,          // enabled
+            1.0,           // norm_gain
+            None,          // rg_track_gain_db
+            None,          // rg_track_peak
+            Some(-5.0),    // rg_album_gain_db
+            Some(0.6),     // rg_album_peak
+            true,          // has_rg_track
+            true,          // has_rg_album
+            false,         // is_album_playback_context
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(decision.has_rg);
+        assert_eq!(decision.rg_source, "RG_Track");
+    }
+
+    /// compute_gain_decision：Peak 正規化模式
+    #[test]
+    fn compute_gain_decision_peak_mode() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Peak,
+            crate::models::ReplayGainMode::Off,
+            0.0,
+            -6.0,
+            0.0,
+            true,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(!decision.has_rg);
+        assert_eq!(decision.rg_source, "Peak");
+    }
+
+    /// compute_gain_decision：Off 正規化模式
+    #[test]
+    fn compute_gain_decision_off_mode() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Off,
+            crate::models::ReplayGainMode::Off,
+            0.0,
+            -6.0,
+            0.0,
+            true,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(!decision.has_rg);
+        assert_eq!(decision.rg_source, "Off");
+    }
+
+    /// compute_gain_decision：無 ReplayGain（RG Off）
+    #[test]
+    fn compute_gain_decision_rg_off() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Off,
+            0.0,
+            -6.0,
+            0.0,
+            true,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(!decision.has_rg);
+        assert_eq!(decision.rg_source, "RG_Off");
+    }
+
+    /// compute_gain_decision：RG_None（無標籤，只套用 rg_preamp_none）
+    #[test]
+    fn compute_gain_decision_rg_none() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Track,
+            0.0,
+            -6.0,          // rg_preamp_none = -6.0 dB
+            0.0,           // preamp_db
+            true,          // enabled
+            1.0,           // norm_gain
+            None,          // rg_track_gain_db
+            None,          // rg_track_peak
+            None,          // rg_album_gain_db
+            None,          // rg_album_peak
+            false,         // has_rg_track
+            false,         // has_rg_album
+            false,         // is_album_playback_context
+        );
+        assert!(decision.gain_target.is_finite());
+        assert!(!decision.has_rg);
+        assert_eq!(decision.rg_source, "RG_None");
+        // 應該只套用 rg_preamp_none (-6 dB)，沒有 RG 來源
+        let expected_gain = db_to_linear(-6.0);
+        assert!((decision.gain_target - expected_gain).abs() < 1e-4, "RG_None gain 應約等於 -6 dB linear，實際 {}", decision.gain_target);
+    }
+
+    /// compute_gain_decision：極端輸入 f32::MAX 應仍回傳有限值
+    #[test]
+    fn compute_gain_decision_extreme_input_max() {
+        let decision = compute_gain_decision(
+            crate::models::VolumeNormalization::Replaygain,
+            crate::models::ReplayGainMode::Track,
+            0.0,
+            -6.0,
+            0.0,           // preamp_db = 0 dB
+            true,          // enabled
+            f32::MAX,      // norm_gain = f32::MAX
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+        );
+        // f32::MAX 應該被濾波處理後產生有限值（雖然可能不等於 1.0）
+        assert!(decision.gain_target.is_finite(), "極端輸入 f32::MAX 應產生有限 gain_target");
+        // gain_target 應該大於 0
+        assert!(decision.gain_target > 0.0, "gain_target 應大於 0");
+    }
+
+    /// compute_gain_decision：驗證各模式 gain_target 皆為有限值
+    #[test]
+    fn compute_gain_decision_all_modes_finite() {
+        // Peak
+        let d = compute_gain_decision(crate::models::VolumeNormalization::Peak, crate::models::ReplayGainMode::Off, 0.0, -6.0, 0.0, true, 1.0, None, None, None, None, false, false, false);
+        assert!(d.gain_target.is_finite() && d.gain_target > 0.0);
+
+        // Off
+        let d = compute_gain_decision(crate::models::VolumeNormalization::Off, crate::models::ReplayGainMode::Off, 0.0, -6.0, 0.0, true, 1.0, None, None, None, None, false, false, false);
+        assert!(d.gain_target.is_finite() && d.gain_target > 0.0);
+
+        // Replaygain Track
+        let d = compute_gain_decision(crate::models::VolumeNormalization::Replaygain, crate::models::ReplayGainMode::Track, 0.0, -6.0, -3.0, true, 1.0, Some(-3.0), Some(0.8), None, None, true, false, false);
+        assert!(d.gain_target.is_finite() && d.gain_target > 0.0);
+
+        // Replaygain Album
+        let d = compute_gain_decision(crate::models::VolumeNormalization::Replaygain, crate::models::ReplayGainMode::Album, 0.0, -6.0, -5.0, true, 1.0, None, None, Some(-5.0), Some(0.6), false, true, false);
+        assert!(d.gain_target.is_finite() && d.gain_target > 0.0);
+
+        // Replaygain Auto (album context)
+        let d = compute_gain_decision(crate::models::VolumeNormalization::Replaygain, crate::models::ReplayGainMode::Auto, 0.0, -6.0, -3.0, true, 1.0, None, None, Some(-5.0), Some(0.6), false, true, true);
+        assert!(d.gain_target.is_finite() && d.gain_target > 0.0);
+
+        // Replaygain Auto (track context)
+        let d = compute_gain_decision(crate::models::VolumeNormalization::Replaygain, crate::models::ReplayGainMode::Auto, 0.0, -6.0, -3.0, true, 1.0, None, None, Some(-5.0), Some(0.6), true, true, false);
+        assert!(d.gain_target.is_finite() && d.gain_target > 0.0);
     }
 }

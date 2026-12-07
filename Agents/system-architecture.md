@@ -63,12 +63,13 @@ flowchart LR
 
 ## 音訊管線
 
-本節於 2026-12-06 更新 #10 的等化器取樣率快照。
+本節於 2026-12-07 更新 #11 的交叉淡化、來源前瞻與裝置接手。
 
 ```mermaid
 flowchart LR
-  F["檔案（短檔/記憶體軌）"] --> TR["TrackResampler<br/>重取樣到 48kHz 立體聲"]
-  S["SymStream 逐封包<br/>（長檔串流軌）"] --> TR
+  F["本機記憶體軌"] --> TC["TrackChain<br/>本機來源與交叉淡化"]
+  TC --> TR["TrackResampler<br/>重取樣到 48kHz 立體聲"]
+  S["PreparedStream<br/>本機串流軌"] --> TC
   R["電台 URL"] --> FF["ffmpeg → PCM 48kHz 立體聲<br/>（電台略過 RateStage）"]
   FF --> DSP
   TR --> DSP
@@ -81,7 +82,8 @@ flowchart LR
   Q --> OUT[WASAPI 共享／獨佔事件串流]
 ```
 
-- 短檔（TrackChain）與長檔（SymStream）走同一條路徑：TrackResampler 重取樣到 48kHz 立體聲，再進入統一的 DSP 鏈。
+- 本機記憶體軌與串流軌共用 `TrackResampler`，輸出 48 kHz 立體聲到 DSP。`TrackChain` 在自然換曲時以 A 的原生取樣率混音，串流 A 以單一有界尾端環保留前瞻。重疊第一幀發布 B 的身分，重疊結束排空 A 的重取樣與 DSP 後，以 B 的原生格式及有效幀位置接手。
+- 淡化換曲沿用已開啟的 WASAPI 獨佔格式、裝置轉換相位與佇列。來源暫缺時，裝置轉換器保留已讀節目幀，等資料可用後續播。分軌前瞻遵守 CUE 終點及當次來源起點。
 - `RateStage`（速度/節奏/音高）於軌載入/切換時建立；電台串流 `allow_rate=false` 略過 RateStage，直接走 EQ → 音效 → 正規化 → 限幅。
 - 命令執行緒轉交命令，生產工作者持有解碼及處理鏈。WASAPI 裝置工作者消費完整幀，透過裝置時計回報呈現水位，不取得播放核心鎖。`EqShared` 參數仍依版本即時套用。
 - 檔案進度以曲內來源位置及呈現水位更新，電台只累計已確認的節目幀。獨佔暫停、停止、播畢或等待下一首時釋放端點。`EngineSnapshot.output` 發布選用及實際路線、格式、狀態與修訂序號。

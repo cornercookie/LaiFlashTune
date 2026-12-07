@@ -184,6 +184,13 @@ impl Bq {
         self.a1 = n.a1;
         self.a2 = n.a2;
     }
+
+    /// 重置濾波器歷史狀態（z1, z2 歸零），係數保留。
+    pub fn reset_history(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
     #[inline]
     pub fn run(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
@@ -321,6 +328,49 @@ impl FxChain {
             reverb: None,
             sr_u: sr.max(1),
         }
+    }
+
+    /// 重置所有濾波器與延遲線的歷史狀態，參數保留。用於交叉淡化接手時切換到 B 的 DSP 狀態。
+    pub fn reset_history(&mut self) {
+        for b in &mut self.bass {
+            b.z1 = 0.0;
+            b.z2 = 0.0;
+        }
+        self.voice_lp.z1 = 0.0;
+        self.voice_lp.z2 = 0.0;
+        for b in &mut self.enh_hp {
+            b.z1 = 0.0;
+            b.z2 = 0.0;
+        }
+        for d in &mut self.chorus {
+            d.buf.fill(0.0);
+            d.idx = 0;
+        }
+        for d in &mut self.flanger {
+            d.buf.fill(0.0);
+            d.idx = 0;
+        }
+        for d in &mut self.echo {
+            d.buf.fill(0.0);
+            d.idx = 0;
+        }
+        if let Some(rv) = &mut self.reverb {
+            for combs in &mut rv.combs {
+                for c in combs {
+                    c.buf.fill(0.0);
+                    c.idx = 0;
+                    c.store = 0.0;
+                }
+            }
+            for aps in &mut rv.allpasses {
+                for ap in aps {
+                    ap.buf.fill(0.0);
+                    ap.idx = 0;
+                }
+            }
+        }
+        self.chorus_phase = 0.0;
+        self.flanger_phase = 0.0;
     }
 
     pub(crate) fn set(&mut self, p: &FxParams) {

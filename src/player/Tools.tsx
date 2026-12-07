@@ -438,7 +438,7 @@ export function EqPanel({
                 className="line min-w-0 w-0 flex-1" style={{ ['--pct' as string]: `${(crossfade / 8000) * 100}%` }}
               />
             </label>
-            <p className="w-full text-xs text-[#8a847a]">交叉淡化需要下一首已預載，只作用於 15 分鐘以內的本地檔。</p>
+            <p className="w-full text-xs text-[#8a847a]">交叉淡化需要下一首已預載，記憶體軌與串流軌都適用；停頓開啟時、同檔相鄰分軌與電台不作用。</p>
           </div>
         </div>
       )}

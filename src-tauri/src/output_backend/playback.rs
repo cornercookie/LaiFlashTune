@@ -12,15 +12,34 @@ const QUEUE_CAPACITY: usize = 4096;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ONE: u64 = 1 << 32;
 
+/// 節目幀讀取結果：48 kHz 雙聲道幀、暫缺、或已耗盡（含尾端排空完成）。
+/// 不實作 Eq，因為 StereoFrame 含 f32。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ProgramRead {
+    Frame(StereoFrame),
+    Pending,
+    Drained,
+}
+
 /// 相位以來源幀為單位，跨裝置時沿用已讀取的樣本和小數部分。
+/// 新增有界 FIFO `read_ahead` 保留「已讀未提交」的來源幀，支援暫缺時不前進已提交狀態。
+/// `read_ahead_head` 為已提交消耗的前綴長度；FIFO 實際可用資料在 `read_ahead[read_ahead_head..]`。
 #[derive(Default)]
 pub(crate) struct FrameConverter {
     current: Option<StereoFrame>,
     ahead: Option<StereoFrame>,
     phase: u64,
+    // 已讀但尚未提交的來源幀，先進先出。
+    // 容量上界由取樣率比決定：48→44.1 kHz 時至多兩個來源幀。
+    read_ahead: VecDeque<StereoFrame>,
+    // 已提交消耗的 FIFO 前綴長度（避免每次 pop_front 導致重新分配）
+    read_ahead_head: usize,
+    // 記錄是否已經從來源收到 Drained（對應 ProgramRead::Drained）
+    source_drained: bool,
 }
 
 impl FrameConverter {
+    /// 原有路徑：輸入 48 kHz 雙聲道，輸出裝置格式。保留既有呼叫者行為。
     pub(crate) fn next(
         &mut self,
         input_rate: u32,
@@ -52,6 +71,170 @@ impl FrameConverter {
         self.phase +=
             (u64::from(input_rate) * ONE + u64::from(output_rate) / 2) / u64::from(output_rate);
         Some(result)
+    }
+
+    /// 新路徑：具型態的節目幀讀取，支援 Pending/Drained、有界 read_ahead、
+    /// 僅在真正產出輸出幀時才提交相位與消耗緩衝。
+    /// source 回傳 ProgramRead，呼叫者在 Pending/Drained 時停止本輪。
+    ///
+    /// 演算法遵循既有 `next` 的順序：
+    /// 1. 暫存已提交狀態 (current, ahead, phase, read_ahead_head, source_drained)
+    /// 2. 在暫存上跑 while phase>=ONE：消耗 ahead 或讀取新來源幀，phase -= ONE
+    /// 3. 確保 current 存在（從 FIFO 或 source 讀取）
+    /// 4. 遇 Pending 立即退出，不提交任何狀態變更
+    /// 5. 遇 Drained：在 while 循環中若無 current 且 FIFO 耗盡則回 Drained；插值時缺 ahead 則用 current 保持末值
+    /// 6. 計算輸出幀（phase==0 用 current；否則與 ahead 插值）
+    /// 7. 推進 phase（加上率比）
+    /// 8. 成功產出幀才提交：寫回暫存並更新 FIFO 讀頭
+    pub(crate) fn try_next(
+        &mut self,
+        input_rate: u32,
+        output_rate: u32,
+        mut source: impl FnMut() -> ProgramRead,
+    ) -> ProgramRead {
+        // 暫存已提交狀態
+        let committed_current = self.current;
+        let committed_ahead = self.ahead;
+        let committed_phase = self.phase;
+        let committed_read_ahead_head = self.read_ahead_head;
+        let committed_source_drained = self.source_drained;
+
+        // 在暫存上模擬一幀產出
+        let mut tmp_current = committed_current;
+        let mut tmp_ahead = committed_ahead;
+        let mut tmp_phase = committed_phase;
+        let mut tmp_read_ahead_head = committed_read_ahead_head;
+        let mut tmp_source_drained = committed_source_drained;
+
+        // 輔助：從 FIFO 或 source 取得下一個來源幀
+        // 使用短暫借用：每次呼叫傳入可變參照，不捕獲 self
+        let mut fetch_next_frame = |read_ahead: &mut VecDeque<StereoFrame>,
+                                    read_ahead_head: &mut usize,
+                                    source_drained: &mut bool,
+                                    source: &mut dyn FnMut() -> ProgramRead|
+         -> Option<StereoFrame> {
+            // 先看 FIFO 是否有未提交的幀
+            if *read_ahead_head < read_ahead.len() {
+                let frame = read_ahead[*read_ahead_head];
+                *read_ahead_head += 1;
+                return Some(frame);
+            }
+            // FIFO 不足，若已確認 Drained，不再呼叫 source
+            if *source_drained {
+                return None;
+            }
+            match source() {
+                ProgramRead::Frame(frame) => {
+                    read_ahead.push_back(frame);
+                    *read_ahead_head += 1;
+                    Some(frame)
+                }
+                ProgramRead::Pending => None,
+                ProgramRead::Drained => {
+                    *source_drained = true;
+                    None
+                }
+            }
+        };
+
+        // 步驟 1: 推進 phase 跨越 ONE 的部分（同 next 的 while phase>=ONE）
+        while tmp_phase >= ONE {
+            tmp_current = tmp_ahead.take().or_else(|| fetch_next_frame(&mut self.read_ahead, &mut tmp_read_ahead_head, &mut tmp_source_drained, &mut source));
+            if tmp_current.is_none() {
+                // Pending 或 Drained
+                self.source_drained = tmp_source_drained;
+                if tmp_source_drained && tmp_read_ahead_head >= self.read_ahead.len() {
+                    // 來源確定結束，已無可用幀。
+                    self.current = None;
+                    self.ahead = None;
+                    self.read_ahead.clear();
+                    self.read_ahead_head = 0;
+                    return ProgramRead::Drained;
+                }
+                return ProgramRead::Pending;
+            }
+            tmp_phase -= ONE;
+        }
+
+        // 步驟 2: 確保有 current（同 next 的 if current.is_none()）
+        if tmp_current.is_none() {
+            tmp_current = fetch_next_frame(&mut self.read_ahead, &mut tmp_read_ahead_head, &mut tmp_source_drained, &mut source);
+            if tmp_current.is_none() {
+                self.source_drained = tmp_source_drained;
+                if tmp_source_drained {
+                    return ProgramRead::Drained;
+                }
+                return ProgramRead::Pending;
+            }
+        }
+
+        // 步驟 3: 此時 tmp_current 必有值
+        let first = tmp_current.unwrap();
+
+        // 步驟 4: 計算輸出幀（同 next 的插值邏輯）
+        let result = if tmp_phase == 0 {
+            first
+        } else {
+            // 需要 ahead
+            if tmp_ahead.is_none() {
+                tmp_ahead = fetch_next_frame(&mut self.read_ahead, &mut tmp_read_ahead_head, &mut tmp_source_drained, &mut source);
+            }
+            if tmp_ahead.is_none() && !tmp_source_drained {
+                return ProgramRead::Pending;
+            }
+            let next = tmp_ahead.unwrap_or(first);
+            let fraction = tmp_phase as f64 / ONE as f64;
+            std::array::from_fn(|channel| {
+                (f64::from(first[channel]) * (1.0 - fraction) + f64::from(next[channel]) * fraction)
+                    as f32
+            })
+        };
+
+        // 步驟 5: 推進 phase（產出一幀後的相位增量，同 next）
+        tmp_phase +=
+            (u64::from(input_rate) * ONE + u64::from(output_rate) / 2) / u64::from(output_rate);
+
+        // 成功產出一幀：提交暫存狀態
+        // 注意：不在這裡預消耗下一幀的來源幀，也不預取 ahead。
+        // 下一次呼叫 try_next 時，會在步驟 1 的 while 循環中處理 phase>=ONE 的情況。
+        self.current = tmp_current;
+        self.ahead = tmp_ahead;
+        self.phase = tmp_phase;
+        self.read_ahead_head = tmp_read_ahead_head;
+        self.source_drained = tmp_source_drained;
+
+        // 清理 FIFO：若頭部累積過多已提交前綴，定期截斷避免無限增長
+        if self.read_ahead_head > 16 {
+            self.read_ahead.drain(..self.read_ahead_head);
+            self.read_ahead_head = 0;
+        }
+
+        // 檢查 Drained 結束條件：來源已 Drained、FIFO 已耗盡、且無 current/ahead 可繼續
+        if self.source_drained
+            && self.read_ahead_head >= self.read_ahead.len()
+            && self.current.is_none()
+            && self.ahead.is_none()
+        {
+            return ProgramRead::Drained;
+        }
+
+        ProgramRead::Frame(result)
+    }
+
+    /// 重設轉換器狀態：seek、停止、或實際換路線時呼叫。
+    /// 依既有世代（state_gen/stream_gen 或路由世代）重設。
+    /// 淡化切點本身不呼叫此函式。
+    pub(crate) fn reset(&mut self) {
+        self.current = None;
+        self.ahead = None;
+        self.phase = 0;
+        self.read_ahead.clear();
+        self.read_ahead_head = 0;
+        self.source_drained = false;
+    }
+
+    pub(crate) fn has_pending_frames(&self) -> bool {
+        self.read_ahead_head < self.read_ahead.len()
     }
 }
 
@@ -859,6 +1042,271 @@ mod tests {
         }
         output.drain_close().unwrap();
         assert_eq!(output.position_ms(), 20);
+    }
+
+    // §7.2 FrameConverter::try_next 定向單元測試
+    // 依 Codex I-S04：67 個有限立體聲源幀，對照 legacy next 無欠載輸出，每第 3 次回 Pending
+    /// 產生固定的 67 幀測試訊號（有限立體聲）
+    fn generate_test_frames() -> Vec<StereoFrame> {
+        (0..67)
+            .map(|i| {
+                let v = (i as f32 * 0.01).sin();
+                [v, -v]
+            })
+            .collect()
+    }
+
+    /// 使用 legacy next 產出參考輸出（無 Pending，來源 67 幀後回 None 視為結束）
+    fn reference_output(input_rate: u32, output_rate: u32) -> Vec<StereoFrame> {
+        let mut converter = FrameConverter::default();
+        let frames = generate_test_frames();
+        let mut iter = frames.into_iter();
+        let mut out = Vec::new();
+        while let Some(frame) = converter.next(input_rate, output_rate, || iter.next()) {
+            out.push(frame);
+        }
+        out
+    }
+
+    /// 測試輔助：驗證 try_next 對照 legacy next，每第 3 次呼叫回 Pending
+    fn test_try_next_against_legacy(input_rate: u32, output_rate: u32, expected_len: usize, test_name: &str) {
+        let frames = generate_test_frames();
+        let mut call_count = 0;
+
+        let mut converter = FrameConverter::default();
+        let mut output = Vec::new();
+
+        let reference = reference_output(input_rate, output_rate);
+
+        // 驗證參考輸出長度
+        assert_eq!(reference.len(), expected_len, "{test_name}: 參考輸出長度應為 {expected_len}，實際 {}", reference.len());
+
+        loop {
+            let result = converter.try_next(input_rate, output_rate, || {
+                call_count += 1;
+                // 每第 3 次回 Pending
+                if call_count % 3 == 0 {
+                    return ProgramRead::Pending;
+                }
+                // 扣除 Pending 的次數計算實際幀索引
+                let frame_idx = call_count - 1 - (call_count / 3);
+                frames.get(frame_idx)
+                    .map(|f| ProgramRead::Frame(*f))
+                    .unwrap_or(ProgramRead::Drained)
+            });
+
+            match result {
+                ProgramRead::Frame(f) => output.push(f),
+                ProgramRead::Pending => {
+                    // Pending 時不應改變已提交狀態
+                }
+                ProgramRead::Drained => break,
+            }
+
+            // 防止無限迴圈
+            if output.len() > expected_len + 10 {
+                panic!("{test_name}: 輸出超過預期長度過多");
+            }
+        }
+
+        // 驗證輸出長度
+        assert_eq!(output.len(), expected_len, "{test_name}: 輸出幀數應為 {expected_len}，實際 {}", output.len());
+
+        // 驗證每幀數值一致（允許微小浮點差異）
+        for (i, (a, b)) in output.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6,
+                "{test_name}: 第 {i} 幀不一致: {:?} vs {:?}",
+                a, b
+            );
+        }
+
+        // 驗證最終狀態
+        if output.len() == expected_len {
+            assert!(converter.source_drained || converter.read_ahead_head >= converter.read_ahead.len(),
+                "{test_name}: 結束時應有 source_drained 或 FIFO 已耗盡");
+        }
+    }
+
+    #[test]
+    fn frame_converter_try_next_48_to_44100_pending_every_3rd() {
+        // 48k → 44.1k：預期 62 幀（67 * 44100 / 48000 ≈ 61.5 → 62）
+        test_try_next_against_legacy(48000, 44100, 62, "48→44.1k");
+    }
+
+    #[test]
+    fn frame_converter_try_next_48_to_96000_pending_every_3rd() {
+        // 48k → 96k：預期 134 幀（67 * 96000 / 48000 = 134）
+        test_try_next_against_legacy(48000, 96000, 134, "48→96k");
+    }
+
+    #[test]
+    fn frame_converter_try_next_48_to_8000_pending_every_3rd() {
+        // 48k → 8k：預期 12 幀（67 * 8000 / 48000 ≈ 11.17 → 12）
+        test_try_next_against_legacy(48000, 8000, 12, "48→8k");
+    }
+
+    #[test]
+    fn frame_converter_try_next_48_to_48000_pending_every_3rd() {
+        // 48k → 48k：預期 67 幀（同率）
+        test_try_next_against_legacy(48000, 48000, 67, "48→48k");
+    }
+
+    /// 測試 Pending 時已提交狀態不變：current/ahead/phase/read_ahead_head 維持
+    #[test]
+    fn frame_converter_try_next_pending_preserves_committed_state() {
+        let mut converter = FrameConverter::default();
+        let frames = generate_test_frames();
+        let mut call_count = 0;
+
+        // 先產出幾幀建立狀態
+        for _ in 0..5 {
+            let _ = converter.try_next(48000, 44100, || {
+                call_count += 1;
+                if call_count % 3 == 0 {
+                    ProgramRead::Pending
+                } else {
+                    let frame_idx = call_count - 1 - (call_count / 3);
+                    frames.get(frame_idx)
+                        .map(|f| ProgramRead::Frame(*f))
+                        .unwrap_or(ProgramRead::Drained)
+                }
+            });
+        }
+
+        let committed_phase = converter.phase;
+        let committed_current = converter.current;
+        let committed_ahead = converter.ahead;
+        let committed_read_ahead_head = converter.read_ahead_head;
+        let read_ahead_before_pending = converter.read_ahead.clone();
+
+        // 注入一次 Pending
+        let result = converter.try_next(48000, 44100, || {
+            call_count += 1;
+            ProgramRead::Pending
+        });
+        assert_eq!(result, ProgramRead::Pending);
+
+        // 驗證已提交狀態未變
+        assert_eq!(converter.phase, committed_phase, "phase 不應在 Pending 時改變");
+        assert_eq!(converter.current, committed_current, "current 不應在 Pending 時改變");
+        assert_eq!(converter.ahead, committed_ahead, "ahead 不應在 Pending 時改變");
+        assert_eq!(converter.read_ahead_head, committed_read_ahead_head, "read_ahead_head 不應在 Pending 時改變");
+        assert_eq!(converter.read_ahead, read_ahead_before_pending, "單獨收到 Pending 時應保留 FIFO");
+
+        // 繼續產出，驗證不跳幀
+        let mut output = Vec::new();
+        while output.len() < 10 {
+            let result = converter.try_next(48000, 44100, || {
+                call_count += 1;
+                if call_count % 3 == 0 {
+                    ProgramRead::Pending
+                } else {
+                    let frame_idx = call_count - 1 - (call_count / 3);
+                    frames.get(frame_idx)
+                        .map(|f| ProgramRead::Frame(*f))
+                        .unwrap_or(ProgramRead::Drained)
+                }
+            });
+            if let ProgramRead::Frame(f) = result {
+                output.push(f);
+            }
+        }
+        assert_eq!(output.len(), 10);
+    }
+
+    /// 測試 Drained 收尾：來源回 Drained 時，先耗盡 FIFO，
+    /// 缺 ahead 時以 current 完成最後插值，current 消耗完則回 Drained。
+    #[test]
+    fn frame_converter_try_next_drained_tail() {
+        let mut converter = FrameConverter::default();
+        let frames = generate_test_frames();
+        let mut call_count = 0;
+        let mut source_exhausted = false;
+
+        let mut output = Vec::new();
+
+        // 正常產出一些幀
+        for _ in 0..20 {
+            let result = converter.try_next(48000, 44100, || {
+                if source_exhausted {
+                    ProgramRead::Drained
+                } else {
+                    call_count += 1;
+                    if call_count % 3 == 0 {
+                        ProgramRead::Pending
+                    } else {
+                        let frame_idx = call_count - 1 - (call_count / 3);
+                        frames.get(frame_idx)
+                            .map(|f| ProgramRead::Frame(*f))
+                            .unwrap_or(ProgramRead::Drained)
+                    }
+                }
+            });
+            match result {
+                ProgramRead::Frame(f) => output.push(f),
+                ProgramRead::Pending => {},
+                ProgramRead::Drained => break,
+            }
+        }
+
+        // 現在讓來源回 Drained
+        source_exhausted = true;
+
+        // 繼續呼叫直到 Drained
+        let mut drained_count = 0;
+        while drained_count < 10 {
+            let result = converter.try_next(48000, 44100, || ProgramRead::Drained);
+            match result {
+                ProgramRead::Frame(f) => output.push(f),
+                ProgramRead::Drained => {
+                    drained_count += 1;
+                }
+                ProgramRead::Pending => panic!("Drained 後不應有 Pending"),
+            }
+        }
+
+        // 驗證最終狀態
+        assert!(converter.source_drained, "source_drained 應為 true");
+        assert!(converter.read_ahead_head >= converter.read_ahead.len(), "FIFO 應已耗盡");
+        assert!(converter.current.is_none() && converter.ahead.is_none(), "current/ahead 應已消耗完");
+    }
+
+    /// 測試 reset() 會清空所有狀態包括 read_ahead、phase、source_drained、read_ahead_head
+    #[test]
+    fn frame_converter_reset_clears_all_state() {
+        let mut converter = FrameConverter::default();
+        let frames = generate_test_frames();
+        let mut call_count = 0;
+
+        // 產出一些幀建立狀態
+        for _ in 0..10 {
+            let _ = converter.try_next(48000, 44100, || {
+                call_count += 1;
+                if call_count % 3 == 0 {
+                    ProgramRead::Pending
+                } else {
+                    let frame_idx = call_count - 1 - (call_count / 3);
+                    frames.get(frame_idx)
+                        .map(|f| ProgramRead::Frame(*f))
+                        .unwrap_or(ProgramRead::Drained)
+                }
+            });
+        }
+
+        // 驗證有狀態
+        assert!(converter.phase != 0 || converter.current.is_some() || converter.read_ahead_head < converter.read_ahead.len());
+
+        // 重設
+        converter.reset();
+
+        // 驗證全清空
+        assert_eq!(converter.phase, 0);
+        assert!(converter.current.is_none());
+        assert!(converter.ahead.is_none());
+        assert!(converter.read_ahead.is_empty());
+        assert_eq!(converter.read_ahead_head, 0);
+        assert!(!converter.source_drained);
     }
 }
 

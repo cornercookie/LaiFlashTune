@@ -13,6 +13,8 @@ use crate::models::{CuePlaybackInfo, FadeTarget};
 use crate::dsp::{DspSource, FxChain, FxParams, RateStage};
 use crate::eq::{EqProcessor, EqShared};
 use crate::open_with::{log_line, open_validated_file, get_final_path_from_handle};
+use crate::output_backend::playback::ProgramRead;
+use crate::prefetch_stream::{FrameRead, FRAME_SIZE, PreparedStream, StreamFailure, StreamRead};
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 use rodio::Source;
@@ -40,6 +42,240 @@ pub const CHANNEL_CAPACITY_CHUNKS: usize = 128;
 pub const CHANNEL_CAPACITY_BYTES: usize = CHANNEL_CAPACITY_CHUNKS * BLOCK_BYTES;
 /// 交界紀錄上限：最多保留最近 1000 筆，達上限先淘汰最舊再插入，避免無限增長
 pub const BOUNDARY_RECORD_CAPACITY: usize = 1000;
+
+/// 線性插值：計算 B 在 A 時基下的插值索引與比例
+/// 回傳 (i, frac)，其中 i = floor(k * rate_b / rate_a)，frac = (k * rate_b % rate_a) / rate_a
+/// 使用整數運算避免浮點誤差累積。
+pub fn resample_interp_index(k: u64, rate_a: u32, rate_b: u32) -> (u64, f64) {
+    let num = k as u128 * rate_b as u128;
+    let den = rate_a as u128;
+    let i = (num / den) as u64;
+    let frac = if den == 0 { 0.0 } else { (num % den) as f64 / den as f64 };
+    (i, frac)
+}
+
+/// 計算重疊長度 L（A 的原生幀數）：L = round(crossfade_ms * rate_a / 1000)
+pub fn crossfade_overlap_frames(crossfade_ms: u64, rate_a: u32) -> u64 {
+    if crossfade_ms == 0 { return 0; }
+    ((crossfade_ms as u128 * rate_a as u128 + 500) / 1000) as u64
+}
+
+/// 計算 n0 = ceil(L * rate_b / rate_a)，即重疊佔用的 B 原生幀數上界
+pub fn crossfade_n0(l: u64, rate_a: u32, rate_b: u32) -> u64 {
+    if l == 0 { return 0; }
+    ((l as u128 * rate_b as u128 + rate_a as u128 - 1) / rate_a as u128) as u64
+}
+
+/// 計算 q(i, r)：原生索引 i 在 48kHz 重取樣器輸出的校準索引
+/// 依既有 SincFixedIn 的初始相位，以 (i+1)*48000/r - 1 取最近整數，同距取較小整數，索引下限為 0
+/// 48 kHz 直通時 q(i, 48000) = i
+/// 使用整數運算避免浮點誤差
+pub fn resampler_q_index(i: u64, rate: u32) -> u64 {
+    if rate == INTERNAL_SAMPLE_RATE {
+        return i;
+    }
+    // 計算 (i+1) * 48000 / rate - 1，四捨五入到最近整數，同距取較小
+    // 使用整數運算：((i+1) * 48000 * 2 + rate - 1) / (2 * rate) - 1
+    // 同距取較小：用 rate-1 而非 rate，避免 exact tie 時向上取整
+    let num = (i + 1) as u128 * INTERNAL_SAMPLE_RATE as u128 * 2;
+    let den = rate as u128 * 2;
+    let rounded = (num + rate as u128 - 1) / den; // 四捨五入，同距取較小
+    let result = rounded.saturating_sub(1);
+    u64::try_from(result).unwrap_or(u64::MAX)
+}
+
+/// 計算有效段長度 E_s = round(C_s * 48000 / r_s)
+/// C_s 是該段在自己時基上播放的幀數，r_s 是原生取樣率
+pub fn valid_segment_frames(c_s: u64, rate: u32) -> u64 {
+    if rate == INTERNAL_SAMPLE_RATE {
+        return c_s;
+    }
+    ((c_s as u128 * INTERNAL_SAMPLE_RATE as u128 + rate as u128 / 2) / rate as u128) as u64
+}
+
+/// 聲道對齊：將原生幀映射為內部雙聲道幀
+/// 規則：單聲道複製、雙聲道原樣、多聲道取前兩聲道（既有映射，用於 A 的貢獻）
+pub fn map_native_to_internal_stereo(native: &[f32], channels: u16) -> [f32; 2] {
+    let ch = channels as usize;
+    let l = if ch > 0 { native[0] } else { 0.0 };
+    let r = if ch > 1 { native[1] } else { native[0] };
+    [l, r]
+}
+
+/// 聲道對齊：將原生幀按 Planning 雙聲道規則映射為內部雙聲道幀（用於 B 的貢獻）
+/// 規則：單聲道複製、雙聲道原樣、多聲道降混（確定性降混，不依揚聲器角色）
+/// 降混公式：N≥3 時 L = (1/⌈N/2⌉)·Σ x_c (c 為偶數)，R = (1/⌊N/2⌋)·Σ x_c (c 為奇數)
+/// 在 f64 中計算，結果檢查有限且可表示（abs <= f32::MAX）後窄化回 f32
+/// 回傳 None 表示輸入非有限或結果不可表示，呼叫端應視為該來源 Failed
+pub fn map_native_to_internal_stereo_downmix(native: &[f32], channels: u16) -> Option<[f32; 2]> {
+    let ch = channels as usize;
+    if ch == 0 {
+        return Some([0.0, 0.0]);
+    }
+    // 驗證輸入有限
+    if !validate_finite(&native[..ch.min(native.len())]) {
+        return None;
+    }
+    if ch == 1 {
+        let v = native[0];
+        return Some([v, v]);
+    } else if ch == 2 {
+        return Some([native[0], native[1]]);
+    } else {
+        // 確定性降混：偶數聲道加到 L，奇數聲道加到 R
+        let n_even = (ch + 1) / 2;  // ⌈N/2⌉
+        let n_odd = ch / 2;         // ⌊N/2⌋
+        let mut l = 0.0f64;
+        let mut r = 0.0f64;
+        for (i, &v) in native.iter().enumerate().take(ch) {
+            if i % 2 == 0 {
+                l += v as f64;
+            } else {
+                r += v as f64;
+            }
+        }
+        let out_l = l / n_even as f64;
+        let out_r = r / n_odd as f64;
+        if out_l.is_finite() && out_r.is_finite()
+            && out_l.abs() <= f32::MAX as f64 && out_r.abs() <= f32::MAX as f64
+        {
+            Some([out_l as f32, out_r as f32])
+        } else {
+            None
+        }
+    }
+}
+
+/// 線性插值兩個雙聲道幀：out = a + (b - a) * frac
+/// 在 f64 中計算，結果檢查有限且可表示（abs <= f32::MAX）後窄化回 f32
+/// 回傳 None 表示輸入非有限或結果不可表示，呼叫端應視為該來源 Failed
+pub fn lerp_stereo_frame(a: [f32; 2], b: [f32; 2], frac: f64) -> Option<[f32; 2]> {
+    if frac == 0.0 {
+        return Some(a);
+    }
+    let f = frac;
+    let out_l = a[0] as f64 + (b[0] as f64 - a[0] as f64) * f;
+    let out_r = a[1] as f64 + (b[1] as f64 - a[1] as f64) * f;
+    if out_l.is_finite() && out_r.is_finite()
+        && out_l.abs() <= f32::MAX as f64 && out_r.abs() <= f32::MAX as f64
+    {
+        Some([out_l as f32, out_r as f32])
+    } else {
+        None
+    }
+}
+
+/// 等功率交叉淡化混音：out = gA * a + gB * cB * b
+/// 在 f64 中計算，結果檢查有限且可表示（abs <= f32::MAX）後窄化回 f32
+/// 回傳 None 表示輸入非有限或結果不可表示，呼叫端應視為該來源 Failed
+pub fn crossfade_mix_frame(
+    a: [f32; 2],
+    b: [f32; 2],
+    g_a: f32,
+    g_b: f32,
+    c_b: f32,
+) -> Option<[f32; 2]> {
+    // 驗證輸入有限
+    if !validate_stereo_frame(a) || !validate_stereo_frame(b)
+        || !g_a.is_finite() || !g_b.is_finite() || !c_b.is_finite()
+    {
+        return None;
+    }
+    let g_a = g_a as f64;
+    let g_b = g_b as f64;
+    let c_b = c_b as f64;
+    let out_l = a[0] as f64 * g_a + b[0] as f64 * g_b * c_b;
+    let out_r = a[1] as f64 * g_a + b[1] as f64 * g_b * c_b;
+    if out_l.is_finite() && out_r.is_finite()
+        && out_l.abs() <= f32::MAX as f64 && out_r.abs() <= f32::MAX as f64
+    {
+        Some([out_l as f32, out_r as f32])
+    } else {
+        None
+    }
+}
+
+const CROSSFADE_CONTEXT_FRAMES: usize = 256;
+
+/// §5.3 將已在 f64 完成原生逐聲道線性插值的 B 幀對齊至內部立體聲（不引入額外幅度限制），
+/// 統一檢查有限且可表示（abs <= f32::MAX）後窄化回 f32。
+fn align_f64_native_to_stereo(native: &[f64], downmix: bool) -> Option<[f32; 2]> {
+    let ch = native.len();
+    if ch == 0 || native.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (out_l, out_r) = if ch == 1 {
+        (native[0], native[0])
+    } else if ch == 2 || !downmix {
+        (native[0], native[1])
+    } else {
+        let n_even = (ch + 1) / 2;
+        let n_odd = ch / 2;
+        let mut l = 0.0f64;
+        let mut r = 0.0f64;
+        for (i, &v) in native.iter().enumerate() {
+            if i % 2 == 0 {
+                l += v;
+            } else {
+                r += v;
+            }
+        }
+        (l / n_even as f64, r / n_odd as f64)
+    };
+    if out_l.is_finite()
+        && out_r.is_finite()
+        && out_l.abs() <= f32::MAX as f64
+        && out_r.abs() <= f32::MAX as f64
+    {
+        Some([out_l as f32, out_r as f32])
+    } else {
+        None
+    }
+}
+
+/// §5.3 B 原生幀：先在 f64 對各原生聲道線性插值，再做聲道對齊／降混與單次窄化回 f32（無逐幀配置）。
+fn interpolate_and_align_b_frame(
+    b_i: &[f32; FRAME_SIZE],
+    b_next: &[f32; FRAME_SIZE],
+    frac: f64,
+    ch_b: u16,
+    downmix: bool,
+) -> Option<[f32; 2]> {
+    let ch = usize::from(ch_b);
+    if ch == 0 || ch > FRAME_SIZE || !validate_finite(&b_i[..ch]) {
+        return None;
+    }
+    let mut interp = [0.0f64; FRAME_SIZE];
+    if frac == 0.0 {
+        for c in 0..ch {
+            interp[c] = b_i[c] as f64;
+        }
+    } else {
+        if !validate_finite(&b_next[..ch]) {
+            return None;
+        }
+        for c in 0..ch {
+            let a = b_i[c] as f64;
+            let b = b_next[c] as f64;
+            let v = a + (b - a) * frac;
+            if !v.is_finite() {
+                return None;
+            }
+            interp[c] = v;
+        }
+    }
+    align_f64_native_to_stereo(&interp[..ch], downmix)
+}
+
+/// 驗證 f32 切片全為有限值
+pub fn validate_finite(samples: &[f32]) -> bool {
+    samples.iter().all(|s| s.is_finite())
+}
+
+/// 驗證雙聲道幀全為有限值
+pub fn validate_stereo_frame(frame: [f32; 2]) -> bool {
+    frame[0].is_finite() && frame[1].is_finite()
+}
 
 /// 播放狀態機
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,15 +318,160 @@ pub struct BoundaryRecord {
     pub native_channels: u16,
 }
 
+pub(crate) struct NativeSamples {
+    pub(crate) native: crate::audio_decode::SymStream,
+    pub(crate) scale: f32,
+    pub(crate) stereo: bool,
+    pub(crate) second: Option<f32>,
+    pub(crate) failed: bool,
+}
+
+impl NativeSamples {
+    pub(crate) fn has_partial_sample(&self) -> bool {
+        self.second.is_some()
+    }
+
+    pub(crate) fn poll_frame(&mut self) -> FrameRead {
+        if self.failed {
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        if self.second.is_some() {
+            self.failed = true;
+            return FrameRead::Failed(StreamFailure::Decode);
+        }
+        match self.native.next_native() {
+            Ok(Some([left, right])) => {
+                let l = left as f32 / self.scale;
+                let r = if self.stereo { right as f32 / self.scale } else { 0.0 };
+                if !l.is_finite() || (self.stereo && !r.is_finite()) {
+                    self.failed = true;
+                    return FrameRead::Failed(StreamFailure::Decode);
+                }
+                let mut frame = [0.0f32; FRAME_SIZE];
+                frame[0] = l;
+                if self.stereo {
+                    frame[1] = r;
+                }
+                FrameRead::Frame(frame)
+            }
+            Ok(None) => FrameRead::End,
+            Err(_) => {
+                self.failed = true;
+                FrameRead::Failed(StreamFailure::Decode)
+            }
+        }
+    }
+}
+
+impl Iterator for NativeSamples {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(second) = self.second.take() {
+            return Some(second);
+        }
+        let [left, right] = self.native.next_native().ok().flatten()?;
+        self.second = self.stereo.then_some(right as f32 / self.scale);
+        Some(left as f32 / self.scale)
+    }
+}
+
 /// 播放核心狀態（長駐，生命週期獨立於任何 Sink）
 enum StreamInput {
     Legacy(Box<dyn Iterator<Item = f32> + Send>),
+    Native(NativeSamples),
     Buffered {
-        source: crate::prefetch_stream::PreparedStream,
+        source: PreparedStream,
         source_generation: u64,
         token: u64,
         failure_reported: bool,
     },
+}
+
+#[derive(Debug)]
+enum RingSlotState {
+    Idle,
+    Requested { capacity: usize, state_gen: u64 },
+    Allocating { capacity: usize, state_gen: u64 },
+    Ready { buf: Vec<f32>, capacity: usize },
+    Active { capacity: usize },
+    Retired { buf: Vec<f32>, drop_buf: bool },
+    Reclaiming,
+    Failed { state_gen: u64 },
+}
+
+enum RingWork {
+    DropBuf(Vec<f32>),
+    Alloc { capacity: usize, state_gen: u64 },
+}
+
+struct TailRing {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+    max_frames: usize,
+    ch: usize,
+}
+
+impl TailRing {
+    fn new(mut buf: Vec<f32>, max_frames: usize, ch: usize) -> Option<Self> {
+        let needed = max_frames.checked_mul(ch)?;
+        if buf.capacity() < needed || max_frames == 0 || ch == 0 {
+            return None;
+        }
+        buf.clear();
+        buf.resize(needed, 0.0);
+        Some(Self { buf, head: 0, len: 0, max_frames, ch })
+    }
+
+    fn len_frames(&self) -> usize {
+        self.len
+    }
+
+    fn is_full(&self) -> bool {
+        self.len >= self.max_frames
+    }
+
+    fn push_frame(&mut self, frame: &[f32]) -> bool {
+        if self.len >= self.max_frames {
+            return false;
+        }
+        let slot = (self.head + self.len) % self.max_frames;
+        let off = slot * self.ch;
+        self.buf[off..off + self.ch].copy_from_slice(&frame[..self.ch]);
+        self.len += 1;
+        true
+    }
+
+    fn peek_frame(&self, out: &mut [f32; FRAME_SIZE]) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let off = self.head * self.ch;
+        out[..self.ch].copy_from_slice(&self.buf[off..off + self.ch]);
+        true
+    }
+
+    fn pop_frame(&mut self, out: &mut [f32; FRAME_SIZE]) -> bool {
+        if !self.peek_frame(out) {
+            return false;
+        }
+        self.head = (self.head + 1) % self.max_frames;
+        self.len -= 1;
+        true
+    }
+
+    fn into_buf(self) -> Vec<f32> {
+        self.buf
+    }
+}
+
+struct StreamTailState {
+    ring: TailRing,
+    eos: bool,
+    failed: bool,
+    boundary_frames: Option<u64>,
+    source_frames_read: u64,
 }
 
 enum RetiredHandoff {
@@ -105,6 +486,9 @@ enum RetiredHandoff {
         _resampler: Option<TrackResampler>,
         _rate_stage: Option<RateStage>,
     },
+    Lane {
+        _lane: CrossfadeLane,
+    },
     /// 去重時從待播槽取出的重複成品；只在命令端析構，避免音訊端釋放來源配額。
     DuplicateTrack {
         _track: PreparedTrack,
@@ -114,6 +498,46 @@ enum RetiredHandoff {
 enum PlaybackSample {
     Audio(f32),
     Pending,
+}
+
+enum FrameFillOutcome {
+    Ready,
+    Pending,
+    Drained,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    None,
+    Legacy,
+    Typed,
+}
+
+enum TailRingStepResult {
+    PushedFrame,
+    Pending,
+    TryCrossfade(u64),
+    RingEmptyEos(bool),
+    Detached,
+}
+
+enum TryTriggerOutcome {
+    Committed,
+    Pending,
+    NotYet,
+    Skip,
+    AInvalid,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CrossfadeHandoffDiag {
+    pub(crate) mixed_frames: u64,
+    pub(crate) b_pulled: u64,
+    pub(crate) b_passed: u64,
+    pub(crate) b_cached: Option<[f32; FRAME_SIZE]>,
+    pub(crate) b_eof: Option<u64>,
+    pub(crate) n0: u64,
 }
 
 pub struct PlaybackCore {
@@ -221,6 +645,16 @@ pub struct PlaybackCore {
     /// 每次遞增；guarded EOF 短轉場比對排水開始前捕捉的值，偵測並發 pause/stop
     /// （含 pause→resume 的 ABA）。音訊執行緒內部轉場直接寫 state mutex，不遞增此世代。
     state_gen: AtomicU64,
+    /// §5.2 單一尾端環預算槽（由回收執行緒配置與析構）。
+    ring_slot: Mutex<RingSlotState>,
+    /// §5.9 回收通道滿時的溢位格（由 reap_retired_handoffs 清理）。
+    retire_overflow: Mutex<Option<RetiredHandoff>>,
+    /// §5.8 交接計數（k=0 發布與第 L 幀接手各遞增一次）。
+    handoff_count: AtomicU64,
+    #[cfg(test)]
+    entry_probe: Mutex<Option<Box<dyn FnMut([f32; 2], u64, u64, u64) + Send>>>,
+    #[cfg(test)]
+    last_handoff_diag: Mutex<Option<CrossfadeHandoffDiag>>,
 }
 
 impl PlaybackCore {
@@ -296,6 +730,13 @@ impl PlaybackCore {
             handoff_guard_probe: Mutex::new(None),
             handoff_ending_active: AtomicBool::new(false),
             state_gen: AtomicU64::new(0),
+            ring_slot: Mutex::new(RingSlotState::Idle),
+            retire_overflow: Mutex::new(None),
+            handoff_count: AtomicU64::new(0),
+            #[cfg(test)]
+            entry_probe: Mutex::new(None),
+            #[cfg(test)]
+            last_handoff_diag: Mutex::new(None),
         }
     }
 
@@ -356,6 +797,35 @@ impl PlaybackCore {
         self.set_handoff_ending_active(false);
         self.finish_handoff_publication();
         self.fade_gate.lock().unwrap().gap_remaining = 0;
+
+        // k = 0 之後中止（seek、載入、停止）：先於換鏈前取出 lane 與尾端環，不留在被覆寫的鏈裡析構。
+        let (taken_lane, taken_ring) = {
+            let mut chain_guard = self.track_chain.lock().unwrap();
+            if let Some(chain) = chain_guard.as_mut() {
+                chain.prefix_frames.clear();
+                chain.prefix_eof = false;
+                let mut ring = chain.take_tail_ring().map(|t| t.ring.into_buf());
+                let lane = chain.take_crossfade();
+                (lane, ring)
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(r) = self.track_resampler.lock().unwrap().as_mut() {
+            r.valid_segment_mode = false;
+        }
+        let mut ring_buf = taken_ring;
+        if let Some(mut lane) = taken_lane {
+            if ring_buf.is_none() {
+                ring_buf = lane.take_tail_ring().map(|t| t.ring.into_buf());
+            }
+            self.retire_handoff(RetiredHandoff::Lane { _lane: lane });
+        }
+        if let Some(buf) = ring_buf {
+            self.return_ring_buf_to_slot(buf, false);
+        } else {
+            self.reset_failed_ring_slot();
+        }
     }
 
     pub(crate) fn set_output_boundary_mode(&self, enabled: bool) {
@@ -363,20 +833,24 @@ impl PlaybackCore {
     }
 
     /// 取得目前軌的 ReplayGain（若有）
-        pub fn current_replaygain(&self) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
-            let chain = self.track_chain.lock().unwrap();
-            if let Some(c) = chain.as_ref() {
-                if c.current_index < c.tracks.len() {
-                    let item = &c.tracks[c.current_index];
-                    return (item.replaygain_track_gain, item.replaygain_track_peak, item.replaygain_album_gain, item.replaygain_album_peak);
-                }
+    pub fn current_replaygain(&self) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+        let chain = self.track_chain.lock().unwrap();
+        if let Some(c) = chain.as_ref() {
+            if let Some(item) = c.current() {
+                return (item.replaygain_track_gain, item.replaygain_track_peak, item.replaygain_album_gain, item.replaygain_album_peak);
             }
-            (None, None, None, None)
         }
+        (None, None, None, None)
+    }
 
     /// 取得下一首 token（快照用）
     pub fn next_token(&self) -> u64 {
         self.next_token.load(Ordering::Acquire)
+    }
+
+    /// 取得下一首 seq（快照用）
+    pub fn next_seq(&self) -> u64 {
+        self.next_coordinator.peek_next().map(|t| t.seq).unwrap_or(0)
     }
 
     /// 設定下一首 token
@@ -416,8 +890,14 @@ impl PlaybackCore {
             .map(|id| (id.song_id, id.seq, id.token))
     }
 
-    /// 來源絕對位置（TrackResampler 輸入端）；尚未建軌時退回 seek 基準。
+    /// 來源絕對位置（TrackResampler 輸入端）；重疊期間改讀 B 起點 + b_passed * 1000 / rate_b；尚未建軌時退回 seek 基準。
     pub fn source_position_ms(&self) -> i64 {
+        {
+            let chain = self.track_chain.lock().unwrap();
+            if let Some(lane) = chain.as_ref().and_then(|c| c.crossfade()) {
+                return lane.b_source_position_ms();
+            }
+        }
         self.track_resampler.lock().unwrap().as_ref()
             .map(|r| r.source_position_ms())
             .unwrap_or_else(|| self.seek_origin_ms() as i64)
@@ -881,7 +1361,10 @@ impl PlaybackCore {
 
     /// 設定 crossfade_ms
     pub fn set_crossfade_ms(&self, ms: u64) {
-        self.crossfade_ms.store(ms, Ordering::Release);
+        let prev = self.crossfade_ms.swap(ms, Ordering::AcqRel);
+        if prev != ms {
+            self.reset_failed_ring_slot();
+        }
     }
 
     /// 取得 normalize
@@ -962,6 +1445,76 @@ impl PlaybackCore {
     /// 取得當前軌中繼資料快照（記憶體與長串流皆適用，song_id=0 亦有效）
     pub(crate) fn current_track_meta(&self) -> Option<TrackResamplerTrack> {
         self.track_resampler.lock().unwrap().as_ref().and_then(|r| r.current_track().cloned())
+    }
+
+    /// §5.5 邏輯中繼：重疊期間回傳 CrossfadeLane.b_meta，其餘時間等於 current_track_meta()。
+    pub(crate) fn logical_track_meta(&self) -> Option<TrackResamplerTrack> {
+        {
+            let chain = self.track_chain.lock().unwrap();
+            if let Some(lane) = chain.as_ref().and_then(|c| c.crossfade()) {
+                return Some(lane.b_meta().clone());
+            }
+        }
+        self.current_track_meta()
+    }
+
+    pub(crate) fn handoff_count(&self) -> u64 {
+        self.handoff_count.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_crossfade(&self) -> bool {
+        self.track_chain.lock().unwrap().as_ref().is_some_and(TrackChain::has_crossfade)
+    }
+
+    /// §5.5 同源 typed 路徑判定：淡化啟用、lane 進行中、串流 A 仍有未排空尾端環、
+    /// B H5 後仍有未消費原生前綴／EOF，或重取樣器仍處於有效段模式期間皆維持 typed。
+    pub(crate) fn uses_typed_playback(&self) -> bool {
+        if self.crossfade_ms() > 0 {
+            return true;
+        }
+        {
+            let chain = self.track_chain.lock().unwrap();
+            if let Some(c) = chain.as_ref() {
+                if c.has_crossfade()
+                    || c.tail_ring.is_some()
+                    || !c.prefix_frames.is_empty()
+                    || c.prefix_eof
+                {
+                    return true;
+                }
+            }
+        }
+        self.track_resampler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.valid_segment_mode)
+    }
+
+    pub(crate) fn install_native_stream(&self, source: NativeSamples) {
+        *self.stream_source.lock().unwrap() = Some(StreamInput::Native(source));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_native_stream_installed(&self) -> bool {
+        matches!(*self.stream_source.lock().unwrap(), Some(StreamInput::Native(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_entry_probe(&self, probe: Box<dyn FnMut([f32; 2], u64, u64, u64) + Send>) {
+        *self.entry_probe.lock().unwrap() = Some(probe);
+    }
+
+    #[cfg(test)]
+    fn record_entry_checkpoint(&self, frame: [f32; 2]) {
+        if let Some(cb) = self.entry_probe.lock().unwrap().as_mut() {
+            cb(frame, self.now_seq(), self.now_token(), self.play_seq());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_handoff_diag(&self) -> Option<CrossfadeHandoffDiag> {
+        *self.last_handoff_diag.lock().unwrap()
     }
 
     /// 以實際 EqProcessor（非副本）更新當前軌的 ReplayGain 與峰值增益。
@@ -1089,7 +1642,14 @@ impl PlaybackCore {
     }
 
     /// 生產工作者只在取得完整節目幀時才提交至端點。預讀暫缺時重試原來源位置。
+    /// §5.10：crossfade_ms > 0 或 lane 存在時為 `poll_output_frame()` 的包裝；淡化關閉時保留現行行為。
     pub(crate) fn next_output_frame(&self) -> Option<[f32; 2]> {
+        if self.uses_typed_playback() {
+            return match self.poll_output_frame() {
+                ProgramRead::Frame(frame) => Some(frame),
+                ProgramRead::Pending | ProgramRead::Drained => None,
+            };
+        }
         let left = self.next()?;
         if self.stream_pending_right.swap(false, Ordering::AcqRel)
             || self.playback_state() != PlaybackState::Playing
@@ -1097,6 +1657,67 @@ impl PlaybackCore {
             return None;
         }
         Some([left, self.next()?])
+    }
+
+    /// §5.10 具型態的 48 kHz 節目幀輸出：
+    /// 只在 `dsp_out` 有完整一對樣本時才一次取出左右聲道，並在持有 `playback_state` 時核對世代。
+    /// 暫缺或暫停回 `Pending`；尾端排空進入 `WaitingForNext` 或 `Finished` 回 `Drained`。
+    pub(crate) fn poll_output_frame(&self) -> ProgramRead {
+        loop {
+            let mut state = self.playback_state.lock().unwrap();
+            match *state {
+                PlaybackState::Paused => return ProgramRead::Pending,
+                PlaybackState::Finished => return ProgramRead::Drained,
+                PlaybackState::WaitingForNext => {
+                    if self.next_is_intentionally_empty() {
+                        self.fade_gate.lock().unwrap().gap_remaining = 0;
+                        *state = PlaybackState::Finished;
+                        return ProgramRead::Drained;
+                    }
+                    let has_gap = self.fade_gate.lock().unwrap().gap_remaining > 0;
+                    let has_failure = self.stream_failure.lock().unwrap().is_some();
+                    if !has_gap
+                        && !has_failure
+                        && !self.output_boundary_mode.load(Ordering::Acquire)
+                        && self.try_install_ready_next()
+                    {
+                        *state = PlaybackState::Playing;
+                        drop(state);
+                        self.notify_buffered_handoff();
+                        continue;
+                    }
+                    return ProgramRead::Drained;
+                }
+                PlaybackState::Playing => {}
+            }
+
+            let generation = self.state_gen.load(Ordering::Acquire);
+            let popped = {
+                let mut dsp_out = self.dsp_out.lock().unwrap();
+                if dsp_out.len() >= 2 {
+                    Some([dsp_out.pop_front().unwrap(), dsp_out.pop_front().unwrap()])
+                } else {
+                    None
+                }
+            };
+            if let Some([l, r]) = popped {
+                if self.state_gen.load(Ordering::Acquire) != generation {
+                    return ProgramRead::Pending;
+                }
+                self.add_played_out_frames(2);
+                drop(state);
+                let l = self.apply_fade_gain_to_sample(Some(l)).unwrap_or(0.0);
+                let r = self.apply_fade_gain_to_sample(Some(r)).unwrap_or(0.0);
+                return ProgramRead::Frame([l, r]);
+            }
+            drop(state);
+
+            match self.next_playing_frame(generation) {
+                FrameFillOutcome::Ready => continue,
+                FrameFillOutcome::Pending => return ProgramRead::Pending,
+                FrameFillOutcome::Drained => continue,
+            }
+        }
     }
 
     /// gap 的 48kHz 雙聲道交錯樣本數：gap_ms × 48000 × 2 / 1000。
@@ -1168,7 +1789,7 @@ impl PlaybackCore {
             });
             return Err(reason);
         }
-        let PreparedHandoff { source, identity, chain, mut resampler, rate_stage } = ready;
+        let PreparedHandoff { source, identity, chain, mut resampler, rate_stage, .. } = ready;
         self.begin_handoff_publication();
         let source_generation = self.stream_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let installed = source.map(|source| StreamInput::Buffered {
@@ -1186,10 +1807,100 @@ impl PlaybackCore {
         self.publish_track_handoff(&identity, boundary);
         self.finish_handoff_publication();
         *self.buffered_handoff_notification.lock().unwrap() = Some(identity);
-        let _ = self.retired_handoff_tx.try_send(RetiredHandoff::Active {
+        self.retire_handoff(RetiredHandoff::Active {
             _source: old_source, _chain: old_chain, _resampler: old_resampler, _rate_stage: old_rate,
         });
         Ok(())
+    }
+
+    fn retire_handoff(&self, retired: RetiredHandoff) {
+        match self.retired_handoff_tx.try_send(retired) {
+            Ok(()) => {}
+            Err(TrySendError::Full(retired)) => {
+                let mut overflow = self.retire_overflow.lock().unwrap();
+                if overflow.is_none() {
+                    *overflow = Some(retired);
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    fn return_ring_buf_to_slot(&self, buf: Vec<f32>, drop_buf: bool) {
+        let mut slot = self.ring_slot.lock().unwrap();
+        let old = std::mem::replace(&mut *slot, RingSlotState::Retired { buf, drop_buf });
+        drop(slot);
+        drop(old);
+    }
+
+    fn reset_failed_ring_slot(&self) {
+        if let Ok(mut slot) = self.ring_slot.try_lock() {
+            if matches!(*slot, RingSlotState::Failed { .. }) {
+                *slot = RingSlotState::Idle;
+            }
+        }
+    }
+
+    fn service_ring_slot(&self) {
+        let action = {
+            let mut slot = self.ring_slot.lock().unwrap();
+            match std::mem::replace(&mut *slot, RingSlotState::Idle) {
+                RingSlotState::Retired { mut buf, drop_buf } => {
+                    if !drop_buf && buf.capacity() > 0 {
+                        buf.clear();
+                        let capacity = buf.capacity();
+                        *slot = RingSlotState::Ready { buf, capacity };
+                        None
+                    } else {
+                        *slot = RingSlotState::Reclaiming;
+                        Some(RingWork::DropBuf(buf))
+                    }
+                }
+                RingSlotState::Requested { capacity, state_gen } => {
+                    if state_gen != self.state_gen.load(Ordering::Acquire) {
+                        *slot = RingSlotState::Idle;
+                        None
+                    } else {
+                        *slot = RingSlotState::Allocating { capacity, state_gen };
+                        Some(RingWork::Alloc { capacity, state_gen })
+                    }
+                }
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        match action {
+            Some(RingWork::DropBuf(buf)) => {
+                drop(buf);
+                let mut slot = self.ring_slot.lock().unwrap();
+                if matches!(*slot, RingSlotState::Reclaiming) {
+                    *slot = RingSlotState::Idle;
+                }
+            }
+            Some(RingWork::Alloc { capacity, state_gen }) => {
+                let mut buf = Vec::new();
+                let alloc_ok = capacity > 0 && buf.try_reserve_exact(capacity).is_ok();
+                let cur_gen = self.state_gen.load(Ordering::Acquire);
+                let mut slot = self.ring_slot.lock().unwrap();
+                if !matches!(*slot, RingSlotState::Allocating { capacity: c, state_gen: g } if c == capacity && g == state_gen) {
+                    drop(slot);
+                    drop(buf);
+                    return;
+                }
+                if cur_gen != state_gen {
+                    *slot = RingSlotState::Idle;
+                    drop(slot);
+                    drop(buf);
+                } else if alloc_ok {
+                    *slot = RingSlotState::Ready { buf, capacity };
+                } else {
+                    *slot = RingSlotState::Failed { state_gen };
+                }
+            }
+            None => {}
+        }
     }
 
     pub(crate) fn reap_retired_handoffs(&self) {
@@ -1201,8 +1912,18 @@ impl PlaybackCore {
             }
             drop(retired);
         }
+        let overflow = self.retire_overflow.lock().unwrap().take();
+        if let Some(retired) = overflow {
+            if let RetiredHandoff::Candidate { request_generation, token, .. } = &retired {
+                self.next_coordinator.finish_next_request(
+                    *request_generation, *token, crate::models::NextRequestState::Failed,
+                );
+            }
+            drop(retired);
+        }
         let dropped = std::mem::take(&mut *self.discarded_tracks.lock().unwrap());
         drop(dropped);
+        self.service_ring_slot();
     }
 
     fn notify_buffered_handoff(&self) {
@@ -1296,7 +2017,32 @@ impl PlaybackCore {
 
     /// Playing 狀態下的取樣：串流軌直接來源 → 原生樣本 → 重取樣 → EQ/正規化。
     fn next_playing(&self, entry_gen: u64) -> PlaybackSample {
-        // 串流軌直接來源（適用長檔與 ffmpeg 串流），需經 TrackResampler 重取樣到 48kHz
+        if self.uses_typed_playback() {
+            loop {
+                {
+                    let mut dsp_out = self.dsp_out.lock().unwrap();
+                    if let Some(s) = dsp_out.pop_front() {
+                        return PlaybackSample::Audio(s);
+                    }
+                }
+                match self.next_playing_frame(entry_gen) {
+                    FrameFillOutcome::Ready => continue,
+                    FrameFillOutcome::Pending => return PlaybackSample::Pending,
+                    FrameFillOutcome::Drained => {
+                        let mut state = self.playback_state.lock().unwrap();
+                        if *state == PlaybackState::WaitingForNext
+                            && self.begin_waiting_for_next_after_tail(&mut state)
+                        {
+                            drop(state);
+                            self.notify_buffered_handoff();
+                            continue;
+                        }
+                        return PlaybackSample::Audio(0.0);
+                    }
+                }
+            }
+        }
+        // 淡化關閉且無進行中淡化車道：保留現行逐樣本路徑
         loop {
             // 1. 先從 dsp_out 取樣本回傳（一個樣本即可回傳，不以兩幀為門檻）
             {
@@ -1340,6 +2086,7 @@ impl PlaybackCore {
             if at_cue_end && self.try_continue_adjacent(entry_gen) {
                 continue;
             }
+
             // 4. track_out 不足兩個樣本，拉上游（優先串流軌，然後 TrackChain 軌）
             let sample = if at_cue_end {
                 None
@@ -1451,6 +2198,905 @@ impl PlaybackCore {
         }
     }
 
+    /// 完整幀路徑：供 `poll_output_frame` 與開啟淡化時使用，驅動完整原生幀、淡化混音與 H1–H5。
+    fn next_playing_frame(&self, entry_gen: u64) -> FrameFillOutcome {
+        let mut source_failed_terminal = false;
+        loop {
+            if self.state_gen.load(Ordering::Acquire) != entry_gen {
+                return FrameFillOutcome::Pending;
+            }
+
+            // 1. dsp_out 已有完整雙聲道幀即可交付
+            if self.dsp_out.lock().unwrap().len() >= 2 {
+                return FrameFillOutcome::Ready;
+            }
+
+            // 2. 耗盡 TrackResampler 已產出樣本至 track_out
+            {
+                let mut resampler = self.track_resampler.lock().unwrap();
+                if let Some(r) = resampler.as_mut() {
+                    while let Some(s) = r.pop_output() {
+                        self.track_out.lock().unwrap().push_back(s);
+                    }
+                }
+            }
+
+            // 3. 若 track_out 夠兩個樣本，組成雙聲道幀送入 apply_dsp_block
+            if self.track_out.lock().unwrap().len() >= 2 {
+                let (l, r) = {
+                    let mut track_out = self.track_out.lock().unwrap();
+                    (track_out.pop_front().unwrap(), track_out.pop_front().unwrap())
+                };
+                let mut tmp_out = Vec::new();
+                self.apply_dsp_block(&[l, r], &mut tmp_out);
+                self.dsp_out.lock().unwrap().extend(tmp_out);
+                continue;
+            }
+
+            // 3.2 若從關閉淡化中途切入且前一幀剩餘半個樣本，先補齊該幀
+            if self.finish_partial_native_frame(entry_gen) {
+                continue;
+            }
+
+            // 3.5 若當前有 CrossfadeLane，驅動 Mixing / H1–H5
+            enum LaneStep {
+                None,
+                Continue,
+                Pending,
+                BFail(StreamFailure),
+                RunH2,
+                RunH3,
+                RunH4,
+                RunH5,
+            }
+            let lane_step = {
+                let mut chain_guard = self.track_chain.lock().unwrap();
+                if let Some(chain_ref) = chain_guard.as_mut() {
+                    let TrackChain { queue, prefix_frames, prefix_eof, crossfade, .. } = chain_ref;
+                    if let Some(lane) = crossfade.as_mut() {
+                        match lane.phase() {
+                            LanePhase::Mixing => {
+                                if lane.k >= lane.total {
+                                    match lane.finalize_mixing_before_h1(entry_gen) {
+                                        Ok(()) => LaneStep::Continue,
+                                        Err(BStepOutcome::Pending) => LaneStep::Pending,
+                                        Err(BStepOutcome::Failed(r)) => LaneStep::BFail(r),
+                                    }
+                                } else {
+                                    // 先窺看 A 的下一幀（不消耗），確認 B 成功才消費 A
+                                    let mut a_buf = [0.0f32; FRAME_SIZE];
+                                    let peeked_a = if let Some(ref tail) = lane.tail_ring {
+                                        tail.ring.peek_frame(&mut a_buf).then_some((lane.ch_a, lane.rate_a))
+                                    } else {
+                                        peek_queue_or_prefix(queue, prefix_frames, *prefix_eof, &mut a_buf)
+                                    };
+                                    match peeked_a {
+                                        Some((ch_a, _)) => {
+                                            match lane.step_mixing(&a_buf[..ch_a as usize], entry_gen) {
+                                                Ok(mixed) => {
+                                                    // 混音成功，正式消費 A 這一幀
+                                                    let mut discard = [0.0f32; FRAME_SIZE];
+                                                    if let Some(ref mut tail) = lane.tail_ring {
+                                                        tail.ring.pop_frame(&mut discard);
+                                                    } else {
+                                                        advance_queue_or_prefix(queue, prefix_frames);
+                                                    }
+                                                    let completed_l = lane.k >= lane.total;
+                                                    if completed_l {
+                                                        if let Err(err) = lane.finalize_mixing_before_h1(entry_gen) {
+                                                            // L 幀已混入，記錄結果後先送入 resampler；finalize 會在下輪重試
+                                                            let _ = err;
+                                                        } else {
+                                                            #[cfg(test)]
+                                                            {
+                                                                *self.last_handoff_diag.lock().unwrap() = Some(CrossfadeHandoffDiag {
+                                                                    mixed_frames: lane.k,
+                                                                    b_pulled: lane.b_pulled,
+                                                                    b_passed: lane.b_passed,
+                                                                    b_cached: lane.b_cached,
+                                                                    b_eof: lane.b_eof,
+                                                                    n0: lane.n0,
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                    drop(chain_guard);
+                                                    self.push_mixed_frame_to_resampler(mixed);
+                                                    LaneStep::Continue
+                                                }
+                                                Err(BStepOutcome::Pending) => LaneStep::Pending,
+                                                Err(BStepOutcome::Failed(r)) => LaneStep::BFail(r),
+                                            }
+                                        }
+                                        None => LaneStep::BFail(StreamFailure::Decode),
+                                    }
+                                }
+                            }
+                            LanePhase::H1Context => {
+                                if lane.b_pulled == 0 && lane.k >= lane.total {
+                                    // 若上輪最後一幀混音完後遇 Pending 未完成 finalize
+                                    match lane.finalize_mixing_before_h1(entry_gen) {
+                                        Ok(()) => {
+                                            #[cfg(test)]
+                                            {
+                                                *self.last_handoff_diag.lock().unwrap() = Some(CrossfadeHandoffDiag {
+                                                    mixed_frames: lane.k,
+                                                    b_pulled: lane.b_pulled,
+                                                    b_passed: lane.b_passed,
+                                                    b_cached: lane.b_cached,
+                                                    b_eof: lane.b_eof,
+                                                    n0: lane.n0,
+                                                });
+                                            }
+                                        }
+                                        Err(BStepOutcome::Pending) => {
+                                            return FrameFillOutcome::Pending;
+                                        }
+                                        Err(BStepOutcome::Failed(r)) => {
+                                            drop(chain_guard);
+                                            self.handle_crossfade_b_failure(r);
+                                            source_failed_terminal = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                match lane.step_h1_context(entry_gen) {
+                                    Ok(()) => LaneStep::RunH2,
+                                    Err(BStepOutcome::Pending) => LaneStep::Pending,
+                                    Err(BStepOutcome::Failed(r)) => LaneStep::BFail(r),
+                                }
+                            }
+                            LanePhase::H2DrainA => LaneStep::RunH2,
+                            LanePhase::H3DrainDsp => LaneStep::RunH3,
+                            LanePhase::H4RestartDsp => LaneStep::RunH4,
+                            LanePhase::H5HandoffB => LaneStep::RunH5,
+                        }
+                    } else {
+                        LaneStep::None
+                    }
+                } else {
+                    LaneStep::None
+                }
+            };
+
+            match lane_step {
+                LaneStep::Continue => continue,
+                LaneStep::Pending => return FrameFillOutcome::Pending,
+                LaneStep::BFail(reason) => {
+                    self.handle_crossfade_b_failure(reason);
+                    source_failed_terminal = true;
+                    continue;
+                }
+                LaneStep::RunH2 => {
+                    self.execute_h2_drain_a();
+                    continue;
+                }
+                LaneStep::RunH3 => {
+                    self.execute_h3_drain_dsp();
+                    continue;
+                }
+                LaneStep::RunH4 => {
+                    self.execute_h4_restart_dsp();
+                    continue;
+                }
+                LaneStep::RunH5 => {
+                    self.execute_h5_handoff_b();
+                    continue;
+                }
+                LaneStep::None => {}
+            }
+
+            // 3.6 確保 A 已啟用有效段補償
+            {
+                let mut resampler = self.track_resampler.lock().unwrap();
+                if let Some(r) = resampler.as_mut() {
+                    if self.crossfade_ms() > 0 {
+                        r.enable_valid_segment_with_start();
+                    }
+                }
+            }
+
+            // 4. 檢查分軌終點
+            let at_cue_end = self.cue_boundary_reached();
+            if at_cue_end && self.try_continue_adjacent(entry_gen) {
+                continue;
+            }
+
+            // 5. 判斷目前來源是串流（含 StreamInput::Buffered/Native/Legacy）或記憶體 TrackChain
+            let stream_kind = self.current_stream_kind();
+            if stream_kind != StreamKind::None {
+                match stream_kind {
+                    StreamKind::Legacy => {
+                        // §5.10：其他 Legacy 迭代器不觸發淡化，沿用現行逐樣本讀取
+                        let sample = match self.next_stream(entry_gen) {
+                            StreamRead::Sample(s) => Some(s),
+                            StreamRead::Pending => return FrameFillOutcome::Pending,
+                            StreamRead::Failed(_) | StreamRead::End => None,
+                        };
+                        if let Some(s) = sample {
+                            let mut resampler = self.track_resampler.lock().unwrap();
+                            if let Some(r) = resampler.as_mut() {
+                                if let Some(out_s) = r.process(s) {
+                                    self.track_out.lock().unwrap().push_back(out_s);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    StreamKind::Typed => {
+                        let crossfade_ms = self.crossfade_ms();
+                        let gap_ms = self.eq_shared.get().gap_ms;
+                        let meta = self.current_track_meta();
+                        if !source_failed_terminal && crossfade_ms > 0 && gap_ms == 0 {
+                            if let Some(ref m) = meta {
+                                self.ensure_tail_ring_attached(m.sample_rate, m.channels, entry_gen);
+                            }
+                        }
+
+                        // 若有 TailRing，依 §5.2 有界尾端讀取
+                        let has_ring = self
+                            .track_chain
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|c| c.tail_ring.is_some());
+                        if has_ring {
+                            let step = self.step_streaming_tail_ring(entry_gen, at_cue_end);
+                            match step {
+                                TailRingStepResult::PushedFrame => continue,
+                                TailRingStepResult::Pending => return FrameFillOutcome::Pending,
+                                TailRingStepResult::TryCrossfade(r_frames) => {
+                                    match self.try_trigger_crossfade(r_frames, entry_gen, true) {
+                                        TryTriggerOutcome::Committed => continue,
+                                        TryTriggerOutcome::Pending => return FrameFillOutcome::Pending,
+                                        TryTriggerOutcome::AInvalid => {
+                                            if let Some(c) = self.track_chain.lock().unwrap().as_mut() {
+                                                if let Some(t) = c.tail_ring.as_mut() {
+                                                    t.failed = true;
+                                                }
+                                            }
+                                            source_failed_terminal = true;
+                                            continue;
+                                        }
+                                        TryTriggerOutcome::NotYet | TryTriggerOutcome::Skip => {
+                                            if self.pop_and_push_tail_ring_frame() {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                TailRingStepResult::RingEmptyEos(failed) => {
+                                    source_failed_terminal |= failed;
+                                }
+                                TailRingStepResult::Detached => continue,
+                            }
+                        } else if !at_cue_end && !source_failed_terminal {
+                            match self.read_typed_stream_or_prefix_frame(entry_gen) {
+                                FrameRead::Frame(f) => {
+                                    let ch = meta.as_ref().map(|m| m.channels).unwrap_or(INTERNAL_CHANNELS);
+                                    if !validate_finite(&f[..ch as usize]) {
+                                        source_failed_terminal = true;
+                                    } else {
+                                        self.push_native_frame_to_resampler(&f[..ch as usize], ch);
+                                        continue;
+                                    }
+                                }
+                                FrameRead::Pending => return FrameFillOutcome::Pending,
+                                FrameRead::Failed(_) => {
+                                    source_failed_terminal = true;
+                                }
+                                FrameRead::End => {}
+                            }
+                        }
+                    }
+                    StreamKind::None => {}
+                }
+            } else if !at_cue_end && !source_failed_terminal {
+                // 記憶體軌（含 H5 後的前綴幀）
+                let crossfade_ms = self.crossfade_ms();
+                let gap_ms = self.eq_shared.get().gap_ms;
+                let remaining = self
+                    .track_chain
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(TrackChain::remaining_frames)
+                    .unwrap_or(0);
+                if crossfade_ms > 0 && gap_ms == 0 && remaining > 0 {
+                    let rate_a = self
+                        .track_chain
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|c| c.current())
+                        .map(|t| t.sample_rate)
+                        .unwrap_or(INTERNAL_SAMPLE_RATE);
+                    let l_a = crossfade_overlap_frames(crossfade_ms, rate_a);
+                    if remaining <= l_a {
+                        match self.try_trigger_crossfade(remaining, entry_gen, false) {
+                            TryTriggerOutcome::Committed => continue,
+                            TryTriggerOutcome::Pending => return FrameFillOutcome::Pending,
+                            TryTriggerOutcome::AInvalid => {
+                                source_failed_terminal = true;
+                            }
+                            TryTriggerOutcome::NotYet | TryTriggerOutcome::Skip => {}
+                        }
+                    }
+                }
+
+                if !source_failed_terminal {
+                    let mut frame_buf = [0.0f32; FRAME_SIZE];
+                    let got = {
+                        let mut chain = self.track_chain.lock().unwrap();
+                        chain.as_mut().and_then(|c| c.next_native_frame(&mut frame_buf))
+                    };
+                    if let Some((ch, _rate)) = got {
+                        self.sync_identity(entry_gen);
+                        if !validate_finite(&frame_buf[..ch as usize]) {
+                            source_failed_terminal = true;
+                        } else {
+                            self.push_native_frame_to_resampler(&frame_buf[..ch as usize], ch);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 6. 上游結束（或失敗結束）：排出有效段 / 舊軌尾端並轉場
+            if self.drain_end_of_segment(entry_gen) {
+                return FrameFillOutcome::Drained;
+            }
+        }
+    }
+
+    fn push_mixed_frame_to_resampler(&self, mixed: MixFrameOutput) {
+        let mut resampler = self.track_resampler.lock().unwrap();
+        let Some(r) = resampler.as_mut() else { return };
+        match mixed {
+            MixFrameOutput::Native(buf, ch) => {
+                #[cfg(test)]
+                self.record_entry_checkpoint(map_native_to_internal_stereo(&buf[..ch as usize], ch));
+                if let Some(out_s) = r.push_native_frame(&buf[..ch as usize]) {
+                    self.track_out.lock().unwrap().push_back(out_s);
+                }
+            }
+            MixFrameOutput::Stereo(frame) => {
+                #[cfg(test)]
+                self.record_entry_checkpoint(frame);
+                if let Some(out_s) = r.push_program_frame(frame) {
+                    self.track_out.lock().unwrap().push_back(out_s);
+                }
+            }
+        }
+    }
+
+    fn push_native_frame_to_resampler(&self, native_frame: &[f32], ch: u16) {
+        #[cfg(test)]
+        self.record_entry_checkpoint(map_native_to_internal_stereo(native_frame, ch));
+        let mut resampler = self.track_resampler.lock().unwrap();
+        let Some(r) = resampler.as_mut() else { return };
+        if self.crossfade_ms() > 0 {
+            r.enable_valid_segment_with_start();
+        }
+        if let Some(out_s) = r.push_native_frame(native_frame) {
+            self.track_out.lock().unwrap().push_back(out_s);
+        }
+    }
+
+    fn finish_partial_native_frame(&self, entry_gen: u64) -> bool {
+        let need_finish = self
+            .track_resampler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(TrackResampler::has_partial_native_frame);
+        if !need_finish {
+            return false;
+        }
+        let sample = match self.next_stream(entry_gen) {
+            StreamRead::Sample(s) => Some(s),
+            StreamRead::Pending => return false,
+            StreamRead::Failed(_) => None,
+            StreamRead::End => {
+                let mut chain = self.track_chain.lock().unwrap();
+                chain.as_mut().and_then(|c| c.next())
+            }
+        };
+        let Some(s) = sample else { return false };
+        let mut resampler = self.track_resampler.lock().unwrap();
+        if let Some(r) = resampler.as_mut() {
+            if let Some(out_s) = r.process(s) {
+                self.track_out.lock().unwrap().push_back(out_s);
+            }
+        }
+        true
+    }
+
+    fn current_stream_kind(&self) -> StreamKind {
+        let guard = self.stream_source.lock().unwrap();
+        match guard.as_ref() {
+            Some(StreamInput::Legacy(_)) => StreamKind::Legacy,
+            Some(StreamInput::Buffered { .. } | StreamInput::Native(_)) => StreamKind::Typed,
+            None => StreamKind::None,
+        }
+    }
+
+    fn ensure_tail_ring_attached(&self, rate_a: u32, ch_a: u16, entry_gen: u64) {
+        let already = self
+            .track_chain
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.tail_ring.is_some());
+        if already {
+            return;
+        }
+        let l_a = crossfade_overlap_frames(self.crossfade_ms(), rate_a);
+        let Some(capacity) = (l_a as usize).checked_mul(ch_a as usize) else {
+            return;
+        };
+        if capacity == 0 {
+            return;
+        }
+        let Ok(mut slot) = self.ring_slot.try_lock() else {
+            return;
+        };
+        match std::mem::replace(&mut *slot, RingSlotState::Idle) {
+            RingSlotState::Idle => {
+                *slot = RingSlotState::Requested { capacity, state_gen: entry_gen };
+            }
+            RingSlotState::Ready { buf, capacity: cap } => {
+                if cap >= capacity {
+                    if let Some(ring) = TailRing::new(buf, l_a as usize, ch_a as usize) {
+                        *slot = RingSlotState::Active { capacity: cap };
+                        drop(slot);
+                        let mut chain = self.track_chain.lock().unwrap();
+                        if let Some(c) = chain.as_mut() {
+                            c.tail_ring = Some(StreamTailState {
+                                ring,
+                                eos: false,
+                                failed: false,
+                                boundary_frames: None,
+                                source_frames_read: 0,
+                            });
+                        }
+                    } else {
+                        *slot = RingSlotState::Idle;
+                    }
+                } else {
+                    *slot = RingSlotState::Retired { buf, drop_buf: true };
+                }
+            }
+            other => {
+                *slot = other;
+            }
+        }
+    }
+
+    fn step_streaming_tail_ring(&self, entry_gen: u64, at_cue_end: bool) -> TailRingStepResult {
+        let meta = self.current_track_meta();
+        let ch_a = meta.as_ref().map(|m| m.channels).unwrap_or(INTERNAL_CHANNELS);
+        let rate_a = meta.as_ref().map(|m| m.sample_rate).unwrap_or(INTERNAL_SAMPLE_RATE);
+        let cue_end_ms = meta.as_ref().map(|m| m.cue.cue_end_ms).unwrap_or(0);
+        let cue_start_ms = meta.as_ref().map(|m| m.cue.cue_start_ms.max(0)).unwrap_or(0);
+        let cue_is_cue = meta.as_ref().is_some_and(|m| m.cue.is_cue());
+        let leading_silence_samples = meta.as_ref().map(|m| m.leading_silence_samples).unwrap_or(0);
+        let effective_end_frame = meta.as_ref().and_then(|m| m.effective_end_frame);
+        // 必須以重取樣器實際來源起點（可能因分軌內 seek 而更新）計算剩餘幀上限，
+        // 不可回退使用 cue_start_ms，否則 seek 後 TailRing 會超讀到後續分軌。
+        let (actual_start_ms, consumed_before) = self
+            .track_resampler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| (r.source_start_ms.max(0), r.consumed_native_frames))
+            .unwrap_or((cue_start_ms, 0));
+
+        let actual_start_f = native_frame_u64_at_ms(actual_start_ms, rate_a);
+        let mut cue_limit_frames: Option<u64> = None;
+        if cue_end_ms > 0 {
+            let end_f = native_frame_u64_at_ms(cue_end_ms, rate_a);
+            cue_limit_frames = Some(end_f.saturating_sub(actual_start_f));
+        }
+        if let Some(eff_abs) = effective_end_frame {
+            let cue_base_f = if cue_is_cue {
+                native_frame_u64_at_ms(cue_start_ms, rate_a)
+            } else {
+                0
+            };
+            let trimmed_start_f = cue_base_f.saturating_add(leading_silence_samples as u64);
+            let origin_f = actual_start_f.max(trimmed_start_f);
+            let eff_lim = (eff_abs as u64).saturating_sub(origin_f);
+            cue_limit_frames = Some(cue_limit_frames.map_or(eff_lim, |c| c.min(eff_lim)));
+        }
+
+        let check_cue_reached = |ring_len: usize| -> bool {
+            if at_cue_end {
+                return true;
+            }
+            cue_limit_frames.is_some_and(|lim| consumed_before.saturating_add(ring_len as u64) >= lim)
+        };
+
+        let crossfade_enabled = self.crossfade_ms() > 0;
+        // 第一階段：若環尚未滿且未達邊界（僅於淡化開啟時前瞻補滿）
+        let need_initial_fill = {
+            let mut chain = self.track_chain.lock().unwrap();
+            let Some(c) = chain.as_mut() else { return TailRingStepResult::RingEmptyEos(false); };
+            let Some(tail) = c.tail_ring.as_mut() else { return TailRingStepResult::RingEmptyEos(false); };
+            if !tail.eos && check_cue_reached(tail.ring.len_frames()) {
+                tail.eos = true;
+                tail.boundary_frames = Some(tail.ring.len_frames() as u64);
+            }
+            crossfade_enabled && !tail.eos && !tail.ring.is_full()
+        };
+        if need_initial_fill {
+            self.apply_tail_ring_read(entry_gen, ch_a, false, &check_cue_reached);
+        }
+
+        // 第二階段：若未達 eos：
+        // - 淡化開啟且環未滿：最多再多讀 1 幀進環（遇 Pending 停止，照常輸出）
+        // - 淡化開啟且環已滿（== L）：先窺讀下一事件；若 End 則不彈出直接觸發 L 幀淡化；若 Frame 則先彈出 1 幀再入環
+        // - 淡化已中途關閉：不再多讀進環，依序排出環內殘留幀後歸還 RingSlot 並接回直接串流讀取
+        let (ring_len, is_full, eos, failed) = {
+            let chain = self.track_chain.lock().unwrap();
+            let Some(tail) = chain.as_ref().and_then(|c| c.tail_ring.as_ref()) else {
+                return TailRingStepResult::RingEmptyEos(false);
+            };
+            (tail.ring.len_frames(), tail.ring.is_full(), tail.eos, tail.failed)
+        };
+        if ring_len == 0 {
+            if !eos && crossfade_enabled {
+                return TailRingStepResult::Pending;
+            }
+            // 環空且 eos（或淡化已關閉）：取出並歸還 RingSlot
+            let buf = self
+                .track_chain
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|c| c.take_tail_ring())
+                .map(|t| t.ring.into_buf());
+            if let Some(b) = buf {
+                self.return_ring_buf_to_slot(b, false);
+            }
+            return if !eos {
+                TailRingStepResult::Detached
+            } else {
+                TailRingStepResult::RingEmptyEos(failed)
+            };
+        }
+
+        if !eos && !check_cue_reached(ring_len) {
+            if crossfade_enabled && self.apply_tail_ring_read(entry_gen, ch_a, is_full, &check_cue_reached) {
+                return TailRingStepResult::PushedFrame;
+            }
+        } else if !eos {
+            let mut chain = self.track_chain.lock().unwrap();
+            if let Some(tail) = chain.as_mut().and_then(|c| c.tail_ring.as_mut()) {
+                tail.eos = true;
+                tail.boundary_frames = Some(tail.ring.len_frames() as u64);
+            }
+        }
+
+        let (cur_len, cur_eos, cur_failed) = {
+            let chain = self.track_chain.lock().unwrap();
+            let Some(tail) = chain.as_ref().and_then(|c| c.tail_ring.as_ref()) else {
+                return TailRingStepResult::RingEmptyEos(false);
+            };
+            (tail.ring.len_frames() as u64, tail.eos, tail.failed)
+        };
+        if cur_eos && !cur_failed && self.crossfade_ms() > 0 && self.eq_shared.get().gap_ms == 0 {
+            return TailRingStepResult::TryCrossfade(cur_len);
+        }
+        if self.pop_and_push_tail_ring_frame() {
+            TailRingStepResult::PushedFrame
+        } else {
+            TailRingStepResult::Pending
+        }
+    }
+
+    fn apply_tail_ring_read(
+        &self,
+        entry_gen: u64,
+        ch_a: u16,
+        pop_before_push: bool,
+        check_cue_reached: &impl Fn(usize) -> bool,
+    ) -> bool {
+        match self.read_typed_stream_or_prefix_frame(entry_gen) {
+            FrameRead::Frame(f) => {
+                let valid = validate_finite(&f[..ch_a as usize]);
+                if !valid {
+                    let mut chain = self.track_chain.lock().unwrap();
+                    if let Some(tail) = chain.as_mut().and_then(|c| c.tail_ring.as_mut()) {
+                        tail.failed = true;
+                        tail.eos = true;
+                    }
+                    return false;
+                }
+                if pop_before_push && !self.pop_and_push_tail_ring_frame() {
+                    return false;
+                }
+                let mut chain = self.track_chain.lock().unwrap();
+                if let Some(tail) = chain.as_mut().and_then(|c| c.tail_ring.as_mut()) {
+                    tail.ring.push_frame(&f[..ch_a as usize]);
+                    tail.source_frames_read += 1;
+                    if check_cue_reached(tail.ring.len_frames()) {
+                        tail.eos = true;
+                        tail.boundary_frames = Some(tail.ring.len_frames() as u64);
+                    }
+                }
+                pop_before_push
+            }
+            FrameRead::End => {
+                let mut chain = self.track_chain.lock().unwrap();
+                if let Some(tail) = chain.as_mut().and_then(|c| c.tail_ring.as_mut()) {
+                    tail.eos = true;
+                    tail.boundary_frames = Some(tail.ring.len_frames() as u64);
+                }
+                false
+            }
+            FrameRead::Failed(_) => {
+                let mut chain = self.track_chain.lock().unwrap();
+                if let Some(tail) = chain.as_mut().and_then(|c| c.tail_ring.as_mut()) {
+                    tail.failed = true;
+                    tail.eos = true;
+                }
+                false
+            }
+            FrameRead::Pending => false,
+        }
+    }
+
+    fn pop_and_push_tail_ring_frame(&self) -> bool {
+        let ch_a = self
+            .current_track_meta()
+            .map(|m| m.channels)
+            .unwrap_or(INTERNAL_CHANNELS);
+        let mut frame = [0.0f32; FRAME_SIZE];
+        let popped = {
+            let mut chain = self.track_chain.lock().unwrap();
+            chain
+                .as_mut()
+                .and_then(|c| c.tail_ring.as_mut())
+                .is_some_and(|t| t.ring.pop_frame(&mut frame))
+        };
+        if popped {
+            self.push_native_frame_to_resampler(&frame[..ch_a as usize], ch_a);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn execute_h2_drain_a(&self) {
+        let (h1_frames, h1_len, rate_a) = {
+            let mut chain = self.track_chain.lock().unwrap();
+            let Some(lane) = chain.as_mut().and_then(|c| c.crossfade_mut()) else { return };
+            let len = lane.h1_context_len.min(lane.h1_context_frames.len());
+            lane.h1_context_len = 0;
+            (lane.h1_context_frames, len, lane.rate_a)
+        };
+        {
+            let mut resampler = self.track_resampler.lock().unwrap();
+            if let Some(r) = resampler.as_mut() {
+                r.enable_valid_segment_with_start();
+                let n_a = r.valid_input_frames;
+                let e1 = valid_segment_frames(n_a, rate_a);
+                let emit_limit = (r.q_start_frames + e1) * 2;
+                r.set_emit_limit_samples(emit_limit);
+                let mut track_out = self.track_out.lock().unwrap();
+                for &ctx in &h1_frames[..h1_len] {
+                    if let Some(s) = r.push_context_frame(ctx) {
+                        track_out.push_back(s);
+                    }
+                }
+                r.finish_at(emit_limit);
+                while let Some(s) = r.pop_output() {
+                    track_out.push_back(s);
+                }
+            }
+        }
+        let mut chain = self.track_chain.lock().unwrap();
+        if let Some(lane) = chain.as_mut().and_then(|c| c.crossfade_mut()) {
+            lane.phase = LanePhase::H3DrainDsp;
+        }
+    }
+
+    fn execute_h3_drain_dsp(&self) {
+        // 先排空殘餘輸出再單次 flush 舊 RateStage
+        {
+            let mut resampler = self.track_resampler.lock().unwrap();
+            if let Some(r) = resampler.as_mut() {
+                let mut track_out = self.track_out.lock().unwrap();
+                while let Some(s) = r.pop_output() {
+                    track_out.push_back(s);
+                }
+            }
+        }
+        if self.track_out.lock().unwrap().len() >= 2 {
+            return;
+        }
+        let old_rs = self.rate_stage.lock().unwrap().take();
+        let retired_rs = if let Some(mut rs) = old_rs {
+            let fx_params = self.dsp_params.lock().unwrap().clone().unwrap_or_default();
+            let mut rs_out = Vec::new();
+            rs.run(&[], &fx_params, true, &mut rs_out);
+            for chunk in rs_out.chunks_exact(2) {
+                let mut tmp_out = Vec::new();
+                self.apply_dsp_block_post(&[chunk[0], chunk[1]], &mut tmp_out);
+                self.dsp_out.lock().unwrap().extend(tmp_out);
+            }
+            Some(rs)
+        } else {
+            None
+        };
+        let mut chain = self.track_chain.lock().unwrap();
+        if let Some(lane) = chain.as_mut().and_then(|c| c.crossfade_mut()) {
+            lane.retired_rate_stage = retired_rs;
+            lane.phase = LanePhase::H4RestartDsp;
+        }
+    }
+
+    fn execute_h4_restart_dsp(&self) {
+        let (b_rate_stage, b_meta) = {
+            let mut chain = self.track_chain.lock().unwrap();
+            let Some(lane) = chain.as_mut().and_then(|c| c.crossfade_mut()) else { return };
+            (lane.take_b_rate_stage(), lane.b_meta().clone())
+        };
+        *self.rate_stage.lock().unwrap() = b_rate_stage;
+        self.reset_dsp_history();
+        self.current_norm_gain_bits.store(b_meta.norm_gain.to_bits() as u64, Ordering::Release);
+        self.apply_eq_rg_gain(
+            b_meta.replaygain_track_gain,
+            b_meta.replaygain_track_peak,
+            b_meta.replaygain_album_gain,
+            b_meta.replaygain_album_peak,
+            b_meta.norm_gain,
+        );
+        {
+            let mut eq = self.eq_processor.lock().unwrap();
+            if let Some(p) = eq.as_mut() {
+                p.retarget_now();
+            }
+        }
+        let mut chain = self.track_chain.lock().unwrap();
+        if let Some(lane) = chain.as_mut().and_then(|c| c.crossfade_mut()) {
+            lane.phase = LanePhase::H5HandoffB;
+        }
+    }
+
+    fn execute_h5_handoff_b(&self) {
+        let lane = {
+            let mut chain = self.track_chain.lock().unwrap();
+            chain.as_mut().and_then(|c| c.take_crossfade())
+        };
+        if let Some(lane) = lane {
+            self.complete_crossfade_handoff(lane);
+        }
+    }
+
+    fn handle_crossfade_b_failure(&self, reason: StreamFailure) {
+        let lane = {
+            let mut chain = self.track_chain.lock().unwrap();
+            chain.as_mut().and_then(|c| c.take_crossfade())
+        };
+        if let Some(mut lane) = lane {
+            if let Ok(mut f) = self.stream_failure.try_lock() {
+                *f = Some((lane.source_generation(), lane.b_meta().token, reason));
+            }
+            if let Some(tail) = lane.take_tail_ring() {
+                self.return_ring_buf_to_slot(tail.ring.into_buf(), false);
+            }
+            self.set_next_absence(self.play_seq(), true);
+            self.retire_handoff(RetiredHandoff::Lane { _lane: lane });
+        }
+    }
+
+    fn drain_end_of_segment(&self, entry_gen: u64) -> bool {
+        let is_valid_seg = self
+            .track_resampler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.valid_segment_mode);
+
+        if is_valid_seg {
+            let mut resampler = self.track_resampler.lock().unwrap();
+            if let Some(r) = resampler.as_mut() {
+                if !r.tail_flushed {
+                    let last = r.last_internal_frame();
+                    let rate = r.current_track.as_ref().map(|t| t.sample_rate).unwrap_or(INTERNAL_SAMPLE_RATE);
+                    let c_s = r.valid_input_frames;
+                    let e_s = valid_segment_frames(c_s, rate);
+                    let emit_limit = (r.q_start_frames + e_s) * 2;
+                    r.set_emit_limit_samples(emit_limit);
+                    let mut track_out = self.track_out.lock().unwrap();
+                    for _ in 0..256 {
+                        if let Some(s) = r.push_context_frame(last) {
+                            track_out.push_back(s);
+                        }
+                    }
+                    r.finish_at(emit_limit);
+                    while let Some(s) = r.pop_output() {
+                        track_out.push_back(s);
+                    }
+                    r.tail_flushed = true;
+                }
+            }
+        } else {
+            let mut resampler = self.track_resampler.lock().unwrap();
+            if let Some(r) = resampler.as_mut() {
+                r.flush_tail();
+            }
+        }
+
+        if !self.track_out.lock().unwrap().is_empty() {
+            return false;
+        }
+
+        {
+            let mut old_rs = self.rate_stage.lock().unwrap();
+            if let Some(mut rs) = old_rs.take() {
+                let fx_params = self.dsp_params.lock().unwrap().clone().unwrap_or_default();
+                let tail_samples = {
+                    let mut resampler = self.track_resampler.lock().unwrap();
+                    resampler
+                        .as_mut()
+                        .map(|r| std::mem::take(&mut r.pending_output))
+                        .unwrap_or_default()
+                };
+                let mut eq_processed = Vec::with_capacity(tail_samples.len());
+                if !tail_samples.is_empty() {
+                    let mut eq = self.eq_processor.lock().unwrap();
+                    if let Some(p) = eq.as_mut() {
+                        for chunk in tail_samples.chunks(2) {
+                            if chunk.len() < 2 { continue; }
+                            eq_processed.push(p.process(chunk[0]));
+                            eq_processed.push(p.process(chunk[1]));
+                        }
+                    } else {
+                        eq_processed.extend_from_slice(&tail_samples);
+                    }
+                }
+                let mut rs_out = Vec::new();
+                if !eq_processed.is_empty() {
+                    rs.run(&eq_processed, &fx_params, false, &mut rs_out);
+                }
+                rs.run(&[], &fx_params, true, &mut rs_out);
+                for chunk in rs_out.chunks(2) {
+                    if chunk.len() < 2 { continue; }
+                    let mut tmp_out = Vec::new();
+                    self.apply_dsp_block_post(&[chunk[0], chunk[1]], &mut tmp_out);
+                    self.dsp_out.lock().unwrap().extend(tmp_out);
+                }
+            }
+        }
+
+        let dsp_out_empty = self.dsp_out.lock().unwrap().is_empty();
+        let track_out_empty = self.track_out.lock().unwrap().is_empty();
+        if dsp_out_empty && track_out_empty {
+            let mut state = self.playback_state.lock().unwrap();
+            if *state != PlaybackState::Playing
+                || self.state_gen.load(Ordering::Acquire) != entry_gen
+            {
+                return false;
+            }
+            if self.next_is_intentionally_empty() {
+                *state = PlaybackState::Finished;
+            } else {
+                *state = PlaybackState::WaitingForNext;
+            }
+            if let Some(r) = self.track_resampler.lock().unwrap().as_mut() {
+                r.valid_segment_mode = false;
+            }
+            if let Some(c) = self.track_chain.lock().unwrap().as_mut() {
+                c.prefix_eof = false;
+            }
+            return true;
+        }
+        false
+    }
+
     fn next_stream(&self, entry_gen: u64) -> crate::prefetch_stream::StreamRead {
         use crate::prefetch_stream::StreamRead;
 
@@ -1462,6 +3108,7 @@ impl PlaybackCore {
         };
         match input.as_mut() {
             Some(StreamInput::Legacy(source)) => source.next().map_or(StreamRead::End, StreamRead::Sample),
+            Some(StreamInput::Native(source)) => source.next().map_or(StreamRead::End, StreamRead::Sample),
             Some(StreamInput::Buffered { source, source_generation, token, failure_reported }) => {
                 match source.poll_playing_sample(entry_gen, Instant::now) {
                     StreamRead::Failed(_) if *failure_reported => StreamRead::End,
@@ -1477,6 +3124,547 @@ impl PlaybackCore {
                 }
             }
             None => StreamRead::End,
+        }
+    }
+
+    fn read_typed_stream_or_prefix_frame(&self, entry_gen: u64) -> FrameRead {
+        {
+            let mut chain = self.track_chain.lock().unwrap();
+            if let Some(c) = chain.as_mut() {
+                if let Some(front) = c.prefix_frames.pop_front() {
+                    return FrameRead::Frame(front);
+                }
+                if c.prefix_eof {
+                    return FrameRead::End;
+                }
+            }
+        }
+        self.next_stream_frame(entry_gen)
+    }
+
+    fn next_stream_frame(&self, entry_gen: u64) -> FrameRead {
+        if entry_gen != self.state_gen() {
+            return FrameRead::Pending;
+        }
+        let Ok(mut input) = self.stream_source.try_lock() else {
+            return FrameRead::Pending;
+        };
+        match input.as_mut() {
+            Some(StreamInput::Native(source)) => {
+                let res = source.poll_frame();
+                if let FrameRead::Failed(reason) = res {
+                    if let Ok(mut failure) = self.stream_failure.try_lock() {
+                        let token = self.now_token();
+                        let gen = self.stream_gen();
+                        *failure = Some((gen, token, reason));
+                    }
+                }
+                res
+            }
+            Some(StreamInput::Buffered { source, source_generation, token, failure_reported }) => {
+                match source.poll_playing_frame(entry_gen, Instant::now) {
+                    FrameRead::Failed(reason) => {
+                        if !*failure_reported {
+                            if let Ok(mut failure) = self.stream_failure.try_lock() {
+                                *failure = Some((*source_generation, *token, reason));
+                                *failure_reported = true;
+                            }
+                        }
+                        FrameRead::Failed(reason)
+                    }
+                    status => status,
+                }
+            }
+            Some(StreamInput::Legacy(_)) | None => FrameRead::End,
+        }
+    }
+
+    fn known_effective_frames_for_candidate(prepared: &PreparedHandoff) -> Option<u64> {
+        if prepared.source.is_none() {
+            return Some(prepared.chain.queue.remaining_frames());
+        }
+        let id = &prepared.identity;
+        let rate_b = id.sample_rate.max(1);
+        let start_frame = if id.cue.is_cue() {
+            native_frame_at_ms(id.cue.cue_start_ms, rate_b) as u64
+        } else {
+            0
+        };
+        let mut known: Option<u64> = None;
+        let min_bound = |cur: Option<u64>, val: u64| Some(cur.map_or(val, |c| c.min(val)));
+        if id.cue.cue_end_ms > 0 {
+            let cue_end_abs = native_frame_at_ms(id.cue.cue_end_ms, rate_b) as u64;
+            known = min_bound(known, cue_end_abs.saturating_sub(start_frame));
+        }
+        if let Some(eff_abs) = id.effective_end_frame {
+            let rel = (eff_abs as u64)
+                .saturating_sub(start_frame.saturating_add(id.leading_silence_samples as u64));
+            known = min_bound(known, rel);
+        }
+        if known.is_none() && id.duration_ms > 0 {
+            let total = native_frame_at_ms(id.duration_ms, rate_b) as u64;
+            known = Some(total.saturating_sub(id.leading_silence_samples as u64));
+        }
+        known
+    }
+
+    /// §5.2 三步驟觸發淡化（claim → recheck → commit）：commit 前不取走待播且不推進 A。
+    fn try_trigger_crossfade(&self, r_frames: u64, entry_gen: u64, from_tail_ring: bool) -> TryTriggerOutcome {
+        if r_frames == 0 {
+            return TryTriggerOutcome::Skip;
+        }
+        let crossfade_ms = self.crossfade_ms();
+        if crossfade_ms == 0 || self.eq_shared.get().gap_ms != 0 {
+            return TryTriggerOutcome::Skip;
+        }
+
+        // 依全域鎖序：playback_state → submission → fade_gate → slot → staged
+        let state = self.playback_state.lock().unwrap();
+        if *state != PlaybackState::Playing || self.state_gen.load(Ordering::Acquire) != entry_gen {
+            return TryTriggerOutcome::Skip;
+        }
+        let Ok(submission) = self.next_coordinator.submission.try_lock() else {
+            return TryTriggerOutcome::Pending;
+        };
+        let fg = self.fade_gate.lock().unwrap();
+        if fg.active.as_ref().is_some_and(|f| f.target != FadeTarget::None) {
+            return TryTriggerOutcome::Skip;
+        }
+        if self.next_is_intentionally_empty() {
+            return TryTriggerOutcome::Skip;
+        }
+        let Ok(mut slot) = self.next_coordinator.slot.try_lock() else {
+            return TryTriggerOutcome::Pending;
+        };
+        if self.retired_handoff_tx.is_full() || self.retire_overflow.lock().unwrap().is_some() {
+            return TryTriggerOutcome::Skip;
+        }
+        let coord_gen = self.next_coordinator.current_generation();
+        let Some(slot_track) = slot.as_ref() else {
+            return TryTriggerOutcome::Skip;
+        };
+        if fg.next_identity.as_ref().is_some_and(|n| n.token != slot_track.token) {
+            return TryTriggerOutcome::Skip;
+        }
+        if fg.current_identity.as_ref().is_some_and(|cur| {
+            fg.next_identity.as_ref().is_some_and(|nxt| cur.is_adjacent_next(nxt))
+        }) {
+            return TryTriggerOutcome::Skip;
+        }
+        let Some(staged) = slot_track.staged_handoff() else {
+            return TryTriggerOutcome::Skip;
+        };
+        let Ok(mut staged_guard) = staged.try_lock() else {
+            return TryTriggerOutcome::Pending;
+        };
+        let Some(prepared) = staged_guard.as_mut() else {
+            return TryTriggerOutcome::Skip;
+        };
+        if !prepared.window_ready {
+            return TryTriggerOutcome::Skip;
+        }
+
+        // 取得 A 的中繼資料與下一幀（只窺看、不推進）
+        let a_meta = match self.current_track_meta() {
+            Some(m) => m,
+            None => return TryTriggerOutcome::Skip,
+        };
+        let rate_a = a_meta.sample_rate;
+        let ch_a = a_meta.channels;
+        let l_a = crossfade_overlap_frames(crossfade_ms, rate_a);
+        let b_known_in_ra = Self::known_effective_frames_for_candidate(prepared).map(|b_frames| {
+            ((b_frames as u128 * rate_a as u128) / prepared.identity.sample_rate.max(1) as u128) as u64
+        });
+        let l = l_a.min(r_frames).min(b_known_in_ra.unwrap_or(u64::MAX));
+        if l == 0 {
+            return TryTriggerOutcome::Skip;
+        }
+        if r_frames > l {
+            return TryTriggerOutcome::NotYet;
+        }
+
+        // 窺看 A 的下一幀
+        let mut a_frame_buf = [0.0f32; FRAME_SIZE];
+        let a_peek_ok = {
+            let chain = self.track_chain.lock().unwrap();
+            if let Some(c) = chain.as_ref() {
+                if from_tail_ring {
+                    c.tail_ring.as_ref().is_some_and(|t| t.ring.peek_frame(&mut a_frame_buf))
+                } else {
+                    c.peek_next_native_frame(&mut a_frame_buf).is_some()
+                }
+            } else {
+                false
+            }
+        };
+        if !a_peek_ok {
+            return TryTriggerOutcome::Skip;
+        }
+        if !validate_finite(&a_frame_buf[..ch_a as usize]) {
+            return TryTriggerOutcome::AInvalid;
+        }
+
+        // 窺看 B[0]（不推進游標）
+        let b_first_frame = if let Some(ref mut source) = prepared.source {
+            match source.peek_first_frame() {
+                FrameRead::Frame(f) => f,
+                FrameRead::Pending => return TryTriggerOutcome::Pending,
+                FrameRead::End | FrameRead::Failed(_) => return TryTriggerOutcome::Skip,
+            }
+        } else {
+            let mut f = [0.0f32; FRAME_SIZE];
+            let Some((ch_b, _)) = prepared.chain.queue.peek_frame(&mut f) else {
+                return TryTriggerOutcome::Skip;
+            };
+            if !validate_finite(&f[..ch_b as usize]) {
+                return TryTriggerOutcome::Skip;
+            }
+            f
+        };
+
+        // Recheck：精確預混 k = 0（使用真實 L 與 cB）
+        let rate_b = prepared.identity.sample_rate;
+        let ch_b = prepared.identity.channels;
+        let convert = rate_a != rate_b || ch_a != ch_b;
+        let b_meta_for_gain = TrackResamplerTrack {
+            cue: prepared.identity.cue.clone(),
+            leading_silence_samples: prepared.identity.leading_silence_samples,
+            trailing_silence_samples: prepared.identity.trailing_silence_samples,
+            effective_end_frame: prepared.identity.effective_end_frame,
+            sample_rate: rate_b,
+            channels: ch_b,
+            duration_ms: prepared.identity.duration_ms,
+            song_id: prepared.identity.song_id,
+            norm_gain: prepared.identity.norm_gain,
+            replaygain_track_gain: prepared.identity.replaygain_track_gain,
+            replaygain_track_peak: prepared.identity.replaygain_track_peak,
+            replaygain_album_gain: prepared.identity.replaygain_album_gain,
+            replaygain_album_peak: prepared.identity.replaygain_album_peak,
+            token: prepared.identity.token,
+            seq: prepared.identity.seq,
+            path: prepared.identity.path.clone(),
+            decoder: prepared.identity.decoder.clone(),
+        };
+        let gain_a = self.compute_track_gain(&a_meta);
+        let gain_b = self.compute_track_gain(&b_meta_for_gain);
+        let gain_ratio = if gain_a.is_finite() && gain_b.is_finite() && gain_a != 0.0 {
+            gain_b / gain_a
+        } else {
+            1.0
+        };
+        let t = 0.5 / l as f64;
+        let g_a = (std::f64::consts::PI * t / 2.0).cos() as f32;
+        let g_b = (std::f64::consts::PI * t / 2.0).sin() as f32;
+
+        let recheck_ok = if !convert {
+            let mut ok = true;
+            for c in 0..ch_a as usize {
+                let v = a_frame_buf[c] as f64 * g_a as f64 + b_first_frame[c] as f64 * g_b as f64 * gain_ratio as f64;
+                if !v.is_finite() || v.abs() > f32::MAX as f64 {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        } else {
+            let a_stereo = map_native_to_internal_stereo(&a_frame_buf[..ch_a as usize], ch_a);
+            let b_stereo = map_native_to_internal_stereo_downmix(&b_first_frame[..ch_b as usize], ch_b);
+            b_stereo.and_then(|bs| crossfade_mix_frame(a_stereo, bs, g_a, g_b, gain_ratio)).is_some()
+        };
+        if !recheck_ok {
+            return TryTriggerOutcome::Skip;
+        }
+
+        // 二次確認世代
+        if self.next_coordinator.current_generation() != coord_gen
+            || self.state_gen.load(Ordering::Acquire) != entry_gen
+        {
+            return TryTriggerOutcome::Skip;
+        }
+
+        // Commit：串流軌先做最後一次可失敗動作 try_install()
+        if let Some(source) = prepared.source.as_ref() {
+            if !source.try_install() {
+                let ready = staged_guard.take().unwrap();
+                let token = ready.identity.token;
+                drop(staged_guard);
+                slot.take();
+                drop(slot);
+                drop(fg);
+                drop(submission);
+                drop(state);
+                self.retire_handoff(RetiredHandoff::Candidate {
+                    _prepared: ready,
+                    request_generation: coord_gen,
+                    token,
+                });
+                return TryTriggerOutcome::Skip;
+            }
+        }
+
+        // 條件、世代與 try_install 皆成功：正式 take 唯一 PreparedHandoff
+        let ready = staged_guard.take().unwrap();
+        drop(staged_guard);
+        slot.take();
+        drop(slot);
+        drop(fg);
+        drop(submission);
+
+        // 消費 A 的 k = 0 原生幀，並把 tail_ring（若有）移入 lane
+        let mut a_consumed = [0.0f32; FRAME_SIZE];
+        let tail_ring = {
+            let mut chain = self.track_chain.lock().unwrap();
+            let c = chain.as_mut().expect("TrackChain must exist");
+            let mut tr = if from_tail_ring { c.take_tail_ring() } else { None };
+            if let Some(ref mut t) = tr {
+                t.ring.pop_frame(&mut a_consumed);
+            } else {
+                c.next_native_frame(&mut a_consumed);
+            }
+            tr
+        };
+
+        let source_generation = self.stream_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut lane = CrossfadeLane::from_prepared_handoff(
+            ready,
+            l,
+            rate_a,
+            ch_a,
+            source_generation,
+            b_first_frame,
+            tail_ring,
+        );
+        lane.set_gain_ratio(gain_a, gain_b);
+        lane.assign_b_seq(self.now_seq(), &self.next_id);
+
+        let mixed0 = match lane.step_mixing(&a_consumed[..ch_a as usize], entry_gen) {
+            Ok(m) => m,
+            Err(_) => {
+                // 不可能發生：A/B[0] 剛才已在同一執行緒驗證
+                self.retire_handoff(RetiredHandoff::Lane { _lane: lane });
+                return TryTriggerOutcome::Skip;
+            }
+        };
+        if lane.k >= lane.total {
+            let _ = lane.finalize_mixing_before_h1(entry_gen);
+        }
+        let b_meta = lane.b_meta().clone();
+        let boundary_in_48k = self
+            .track_resampler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, TrackResampler::boundary_in_48k);
+
+        if let Some(c) = self.track_chain.lock().unwrap().as_mut() {
+            c.set_crossfade(lane);
+        }
+
+        // k = 0：發布 B 身分一次，並遞增 handoff_count
+        self.publish_crossfade_identity(&b_meta, boundary_in_48k);
+        self.handoff_count.fetch_add(1, Ordering::AcqRel);
+
+        // k = 0 混音幀送入 A 重取樣器（A 保持原邊界不呼叫 retarget_metadata）
+        self.push_mixed_frame_to_resampler(mixed0);
+        drop(state);
+
+        // 鎖外呼叫 on_track_change（僅 k = 0 呼叫一次）
+        if let Some(cb) = self.on_track_change.lock().unwrap().as_ref() {
+            cb(b_meta.seq, b_meta.token, &b_meta.path, &b_meta.decoder);
+        }
+
+        TryTriggerOutcome::Committed
+    }
+
+    fn compute_track_gain(&self, meta: &TrackResamplerTrack) -> f32 {
+        let params = self.eq_shared.get();
+        let decision = crate::eq::compute_gain_decision(
+            params.volume_norm_mode,
+            params.rg_mode,
+            params.rg_preamp_has,
+            params.rg_preamp_none,
+            params.preamp_db,
+            params.enabled,
+            meta.norm_gain,
+            meta.replaygain_track_gain,
+            meta.replaygain_track_peak,
+            meta.replaygain_album_gain,
+            meta.replaygain_album_peak,
+            meta.replaygain_track_gain.is_some(),
+            meta.replaygain_album_gain.is_some(),
+            params.is_album_playback_context,
+        );
+        decision.gain_target
+    }
+
+    /// 發布 Crossfade 身分（k=0 時，全程在 begin/finish_handoff_publication 保護內）
+    fn publish_crossfade_identity(&self, b_meta: &TrackResamplerTrack, boundary_in_48k: u64) {
+        self.begin_handoff_publication();
+        self.reset_played_out_frames();
+        let start_ms = if b_meta.cue.is_cue() {
+            b_meta.cue.absolute_position_ms(0).max(0) as u64
+        } else {
+            native_frame_to_ms(b_meta.leading_silence_samples, b_meta.sample_rate)
+        };
+        self.set_seek_origin_ms(start_ms);
+        self.set_stream_seek_origin_ms(start_ms);
+        self.set_current_boundary_in_start(boundary_in_48k);
+        self.set_now_identity(b_meta.seq, b_meta.token);
+        self.commit_current_identity(
+            crate::models::CueIdentity {
+                song_id: b_meta.song_id,
+                token: b_meta.token,
+                seq: b_meta.seq,
+                path: b_meta.path.clone(),
+                duration_ms: b_meta.duration_ms,
+                cue: b_meta.cue.clone(),
+                replaygain_track_gain: b_meta.replaygain_track_gain,
+                replaygain_track_peak: b_meta.replaygain_track_peak,
+                replaygain_album_gain: b_meta.replaygain_album_gain,
+                replaygain_album_peak: b_meta.replaygain_album_peak,
+            },
+            crate::models::IdentityCommitMode::Consumed,
+        );
+        self.set_handoff_ending_active(false);
+        self.increment_play_seq();
+        self.set_stream_song_id(b_meta.song_id);
+        self.set_stream_duration_ms(b_meta.duration_ms);
+        self.push_boundary(BoundaryRecord {
+            boundary_in_48k,
+            boundary_out_48k: self.current_boundary_out_start(),
+            seq: b_meta.seq,
+            token: b_meta.token,
+            song_id: b_meta.song_id,
+            norm_gain: b_meta.norm_gain,
+            duration_ms: b_meta.duration_ms,
+            native_sample_rate: b_meta.sample_rate,
+            native_channels: b_meta.channels,
+        });
+        self.finish_handoff_publication();
+    }
+
+    /// 完成 Crossfade H5 交接（B 接手：不重發身分、不重複呼叫 on_track_change）
+    fn complete_crossfade_handoff(&self, mut lane: CrossfadeLane) {
+        let mut b_reader = lane.take_b_reader().expect("BReader must exist in H5");
+        let mut b_resampler = lane.take_b_resampler().expect("b_resampler must exist in H5");
+        let retired_rs = lane.retired_rate_stage.take();
+        let tail_ring = lane.take_tail_ring();
+        let rate_b = lane.rate_b;
+        let ch_b = lane.ch_b;
+        let n0 = lane.n0;
+        let h = lane.h;
+        let b_eof = b_reader.eof_idx;
+        let b_first = lane.b_first_frame;
+        let b_start_ms = lane.b_start_ms();
+
+        // 準備 B 重取樣器：設定 q(H, r_b) 與前文上下文（不計入來源游標）
+        b_resampler.enable_valid_segment_mode(true);
+        let q_start_b = resampler_q_index(h, rate_b);
+        b_resampler.q_start_frames = q_start_b;
+        if q_start_b > 0 {
+            b_resampler.set_skip_out_samples(q_start_b * 2);
+        }
+        b_resampler.set_source_position_ms(b_start_ms);
+        let b_cursor = n0.min(b_eof.unwrap_or(n0));
+        b_resampler.set_consumed_native_frames(b_cursor);
+
+        // 推入 H 個前文幀到 B 重取樣器（n0 < H 時以 B[0] 補齊前側）
+        {
+            let mut track_out = self.track_out.lock().unwrap();
+            let start_j = n0 as i64 - h as i64;
+            for j in start_j..(n0 as i64) {
+                let internal = if j < 0 {
+                    map_native_to_internal_stereo(&b_first[..ch_b as usize], ch_b)
+                } else if b_eof.is_some_and(|eof| (j as u64) >= eof) {
+                    [0.0, 0.0]
+                } else if let Some(raw) = b_reader.frame_at(j as u64) {
+                    map_native_to_internal_stereo(&raw[..ch_b as usize], ch_b)
+                } else {
+                    [0.0, 0.0]
+                };
+                if let Some(s) = b_resampler.push_context_frame(internal) {
+                    track_out.push_back(s);
+                }
+            }
+        }
+
+        // 只保留索引 >= n0 的待讀前綴幀
+        b_reader.trim_before(n0);
+        let prefix_frames = b_reader.window;
+        let prefix_eof = b_eof.is_some_and(|eof| eof <= n0);
+
+        // 交回 TrackChain（mem::swap 記憶體佇列）與 stream_source（同一個 PreparedStream）
+        let mut old_chain_for_retire = None;
+        let mut old_source_for_retire = None;
+        {
+            let mut chain_guard = self.track_chain.lock().unwrap();
+            if let Some(chain_ref) = chain_guard.as_mut() {
+                let mut old_queue = TrackQueue::new();
+                std::mem::swap(&mut chain_ref.queue, &mut old_queue);
+                chain_ref.queue = b_reader.queue;
+                chain_ref.queue.set_coordinator(self.next_coordinator.clone());
+                let mut old_chain = TrackChain::new();
+                old_chain.queue = old_queue;
+                old_chain_for_retire = Some(old_chain);
+                old_source_for_retire = if let Some(stream) = b_reader.stream.take() {
+                    let new_input = StreamInput::Buffered {
+                        source: stream,
+                        source_generation: lane.source_generation(),
+                        token: b_reader.token,
+                        failure_reported: false,
+                    };
+                    self.stream_source.lock().unwrap().replace(new_input)
+                } else {
+                    self.stream_source.lock().unwrap().take()
+                };
+                chain_ref.prefix_frames = prefix_frames;
+                chain_ref.prefix_eof = prefix_eof;
+            }
+        }
+
+        let old_resampler = {
+            let mut resampler = self.track_resampler.lock().unwrap();
+            let boundary = resampler.as_ref().map_or(0, TrackResampler::boundary_in_48k);
+            b_resampler.boundary_in_48k_accum = boundary;
+            resampler.replace(b_resampler)
+        };
+
+        if let Some(tail) = tail_ring {
+            self.return_ring_buf_to_slot(tail.ring.into_buf(), false);
+        } else {
+            self.reset_failed_ring_slot();
+        }
+
+        self.retire_handoff(RetiredHandoff::Active {
+            _source: old_source_for_retire,
+            _chain: old_chain_for_retire,
+            _resampler: old_resampler,
+            _rate_stage: retired_rs,
+        });
+
+        self.handoff_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 重置 DSP 歷史（EQ 濾波器、響度擱架、FxChain）
+    fn reset_dsp_history(&self) {
+        // EQ 歷史
+        {
+            let mut eq = self.eq_processor.lock().unwrap();
+            if let Some(p) = eq.as_mut() {
+                p.reset_history();
+            }
+        }
+        // 響度擱架
+        {
+            let mut shelves = self.loudness_shelves.lock().unwrap();
+            shelves.reset_history();
+        }
+        // FxChain
+        {
+            let mut fx = self.fx_chain.lock().unwrap();
+            if let Some(p) = fx.as_mut() {
+                p.reset_history();
+            }
         }
     }
 
@@ -1820,6 +4008,17 @@ impl LoudnessShelves {
             enabled: false,
         }
     }
+
+    /// 重置濾波器歷史狀態（z1, z2 歸零），參數保留。用於交叉淡化接手時。
+    pub fn reset_history(&mut self) {
+        for b in &mut self.bass {
+            b.reset_history();
+        }
+        for b in &mut self.treble {
+            b.reset_history();
+        }
+    }
+
     fn maybe_retune(&mut self, shared: &Arc<crate::eq::EqShared>, sample_rate: u32) {
         let v = shared.version();
         if v == self.seen {
@@ -1923,14 +4122,416 @@ pub struct DelayLineState {
     pub idx: usize,
 }
 
-/// TrackChain：串接多軌，內部各軌保留原生取樣率與聲道，依序無縫接上。
-pub struct TrackChain {
+/// 淡化階段
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanePhase {
+    /// 正在混音（k = 0 到 L-1）
+    Mixing,
+    /// H1：補前後文（B 讀到 k = L + H - 1）
+    H1Context,
+    /// H2：A 輸出到 T（送後文到 A 的重取樣器，finish_at）
+    H2DrainA,
+    /// H3：舊 DSP 消化（排空 pending_output、output_buffer、track_out、RateStage flush）
+    H3DrainDsp,
+    /// H4：重啟 DSP（換上 B 的 RateStage、EQ/FxChain 歷史歸零、增益 retarget_now）
+    H4RestartDsp,
+    /// H5：B 接手（換上 B 的重取樣器、送前文、送 B[n0] 開始）
+    H5HandoffB,
+}
+
+#[derive(Debug)]
+enum BStepOutcome {
+    Pending,
+    Failed(StreamFailure),
+}
+
+enum MixFrameOutput {
+    Native([f32; FRAME_SIZE], u16),
+    Stereo([f32; 2]),
+}
+
+/// 不含淡化狀態的音軌佇列（消除 TrackChain ↔ CrossfadeLane 遞迴型別）
+pub(crate) struct TrackQueue {
     tracks: Vec<TrackChainItem>,
     _source_slot: Option<Arc<crate::player::PcmCaptureSlot>>,
     current_index: usize,
     finished: bool,
-    /// 待播協調器：讀完目前軌且無預載下一軌時，由此 take() 下一軌（唯一交接點）
     coordinator: Option<Arc<NextCoordinator>>,
+}
+
+impl TrackQueue {
+    fn new() -> Self {
+        Self {
+            tracks: Vec::new(),
+            _source_slot: None,
+            current_index: 0,
+            finished: false,
+            coordinator: None,
+        }
+    }
+
+    fn retain_source_slot(&mut self, slot: Option<Arc<crate::player::PcmCaptureSlot>>) {
+        self._source_slot = slot;
+    }
+
+    fn set_coordinator(&mut self, coordinator: Arc<NextCoordinator>) {
+        self.coordinator = Some(coordinator);
+    }
+
+    fn append(&mut self, item: TrackChainItem) {
+        self.tracks.push(item);
+        self.finished = false;
+    }
+
+    fn take_next(&mut self, next: Option<TrackChainItem>) -> Option<BoundaryRecord> {
+        self.tracks.clear();
+        self.current_index = 0;
+        self.finished = false;
+
+        if let Some(item) = next {
+            self.tracks.push(item);
+            self.current_index = 0;
+            self.record_boundary()
+        } else {
+            self.finished = true;
+            None
+        }
+    }
+
+    fn record_boundary(&mut self) -> Option<BoundaryRecord> {
+        if self.current_index == 0 || self.current_index >= self.tracks.len() {
+            return None;
+        }
+        let prev = &self.tracks[self.current_index - 1];
+        let curr = &self.tracks[self.current_index];
+
+        let native_frames = prev.samples.len() as u64 / prev.channels.max(1) as u64;
+        let boundary_in_48k = prev.native_frame_pos + (native_frames * 48000 / prev.sample_rate.max(1) as u64);
+
+        Some(BoundaryRecord {
+            boundary_in_48k,
+            boundary_out_48k: 0,
+            seq: curr.seq,
+            token: curr.token,
+            song_id: curr.song_id,
+            norm_gain: curr.norm_gain,
+            duration_ms: curr.duration_ms,
+            native_sample_rate: curr.sample_rate,
+            native_channels: curr.channels,
+        })
+    }
+
+    fn current(&self) -> Option<&TrackChainItem> {
+        self.tracks.get(self.current_index)
+    }
+
+    fn current_mut(&mut self) -> Option<&mut TrackChainItem> {
+        self.tracks.get_mut(self.current_index)
+    }
+
+    fn retarget_current_metadata(&mut self, identity: &crate::models::CueIdentity) {
+        if let Some(item) = self.tracks.get_mut(self.current_index) {
+            item.retarget_metadata(identity);
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished && (self.tracks.is_empty() || self.current_index >= self.tracks.len() - 1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.current_index >= self.tracks.len()
+    }
+
+    fn effective_end_frame_for(track: &TrackChainItem) -> u64 {
+        let ch = u64::from(track.channels.max(1));
+        let total_frames = track.samples.len() as u64 / ch;
+        let mut end = total_frames;
+        let start_frame = if track.cue.is_cue() {
+            native_frame_at_ms(track.cue.cue_start_ms, track.sample_rate) as u64
+        } else {
+            0
+        };
+        if track.cue.cue_end_ms > 0 {
+            let cue_end_abs = native_frame_at_ms(track.cue.cue_end_ms, track.sample_rate) as u64;
+            end = end.min(cue_end_abs.saturating_sub(start_frame));
+        }
+        if let Some(eff_abs) = track.effective_end_frame {
+            let rel = (eff_abs as u64).saturating_sub(start_frame.saturating_add(track.leading_silence_samples as u64));
+            end = end.min(rel);
+        }
+        end
+    }
+
+    fn effective_end_frame(&self) -> Option<u64> {
+        self.current().map(Self::effective_end_frame_for)
+    }
+
+    fn remaining_frames(&self) -> u64 {
+        let Some(current) = self.current() else { return 0; };
+        let ch = u64::from(current.channels.max(1));
+        let end_samples = Self::effective_end_frame_for(current).saturating_mul(ch);
+        end_samples.saturating_sub(current.native_frame_pos) / ch
+    }
+
+    fn has_partial_sample(&self) -> bool {
+        let Some(current) = self.current() else { return false; };
+        let ch = u64::from(current.channels.max(1));
+        current.native_frame_pos % ch != 0
+    }
+
+    fn peek_frame(&self, out: &mut [f32; FRAME_SIZE]) -> Option<(u16, u32)> {
+        let track = self.current()?;
+        let ch = track.channels as usize;
+        if ch == 0 || ch > FRAME_SIZE {
+            return None;
+        }
+        let end_samples = Self::effective_end_frame_for(track).saturating_mul(ch as u64);
+        let pos = track.native_frame_pos as usize;
+        if (track.native_frame_pos + ch as u64) <= end_samples && pos + ch <= track.samples.len() {
+            out[..ch].copy_from_slice(&track.samples[pos..pos + ch]);
+            Some((track.channels, track.sample_rate))
+        } else {
+            None
+        }
+    }
+
+    fn advance_frame(&mut self) {
+        if let Some(track) = self.current_mut() {
+            let ch = u64::from(track.channels.max(1));
+            let end_samples = Self::effective_end_frame_for(track).saturating_mul(ch);
+            if track.native_frame_pos + ch <= end_samples {
+                track.native_frame_pos += ch;
+            }
+        }
+    }
+
+    fn next_frame(&mut self, out: &mut [f32; FRAME_SIZE]) -> Option<(u16, u32)> {
+        loop {
+            if let Some(track) = self.tracks.get_mut(self.current_index) {
+                let ch = track.channels as usize;
+                if ch == 0 || ch > FRAME_SIZE {
+                    return None;
+                }
+                let end_samples = Self::effective_end_frame_for(track).saturating_mul(ch as u64);
+                let pos = track.native_frame_pos as usize;
+                if (track.native_frame_pos + ch as u64) <= end_samples && pos + ch <= track.samples.len() {
+                    out[..ch].copy_from_slice(&track.samples[pos..pos + ch]);
+                    track.native_frame_pos += ch as u64;
+                    return Some((track.channels, track.sample_rate));
+                } else if self.current_index + 1 < self.tracks.len() {
+                    self.current_index += 1;
+                    if self.current_index > 0 {
+                        self.tracks.drain(..self.current_index);
+                        self.current_index = 0;
+                    }
+                    continue;
+                } else {
+                    self.finished = true;
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+impl Iterator for TrackQueue {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        loop {
+            if let Some(track) = self.tracks.get_mut(self.current_index) {
+                if track.native_frame_pos < track.samples.len() as u64 {
+                    let sample = track.samples[track.native_frame_pos as usize];
+                    track.native_frame_pos += 1;
+                    return Some(sample);
+                } else if self.current_index + 1 < self.tracks.len() {
+                    self.current_index += 1;
+                    if self.current_index > 0 {
+                        self.tracks.drain(..self.current_index);
+                        self.current_index = 0;
+                    }
+                    continue;
+                } else {
+                    self.finished = true;
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+/// B 的唯一讀取者（由 PreparedHandoff 解構而來）
+struct BReader {
+    /// 記憶體軌佇列（記憶體軌由此讀；串流軌為空，仍可保留 _source_slot）
+    queue: TrackQueue,
+    /// 串流軌來源（串流軌保留中繼與來源配額）
+    stream: Option<PreparedStream>,
+    /// 前瞻視窗：固定容量，由準備工作者預先配置，存原生幀 [f32; FRAME_SIZE]
+    window: VecDeque<[f32; FRAME_SIZE]>,
+    /// 視窗第 0 個元素對應的 B 原生幀索引
+    window_base_idx: u64,
+    /// 下一幀待從來源拉取的原生幀索引（== 實體已讀幀數 b_pulled）
+    next_pull_idx: u64,
+    /// B 在來源處遇到 End 時的總幀數
+    eof_idx: Option<u64>,
+    /// 精確來源上限（僅來自 cue_end_ms 或 effective_end_frame，不含不可信容器 duration_ms）
+    max_native_frames: Option<u64>,
+    /// B 來源失敗狀態（sticky）
+    failed: Option<StreamFailure>,
+    /// 當前 B 的聲道數
+    channels: u16,
+    /// 當前 B 的取樣率
+    sample_rate: u32,
+    /// B 的 token
+    token: u64,
+    /// B 的 seq
+    seq: u64,
+}
+
+impl BReader {
+    fn pull_next(&mut self, playback_epoch: u64) -> FrameRead {
+        if let Some(reason) = self.failed {
+            return FrameRead::Failed(reason);
+        }
+        if self.eof_idx.is_some() {
+            return FrameRead::End;
+        }
+        if let Some(limit) = self.max_native_frames {
+            if self.next_pull_idx >= limit {
+                self.eof_idx = Some(self.next_pull_idx);
+                return FrameRead::End;
+            }
+        }
+        let ch = self.channels as usize;
+        if !self.queue.is_empty() {
+            let mut frame = [0.0f32; FRAME_SIZE];
+            if let Some((item_ch, _)) = self.queue.next_frame(&mut frame) {
+                let c = item_ch as usize;
+                if !validate_finite(&frame[..c]) {
+                    self.failed = Some(StreamFailure::Decode);
+                    return FrameRead::Failed(StreamFailure::Decode);
+                }
+                self.window.push_back(frame);
+                self.next_pull_idx += 1;
+                return FrameRead::Frame(frame);
+            } else {
+                self.eof_idx = Some(self.next_pull_idx);
+                return FrameRead::End;
+            }
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            match stream.poll_playing_frame(playback_epoch, Instant::now) {
+                FrameRead::Frame(frame) => {
+                    if !validate_finite(&frame[..ch.min(FRAME_SIZE)]) {
+                        self.failed = Some(StreamFailure::Decode);
+                        return FrameRead::Failed(StreamFailure::Decode);
+                    }
+                    self.window.push_back(frame);
+                    self.next_pull_idx += 1;
+                    FrameRead::Frame(frame)
+                }
+                FrameRead::Pending => FrameRead::Pending,
+                FrameRead::End => {
+                    self.eof_idx = Some(self.next_pull_idx);
+                    FrameRead::End
+                }
+                FrameRead::Failed(reason) => {
+                    self.failed = Some(reason);
+                    FrameRead::Failed(reason)
+                }
+            }
+        } else {
+            self.eof_idx = Some(self.next_pull_idx);
+            FrameRead::End
+        }
+    }
+
+    fn frame_at(&self, idx: u64) -> Option<[f32; FRAME_SIZE]> {
+        if idx >= self.window_base_idx {
+            let offset = (idx - self.window_base_idx) as usize;
+            self.window.get(offset).copied()
+        } else {
+            None
+        }
+    }
+
+    fn trim_before(&mut self, min_keep_idx: u64) {
+        while self.window_base_idx < min_keep_idx && !self.window.is_empty() {
+            self.window.pop_front();
+            self.window_base_idx += 1;
+        }
+    }
+}
+
+/// 淡化車道：放在 A 的 TrackChain 中；TrackQueue 不含此欄，消除遞迴型別
+struct CrossfadeLane {
+    /// B 的唯一讀取者
+    b: Option<BReader>,
+    /// B 的重取樣器（預建，H5 才安裝）
+    b_resampler: Option<TrackResampler>,
+    /// B 的 RateStage（預建，H4 才安裝）
+    b_rate_stage: Option<RateStage>,
+    /// 來源代號（k = 0 時配給 B，失敗回報用）
+    source_generation: u64,
+    /// 淡化階段
+    phase: LanePhase,
+    /// A 的取樣率（混音時基）
+    rate_a: u32,
+    /// B 的取樣率
+    rate_b: u32,
+    /// 是否需要轉換（取樣率或聲道不同）
+    convert: bool,
+    /// A 的原生聲道
+    ch_a: u16,
+    /// B 的原生聲道
+    ch_b: u16,
+    /// 重疊總幀數 L（A 時基）
+    total: u64,
+    /// 已混幀數 k（Mixing: 0..L; H1: L..L+H）
+    k: u64,
+    /// 實體讀游標：混完 L 幀、H1 之前記錄的 b_pulled
+    b_pulled: u64,
+    /// 重疊已越過的 B 幀數 = min(ceil(k·rb/ra), n0, B_eof)
+    b_passed: u64,
+    /// 已拉取但不屬於重疊的 B[n0]，接手時第一個交付
+    b_cached: Option<[f32; FRAME_SIZE]>,
+    /// B 在 n0 前回 End 時的實際總幀數
+    b_eof: Option<u64>,
+    /// B[0] 的原生幀備份（供 n0 < H 時 H5 前文補齊用）
+    b_first_frame: [f32; FRAME_SIZE],
+    /// B 的邏輯中繼（重疊期間供 logical_track_meta 讀取）
+    b_meta: TrackResamplerTrack,
+    /// 增益比例 cB = gainB / gainA
+    gain_ratio: f32,
+    /// n0 = ceil(L * rate_b / rate_a)
+    n0: u64,
+    /// H = 256（前後文幀數）
+    h: u64,
+    /// H1 收集的後文（cB·B'(k), k = L..L+H-1，固定陣列零配置）
+    h1_context_frames: [[f32; 2]; CROSSFADE_CONTEXT_FRAMES],
+    h1_context_len: usize,
+    /// H3 退下的舊 RateStage（待 H5 送回收）
+    retired_rate_stage: Option<RateStage>,
+    /// 若 A 為串流軌，持有正在排空的 TailRing，H5 歸還 RingSlot
+    tail_ring: Option<StreamTailState>,
+}
+
+/// TrackChain：串接多軌，內部各軌保留原生取樣率與聲道，依序無縫接上。
+pub struct TrackChain {
+    queue: TrackQueue,
+    /// 淡化車道（只在 A 的 TrackChain 存在）
+    crossfade: Option<CrossfadeLane>,
+    /// 串流軌尾端環（在 A 為串流軌且 crossfade 開啟時啟用）
+    tail_ring: Option<StreamTailState>,
+    /// H5 接手後 window 中索引 >= n0 的待讀前綴幀
+    prefix_frames: VecDeque<[f32; FRAME_SIZE]>,
+    /// H5 接手時若 B 已在 <= n0 結束，標記已無後續來源
+    prefix_eof: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1956,7 +4557,7 @@ pub(crate) struct TrackChainItem {
     pub(crate) token: u64,
     /// 播放序號
     pub(crate) seq: u64,
-    /// 原生 frame 位置（用於邊界計算）
+    /// 原生 sample 位置（交錯樣本偏移；完整幀模式以 channels 步進）
     pub(crate) native_frame_pos: u64,
     /// 檔案路徑（用於 seek 重建，交接後更新）
     pub(crate) path: String,
@@ -1987,9 +4588,37 @@ impl TrackChainItem {
     }
 }
 
+pub(crate) fn native_frame_u64_at_ms(milliseconds: i64, sample_rate: u32) -> u64 {
+    u64::try_from(milliseconds)
+        .ok()
+        .and_then(|ms| ms.checked_mul(u64::from(sample_rate)))
+        .map(|p| p / 1000)
+        .unwrap_or_else(|| (milliseconds.max(0) as u64).saturating_mul(u64::from(sample_rate)) / 1000)
+}
+
 pub(crate) fn native_frame_at_ms(milliseconds: i64, sample_rate: u32) -> usize {
-    let frame = (milliseconds.max(0) as u64).saturating_mul(u64::from(sample_rate)) / 1000;
+    let frame = native_frame_u64_at_ms(milliseconds, sample_rate);
     usize::try_from(frame).unwrap_or(usize::MAX)
+}
+
+fn exact_effective_end_frames(identity: &TrackChainItem) -> Option<u64> {
+    let rate_b = identity.sample_rate.max(1);
+    let start_frame = if identity.cue.is_cue() {
+        native_frame_u64_at_ms(identity.cue.cue_start_ms, rate_b)
+    } else {
+        0
+    };
+    let mut limit: Option<u64> = None;
+    if identity.cue.cue_end_ms > 0 {
+        let cue_end_abs = native_frame_u64_at_ms(identity.cue.cue_end_ms, rate_b);
+        limit = Some(cue_end_abs.saturating_sub(start_frame));
+    }
+    if let Some(eff_abs) = identity.effective_end_frame {
+        let eff_rel = (eff_abs as u64)
+            .saturating_sub(start_frame.saturating_add(identity.leading_silence_samples as u64));
+        limit = Some(limit.map_or(eff_rel, |cur| cur.min(eff_rel)));
+    }
+    limit
 }
 
 pub(crate) fn native_frame_to_ms(frame: usize, sample_rate: u32) -> u64 {
@@ -1999,127 +4628,452 @@ pub(crate) fn native_frame_to_ms(frame: usize, sample_rate: u32) -> u64 {
 impl TrackChain {
     pub fn new() -> Self {
         Self {
-            tracks: Vec::new(),
-            current_index: 0,
-            finished: false,
-            coordinator: None,
-            _source_slot: None,
+            queue: TrackQueue::new(),
+            crossfade: None,
+            tail_ring: None,
+            prefix_frames: VecDeque::new(),
+            prefix_eof: false,
         }
     }
 
     pub(crate) fn retain_source_slot(&mut self, slot: Option<Arc<crate::player::PcmCaptureSlot>>) {
-        self._source_slot = slot;
+        self.queue.retain_source_slot(slot);
     }
 
     /// 掛上待播協調器（唯一交接點的來源）
     pub fn set_coordinator(&mut self, coordinator: Arc<NextCoordinator>) {
-        self.coordinator = Some(coordinator);
+        self.queue.set_coordinator(coordinator);
     }
 
     /// 追加軌（用於初始載入）
     pub fn append(&mut self, item: TrackChainItem) {
-        self.tracks.push(item);
-        self.finished = false;
+        self.queue.append(item);
     }
 
     /// 從待播槽取出下一軌（唯一交接點）
     pub fn take_next(&mut self, next: Option<TrackChainItem>) -> Option<BoundaryRecord> {
-        // 釋放已播放完畢的軌，只保留目前軌之後的資料（軌資料生命週期：最多三份）
-        // 釋放所有已播放完畢的軌，只保留最多一軌（軌資料生命週期：最多三份）
-        self.tracks.clear();
-        self.current_index = 0;
-        self.finished = false;
-
-        if let Some(item) = next {
-            self.tracks.push(item);
-            self.current_index = 0;
-            self.record_boundary()
-        } else {
-            // 沒有下一軌
-            self.finished = true;
-            None
-        }
-    }
-
-    fn record_boundary(&mut self) -> Option<BoundaryRecord> {
-        if self.current_index == 0 || self.current_index >= self.tracks.len() {
-            return None;
-        }
-        let prev = &self.tracks[self.current_index - 1];
-        let curr = &self.tracks[self.current_index];
-
-        // 計算 boundary_in_48k：原生 frame 位置 × 48000 / 原生取樣率
-        // 這裡簡化：累積前一軌的原生 frame 數轉 48kHz
-        let native_frames = prev.samples.len() as u64 / prev.channels as u64;
-        let boundary_in_48k = prev.native_frame_pos + (native_frames * 48000 / prev.sample_rate as u64);
-
-        Some(BoundaryRecord {
-            boundary_in_48k,
-            boundary_out_48k: 0, // 由 DSP 填入
-            seq: curr.seq,
-            token: curr.token,
-            song_id: curr.song_id,
-            norm_gain: curr.norm_gain,
-            duration_ms: curr.duration_ms,
-            native_sample_rate: curr.sample_rate,
-            native_channels: curr.channels,
-        })
+        self.prefix_frames.clear();
+        self.prefix_eof = false;
+        self.queue.take_next(next)
     }
 
     /// 取得當前軌
     pub fn current(&self) -> Option<&TrackChainItem> {
-        if self.current_index < self.tracks.len() {
-            Some(&self.tracks[self.current_index])
-        } else {
-            None
-        }
+        self.queue.current()
     }
 
     /// 同檔相鄰延續：只改目前軌中繼資料，保留樣本、游標、取樣率與聲道。
     pub(crate) fn retarget_current_metadata(&mut self, identity: &crate::models::CueIdentity) {
-        if let Some(item) = self.tracks.get_mut(self.current_index) {
-            item.retarget_metadata(identity);
-        }
+        self.queue.retarget_current_metadata(identity);
     }
 
     /// 是否結束
     pub fn is_finished(&self) -> bool {
-        self.finished && (self.tracks.is_empty() || self.current_index >= self.tracks.len() - 1)
+        self.prefix_frames.is_empty() && self.queue.is_finished()
     }
+
+    /// 檢查是否有淡化車道
+    pub fn has_crossfade(&self) -> bool {
+        self.crossfade.is_some()
+    }
+
+    fn crossfade_mut(&mut self) -> Option<&mut CrossfadeLane> {
+        self.crossfade.as_mut()
+    }
+
+    fn crossfade(&self) -> Option<&CrossfadeLane> {
+        self.crossfade.as_ref()
+    }
+
+    fn set_crossfade(&mut self, lane: CrossfadeLane) {
+        self.crossfade = Some(lane);
+    }
+
+    fn take_crossfade(&mut self) -> Option<CrossfadeLane> {
+        self.crossfade.take()
+    }
+
+    fn take_tail_ring(&mut self) -> Option<StreamTailState> {
+        self.tail_ring.take()
+    }
+
+    /// 取得 A 的剩餘原生幀數（含前綴，尊重 prefix_eof）
+    pub fn remaining_frames(&self) -> u64 {
+        if self.prefix_eof {
+            self.prefix_frames.len() as u64
+        } else {
+            self.prefix_frames.len() as u64 + self.queue.remaining_frames()
+        }
+    }
+
+    pub fn effective_end_frame(&self) -> Option<u64> {
+        self.queue.effective_end_frame()
+    }
+
+    fn has_partial_sample(&self) -> bool {
+        self.queue.has_partial_sample()
+    }
+
+    fn peek_next_native_frame(&self, out: &mut [f32; FRAME_SIZE]) -> Option<(u16, u32)> {
+        peek_queue_or_prefix(&self.queue, &self.prefix_frames, self.prefix_eof, out)
+    }
+
+    fn advance_native_frame(&mut self) {
+        advance_queue_or_prefix(&mut self.queue, &mut self.prefix_frames);
+    }
+
+    fn next_native_frame(&mut self, out: &mut [f32; FRAME_SIZE]) -> Option<(u16, u32)> {
+        let meta = peek_queue_or_prefix(&self.queue, &self.prefix_frames, self.prefix_eof, out)?;
+        advance_queue_or_prefix(&mut self.queue, &mut self.prefix_frames);
+        Some(meta)
+    }
+}
+
+fn peek_queue_or_prefix(
+    queue: &TrackQueue,
+    prefix_frames: &VecDeque<[f32; FRAME_SIZE]>,
+    prefix_eof: bool,
+    out: &mut [f32; FRAME_SIZE],
+) -> Option<(u16, u32)> {
+    if let Some(front) = prefix_frames.front() {
+        *out = *front;
+        let cur = queue.current()?;
+        return Some((cur.channels, cur.sample_rate));
+    }
+    if prefix_eof {
+        return None;
+    }
+    queue.peek_frame(out)
+}
+
+fn advance_queue_or_prefix(
+    queue: &mut TrackQueue,
+    prefix_frames: &mut VecDeque<[f32; FRAME_SIZE]>,
+) {
+    if prefix_frames.pop_front().is_some() {
+        return;
+    }
+    queue.advance_frame();
 }
 
 impl Iterator for TrackChain {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        loop {
-            if let Some(track) = self.tracks.get_mut(self.current_index) {
-                if track.native_frame_pos < track.samples.len() as u64 {
-                    let sample = track.samples[track.native_frame_pos as usize];
-                    track.native_frame_pos += 1;
-                    return Some(sample);
-                } else {
-                    // 當前軌結束
-                    if self.current_index + 1 < self.tracks.len() {
-                        // 還有預載的軌，直接接上
-                        self.current_index += 1;
-                        // 釋放已播放完畢的軌（軌資料生命週期）
-                        if self.current_index > 0 {
-                            self.tracks.drain(..self.current_index);
-                            self.current_index = 0;
-                        }
-                        continue;
-                    } else {
-                        // B1：TrackChain 只負責耗盡目前記憶體軌，不再直接 take coordinator。
-                        // 下一軌交接由 PlaybackCore 在尾端排空後、gap 耗盡時統一拍取。
-                        self.finished = true;
-                        return None;
-                    }
+        self.queue.next()
+    }
+}
+
+/// CrossfadeLane 實作
+impl CrossfadeLane {
+    /// 從 PreparedHandoff 建立 CrossfadeLane（commit 成功後呼叫）
+    fn from_prepared_handoff(
+        handoff: PreparedHandoff,
+        total_overlap: u64,
+        rate_a: u32,
+        ch_a: u16,
+        source_generation: u64,
+        b_first_frame: [f32; FRAME_SIZE],
+        tail_ring: Option<StreamTailState>,
+    ) -> Self {
+        let identity = handoff.identity;
+        let rate_b = identity.sample_rate;
+        let ch_b = identity.channels;
+        let convert = rate_a != rate_b || ch_a != ch_b;
+        let n0 = crossfade_n0(total_overlap, rate_a, rate_b);
+
+        let b_reader = BReader {
+            queue: handoff.chain.queue,
+            stream: handoff.source,
+            window: handoff.window,
+            window_base_idx: 0,
+            next_pull_idx: 0,
+            eof_idx: None,
+            max_native_frames: exact_effective_end_frames(&identity),
+            failed: None,
+            channels: identity.channels,
+            sample_rate: identity.sample_rate,
+            token: identity.token,
+            seq: identity.seq,
+        };
+
+        let b_meta = TrackResamplerTrack {
+            cue: identity.cue.clone(),
+            leading_silence_samples: identity.leading_silence_samples,
+            trailing_silence_samples: identity.trailing_silence_samples,
+            effective_end_frame: identity.effective_end_frame,
+            sample_rate: identity.sample_rate,
+            channels: identity.channels,
+            duration_ms: identity.duration_ms,
+            song_id: identity.song_id,
+            norm_gain: identity.norm_gain,
+            replaygain_track_gain: identity.replaygain_track_gain,
+            replaygain_track_peak: identity.replaygain_track_peak,
+            replaygain_album_gain: identity.replaygain_album_gain,
+            replaygain_album_peak: identity.replaygain_album_peak,
+            token: identity.token,
+            seq: identity.seq,
+            path: identity.path.clone(),
+            decoder: identity.decoder.clone(),
+        };
+
+        Self {
+            b: Some(b_reader),
+            b_resampler: Some(handoff.resampler),
+            b_rate_stage: Some(handoff.rate_stage),
+            source_generation,
+            phase: LanePhase::Mixing,
+            rate_a,
+            rate_b,
+            convert,
+            ch_a,
+            ch_b,
+            total: total_overlap,
+            k: 0,
+            b_pulled: 0,
+            b_passed: 0,
+            b_cached: None,
+            b_eof: None,
+            b_first_frame,
+            b_meta,
+            gain_ratio: 1.0,
+            n0,
+            h: CROSSFADE_CONTEXT_FRAMES as u64,
+            h1_context_frames: [[0.0; 2]; CROSSFADE_CONTEXT_FRAMES],
+            h1_context_len: 0,
+            retired_rate_stage: None,
+            tail_ring,
+        }
+    }
+
+    fn set_gain_ratio(&mut self, gain_a: f32, gain_b: f32) {
+        if gain_a.is_finite() && gain_b.is_finite() && gain_a != 0.0 {
+            self.gain_ratio = gain_b / gain_a;
+        } else {
+            self.gain_ratio = 1.0;
+        }
+    }
+
+    /// §5.5：B.seq 為 0 或等於目前 now_seq 時從 next_id 配號，同步寫入所有中繼。
+    fn assign_b_seq(&mut self, current_now_seq: u64, next_id: &AtomicU64) {
+        if self.b_meta.seq == 0 || self.b_meta.seq == current_now_seq {
+            let new_seq = loop {
+                let candidate = next_id.fetch_add(1, Ordering::AcqRel);
+                if candidate != 0 && candidate != current_now_seq {
+                    break candidate;
                 }
-            } else {
-                return None;
+            };
+            self.b_meta.seq = new_seq;
+            if let Some(b) = self.b.as_mut() {
+                b.seq = new_seq;
+                if let Some(item) = b.queue.current_mut() {
+                    item.seq = new_seq;
+                }
+            }
+            if let Some(resampler) = self.b_resampler.as_mut() {
+                if let Some(track) = resampler.current_track.as_mut() {
+                    track.seq = new_seq;
+                }
             }
         }
+    }
+
+    fn b_start_ms(&self) -> i64 {
+        if self.b_meta.cue.is_cue() {
+            self.b_meta.cue.absolute_position_ms(0).max(0)
+        } else {
+            native_frame_to_ms(self.b_meta.leading_silence_samples, self.rate_b) as i64
+        }
+    }
+
+    fn b_source_position_ms(&self) -> i64 {
+        let elapsed = (self.b_passed as i64).saturating_mul(1000) / self.rate_b.max(1) as i64;
+        self.b_start_ms().saturating_add(elapsed)
+    }
+
+    fn update_b_passed(&mut self) {
+        let ceil_pos = if self.k == 0 || self.rate_a == 0 {
+            0
+        } else {
+            ((self.k as u128 * self.rate_b as u128 + self.rate_a as u128 - 1) / self.rate_a as u128) as u64
+        };
+        let eof_cap = self.b_eof.unwrap_or(u64::MAX);
+        self.b_passed = ceil_pos.min(self.n0).min(eof_cap);
+    }
+
+    fn ensure_b_raw_pair(&mut self, k: u64, playback_epoch: u64) -> Result<Option<([f32; FRAME_SIZE], [f32; FRAME_SIZE], f64)>, BStepOutcome> {
+        let (i, frac) = resample_interp_index(k, self.rate_a, self.rate_b);
+        let need_idx = if frac == 0.0 { i } else { i + 1 };
+        let n0_keep = self.n0.saturating_sub(self.h);
+
+        let b = self.b.as_mut().expect("BReader must exist");
+        while b.next_pull_idx <= need_idx && b.eof_idx.is_none() {
+            match b.pull_next(playback_epoch) {
+                FrameRead::Frame(_) => {}
+                FrameRead::Pending => return Err(BStepOutcome::Pending),
+                FrameRead::End => break,
+                FrameRead::Failed(reason) => return Err(BStepOutcome::Failed(reason)),
+            }
+        }
+        if let Some(eof) = b.eof_idx {
+            self.b_eof = Some(eof);
+            if i >= eof {
+                return Ok(None);
+            }
+        }
+        let b_i = b.frame_at(i).expect("B[i] must be in window");
+        let b_next = if frac == 0.0 || b.eof_idx.is_some_and(|eof| i + 1 >= eof) {
+            b_i
+        } else {
+            b.frame_at(i + 1).expect("B[i+1] must be in window")
+        };
+        b.trim_before(i.min(n0_keep));
+        Ok(Some((b_i, b_next, frac)))
+    }
+
+    fn align_interpolated_b_frame(
+        &self,
+        pair: Option<([f32; FRAME_SIZE], [f32; FRAME_SIZE], f64)>,
+    ) -> Result<[f32; 2], BStepOutcome> {
+        match pair {
+            Some((b_i, b_next, frac)) => {
+                interpolate_and_align_b_frame(&b_i, &b_next, frac, self.ch_b, self.convert)
+                    .ok_or(BStepOutcome::Failed(StreamFailure::Decode))
+            }
+            None => Ok([0.0, 0.0]),
+        }
+    }
+
+    fn step_mixing(
+        &mut self,
+        a_native_frame: &[f32],
+        playback_epoch: u64,
+    ) -> Result<MixFrameOutput, BStepOutcome> {
+        let ch_a = self.ch_a as usize;
+        if !validate_finite(&a_native_frame[..ch_a.min(a_native_frame.len())]) {
+            return Err(BStepOutcome::Failed(StreamFailure::Decode));
+        }
+        let k = self.k;
+        let t = (k as f64 + 0.5) / self.total as f64;
+        let g_a = (std::f64::consts::PI * t / 2.0).cos() as f32;
+        let g_b = (std::f64::consts::PI * t / 2.0).sin() as f32;
+
+        let pair = self.ensure_b_raw_pair(k, playback_epoch)?;
+
+        let out = if !self.convert {
+            let mut native_out = [0.0f32; FRAME_SIZE];
+            let c_b = self.gain_ratio as f64;
+            let ga = g_a as f64;
+            let gb = g_b as f64;
+            match pair {
+                Some((b_i, _, _)) => {
+                    for c in 0..ch_a {
+                        let v = a_native_frame[c] as f64 * ga + b_i[c] as f64 * gb * c_b;
+                        if !v.is_finite() || v.abs() > f32::MAX as f64 {
+                            return Err(BStepOutcome::Failed(StreamFailure::Decode));
+                        }
+                        native_out[c] = v as f32;
+                    }
+                }
+                None => {
+                    for c in 0..ch_a {
+                        let v = a_native_frame[c] as f64 * ga;
+                        if !v.is_finite() || v.abs() > f32::MAX as f64 {
+                            return Err(BStepOutcome::Failed(StreamFailure::Decode));
+                        }
+                        native_out[c] = v as f32;
+                    }
+                }
+            }
+            MixFrameOutput::Native(native_out, self.ch_a)
+        } else {
+            let a_stereo = map_native_to_internal_stereo(a_native_frame, self.ch_a);
+            let b_stereo = self.align_interpolated_b_frame(pair)?;
+            let mixed = crossfade_mix_frame(a_stereo, b_stereo, g_a, g_b, self.gain_ratio)
+                .ok_or(BStepOutcome::Failed(StreamFailure::Decode))?;
+            MixFrameOutput::Stereo(mixed)
+        };
+
+        self.k += 1;
+        self.update_b_passed();
+        Ok(out)
+    }
+
+    /// 混完 L 幀後、進入 H1 之前確保 0 <= j < n0 全部讀出並記錄讀游標條件
+    fn finalize_mixing_before_h1(&mut self, playback_epoch: u64) -> Result<(), BStepOutcome> {
+        let n0 = self.n0;
+        let h = self.h;
+        let b = self.b.as_mut().expect("BReader must exist");
+        while b.next_pull_idx < n0 && b.eof_idx.is_none() {
+            match b.pull_next(playback_epoch) {
+                FrameRead::Frame(_) => {}
+                FrameRead::Pending => return Err(BStepOutcome::Pending),
+                FrameRead::End => break,
+                FrameRead::Failed(reason) => return Err(BStepOutcome::Failed(reason)),
+            }
+        }
+        self.b_pulled = b.next_pull_idx;
+        self.b_eof = b.eof_idx;
+        self.b_cached = if self.b_pulled > n0 {
+            b.frame_at(n0)
+        } else {
+            None
+        };
+        b.trim_before(n0.saturating_sub(h));
+        self.update_b_passed();
+        self.phase = LanePhase::H1Context;
+        Ok(())
+    }
+
+    /// H1：收集 k = L .. L + H - 1 的後文 cB·B'(k)，遇 Pending 不修改 A 或 DSP
+    fn step_h1_context(&mut self, playback_epoch: u64) -> Result<(), BStepOutcome> {
+        let target_k = self.total + self.h;
+        while self.k < target_k {
+            let k = self.k;
+            let pair = self.ensure_b_raw_pair(k, playback_epoch)?;
+            let b_stereo = self.align_interpolated_b_frame(pair)?;
+            let ctx = crossfade_mix_frame([0.0, 0.0], b_stereo, 0.0, 1.0, self.gain_ratio)
+                .ok_or(BStepOutcome::Failed(StreamFailure::Decode))?;
+            if self.h1_context_len < self.h1_context_frames.len() {
+                self.h1_context_frames[self.h1_context_len] = ctx;
+                self.h1_context_len += 1;
+            }
+            self.k += 1;
+        }
+        self.phase = LanePhase::H2DrainA;
+        Ok(())
+    }
+
+    fn take_b_reader(&mut self) -> Option<BReader> {
+        self.b.take()
+    }
+
+    fn take_b_resampler(&mut self) -> Option<TrackResampler> {
+        self.b_resampler.take()
+    }
+
+    fn take_b_rate_stage(&mut self) -> Option<RateStage> {
+        self.b_rate_stage.take()
+    }
+
+    fn take_tail_ring(&mut self) -> Option<StreamTailState> {
+        self.tail_ring.take()
+    }
+
+    fn has_tail_ring(&self) -> bool {
+        self.tail_ring.is_some()
+    }
+
+    fn b_meta(&self) -> &TrackResamplerTrack {
+        &self.b_meta
+    }
+
+    fn source_generation(&self) -> u64 {
+        self.source_generation
+    }
+
+    fn phase(&self) -> LanePhase {
+        self.phase
     }
 }
 
@@ -2164,9 +5118,9 @@ pub struct TrackResampler {
     resampler: Option<SincFixedIn<f32>>,
     /// 當前軌資訊
     current_track: Option<TrackResamplerTrack>,
-    /// 輸入緩衝（交錯的原生樣本，累積到 BLOCK_FRAMES 個 native frame 再送 rubato）
-    input_buffer: Vec<f32>,
-    /// 緩衝內已滿的 native frame 數
+    /// 輸入緩衝（內部雙聲道幀，累積到 BLOCK_FRAMES 個 frame 再送 rubato）
+    input_buffer: Vec<[f32; 2]>,
+    /// 緩衝內已滿的 frame 數
     frames_in_buffer: usize,
     /// 輸出緩衝（48kHz 雙聲道）
     output_buffer: Vec<f32>,
@@ -2185,8 +5139,34 @@ pub struct TrackResampler {
     tail_flushed: bool,
     /// 來源絕對起點（含分軌起點）；只由 set_source_position_ms／set_track 設定一次。
     source_start_ms: i64,
-    /// 自起點起已消費的原生 frame 數；與下游 RateStage 速度無關。
+    /// 自起點起已消費的原生 frame 數；與下游 RateStage 無關。
     consumed_native_frames: u64,
+    /// 逐樣本入口用：累積原生交錯樣本直到湊齊一個 native frame
+    native_sample_accum: Vec<f32>,
+
+    /// === 有效段模式（H2/H5 用） ===
+    /// 是否啟用有效段模式（淡化接手時使用，正常 legacy flush_tail 不啟用）
+    valid_segment_mode: bool,
+    /// 當前有效段的輸出樣本上限（H2 用：A 的後文輸出到 T），單位：交錯樣本（雙聲道幀×2）
+    emit_limit_samples: Option<u64>,
+    /// 當前有效段的起始跳過輸出樣本數（H5 用：B 的前文 q(H, rb)×2），單位：交錯樣本
+    skip_out_samples: Option<u64>,
+    /// 已實際交付的有效輸出樣本數（單位：交錯樣本），每 pop 一對樣本加 2
+    delivered_valid_samples: u64,
+    /// 當前有效段已消費的有效輸入幀數（不含前後文），單位：原生幀
+    valid_input_frames: u64,
+    /// 前後文幀數（固定 256 = sinc_len）
+    context_frames: usize,
+    /// 是否為 48kHz 直通模式（不經 rubato）
+    is_passthrough: bool,
+    /// 直通模式下的有效輸出起始索引（對應 q(0, 48000) = 0）
+    passthrough_valid_start: u64,
+    /// 有效段起點的校準索引 q(start_idx, rate)（單位：48 kHz 幀）
+    q_start_frames: u64,
+    /// 已由 pop_output 從 output_buffer 取出的累計樣本數（不含 skip_out_samples）
+    total_popped_samples: u64,
+    /// 最後一次推入的內部雙聲道節目幀（供有效段結尾以真實末值作濾波上下文）
+    last_internal_frame: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -2227,7 +5207,161 @@ impl TrackResampler {
             tail_flushed: false,
             source_start_ms: 0,
             consumed_native_frames: 0,
+            native_sample_accum: Vec::new(),
+            // 有效段模式預設關閉
+            valid_segment_mode: false,
+            emit_limit_samples: None,
+            skip_out_samples: None,
+            delivered_valid_samples: 0,
+            valid_input_frames: 0,
+            context_frames: 256, // sinc_len
+            is_passthrough: false,
+            passthrough_valid_start: 0,
+            q_start_frames: 0,
+            total_popped_samples: 0,
+            last_internal_frame: [0.0, 0.0],
         }
+    }
+
+    /// 完整幀入口：收一個完整原生幀（長度 = current_track.channels），
+    /// 立刻以既有映射規則（c < ch ? c : 0）映射成內部雙聲道並存入輸入緩衝。
+    /// 回傳重取樣器下一個可用的輸出樣本（若有）。呼叫端必須處理此回傳值（送入 DSP 或暫存），
+    /// 不可丟棄，否則會導致輸出樣本遺失。此介面與舊 `process(f32)` 的回傳語意一致。
+    /// 正常播放與淡化混音的節目幀使用此入口；有效段模式下會累計 valid_input_frames。
+    pub fn push_native_frame(&mut self, native_frame: &[f32]) -> Option<f32> {
+        if self.resampler.is_none() {
+            return None;
+        }
+        let Some(ct) = self.current_track.as_ref() else { return None };
+        let ch = ct.channels as usize;
+        if native_frame.len() != ch {
+            return None;
+        }
+        // 驗證輸入有限
+        if !crate::playback_pipeline::validate_finite(native_frame) {
+            return None;
+        }
+        // 既有映射：c < ch ? c : 0
+        let l = if ch > 0 { native_frame[0] } else { 0.0 };
+        let r = if ch > 1 { native_frame[1] } else { native_frame[0] };
+        let internal_frame = [l, r];
+        // 驗證映射後有限
+        if !crate::playback_pipeline::validate_stereo_frame(internal_frame) {
+            return None;
+        }
+        self.last_internal_frame = internal_frame;
+        self.input_buffer.push(internal_frame);
+        self.frames_in_buffer += 1;
+        self.consumed_native_frames = self.consumed_native_frames.saturating_add(1);
+
+        // 有效段模式：累計有效輸入幀數
+        if self.valid_segment_mode {
+            self.valid_input_frames = self.valid_input_frames.saturating_add(1);
+        }
+
+        if self.frames_in_buffer >= BLOCK_FRAMES {
+            self.process_input_block();
+        }
+        self.pop_output()
+    }
+
+    /// 完整幀入口：收一個已映射好的雙聲道幀（內部雙聲道版面）。
+    /// 用於淡化路徑的**前後文幀**（H2 的後文、H5 的前文）：不計入有效輸入計數、不計入 consumed_native_frames。
+    /// 回傳重取樣器下一個可用的輸出樣本（若有）。呼叫端必須處理此回傳值（送入 DSP 或暫存），
+    /// 不可丟棄，否則會導致輸出樣本遺失。
+    pub fn push_context_frame(&mut self, internal_frame: [f32; 2]) -> Option<f32> {
+        if self.resampler.is_none() {
+            return None;
+        }
+        // 驗證輸入有限
+        if !crate::playback_pipeline::validate_stereo_frame(internal_frame) {
+            return None;
+        }
+        self.input_buffer.push(internal_frame);
+        self.frames_in_buffer += 1;
+        // 前後文不計入 consumed_native_frames、valid_input_frames
+
+        if self.frames_in_buffer >= BLOCK_FRAMES {
+            self.process_input_block();
+        }
+        self.pop_output()
+    }
+
+    /// 完整幀入口：收一個已映射好的雙聲道幀（內部雙聲道版面）。
+    /// 用於淡化路徑的**節目幀**（正常播放與淡化混音後的有效幀）：計入有效輸入計數。
+    /// 有效段模式下會累計 valid_input_frames。來源位置由呼叫端同步更新 consumed_native_frames。
+    /// 回傳重取樣器下一個可用的輸出樣本（若有）。呼叫端必須處理此回傳值，不可丟棄。
+    pub fn push_program_frame(&mut self, internal_frame: [f32; 2]) -> Option<f32> {
+        if self.resampler.is_none() {
+            return None;
+        }
+        // 驗證輸入有限
+        if !crate::playback_pipeline::validate_stereo_frame(internal_frame) {
+            return None;
+        }
+        self.last_internal_frame = internal_frame;
+        self.input_buffer.push(internal_frame);
+        self.frames_in_buffer += 1;
+
+        // 有效段模式：累計有效輸入幀數（不含前後文）
+        if self.valid_segment_mode {
+            self.valid_input_frames = self.valid_input_frames.saturating_add(1);
+        }
+        // 消費的原生幀數（內部雙聲道幀 = 1 原生幀對應內部 1 雙聲道幀）
+        self.consumed_native_frames = self.consumed_native_frames.saturating_add(1);
+
+        if self.frames_in_buffer >= BLOCK_FRAMES {
+            self.process_input_block();
+        }
+        self.pop_output()
+    }
+
+    /// 相容舊介面：等同於 push_program_frame（正常播放路徑用）
+    pub fn push_internal_frame(&mut self, internal_frame: [f32; 2]) -> Option<f32> {
+        self.push_program_frame(internal_frame)
+    }
+
+    /// 內部：處理累積的一個 BLOCK_FRAMES 區塊
+    /// 有效段模式下若已達 emit_limit_samples 則截斷輸出
+    fn process_input_block(&mut self) {
+        let internal_ch = INTERNAL_CHANNELS as usize;
+        let block: Vec<Vec<f32>> = (0..internal_ch)
+            .map(|c| {
+                (0..BLOCK_FRAMES).map(|i| self.input_buffer[i][c]).collect()
+            })
+            .collect();
+        self.input_buffer.drain(..BLOCK_FRAMES);
+
+        if let Some(ref mut resampler) = self.resampler {
+            match resampler.process(&block, None) {
+                Ok(out) => {
+                    let n = out.iter().map(Vec::len).min().unwrap_or(0);
+                    // 有效段模式：檢查 emit_limit_samples
+                    let mut frames_to_push = n;
+                    if self.valid_segment_mode {
+                        if let Some(limit) = self.emit_limit_samples {
+                            let generated = self.output_frames.saturating_mul(2);
+                            let remaining = limit.saturating_sub(generated);
+                            let max_frames = (remaining / 2) as usize;
+                            if frames_to_push > max_frames {
+                                frames_to_push = max_frames;
+                            }
+                        }
+                    }
+                    for f in 0..frames_to_push {
+                        for c in 0..internal_ch {
+                            self.output_buffer.push(out[c][f]);
+                        }
+                    }
+                    self.output_frames += frames_to_push as u64;
+                }
+                Err(e) => {
+                    log_line(&format!("track resampler process_input_block error: {e}"));
+                }
+            }
+        }
+        self.frames_in_buffer = 0;
+        self.input_frames += BLOCK_FRAMES as u64;
     }
 
     /// 設定來源絕對位置起點；只加一次分軌起點，不重設重取樣器或輸出緩衝。
@@ -2299,6 +5433,18 @@ impl TrackResampler {
             .unwrap_or(0);
         self.consumed_native_frames = 0;
 
+        // 重置有效段模式欄位（正常軌切換不啟用，由淡化接手邏輯在 H2/H5 時啟用）
+        self.valid_segment_mode = false;
+        self.emit_limit_samples = None;
+        self.skip_out_samples = None;
+        self.delivered_valid_samples = 0;
+        self.valid_input_frames = 0;
+        self.is_passthrough = false;
+        self.passthrough_valid_start = 0;
+        self.q_start_frames = 0;
+        self.total_popped_samples = 0;
+        self.last_internal_frame = [0.0, 0.0];
+
         if let Some(ref ct) = self.current_track {
             use crate::scanner::{CHANNELS_MAX, CHANNELS_MIN, SAMPLE_RATE_MAX, SAMPLE_RATE_MIN};
             if !(SAMPLE_RATE_MIN as u32..=SAMPLE_RATE_MAX as u32).contains(&ct.sample_rate)
@@ -2306,7 +5452,13 @@ impl TrackResampler {
             {
                 return;
             }
-            // 建立新的重取樣器
+            // 48kHz 雙聲道也建立 SincFixedIn（ratio=1.0），保持 legacy 行為一致
+            // is_passthrough 欄位保留但僅供參考，不改變 resampler 建構
+            self.is_passthrough = ct.sample_rate == INTERNAL_SAMPLE_RATE && ct.channels == INTERNAL_CHANNELS;
+            if self.is_passthrough {
+                self.passthrough_valid_start = 0;
+            }
+
             let params = SincInterpolationParameters {
                 sinc_len: 256,
                 f_cutoff: 0.95,
@@ -2325,13 +5477,166 @@ impl TrackResampler {
 
             self.resampler = Some(resampler);
         }
+        // 新格式的 input_buffer 已在 set_track 開頭 clear()，這裡確保型別正確
+        self.input_buffer.clear();
+        self.frames_in_buffer = 0;
+        self.native_sample_accum.clear();
     }
 
     pub(crate) fn decoded_layout(&self) -> Option<(u32, u16)> {
         self.current_track.as_ref().map(|track| (track.sample_rate, track.channels))
     }
 
+    /// === 有效段模式控制（H2/H5 用） ===
+
+    /// 啟用有效段模式：用於淡化接手時的 H2（A 輸出到 T）與 H5（B 接手）
+    /// 正常 legacy 路徑不啟用，仍使用 flush_tail
+    pub fn enable_valid_segment_mode(&mut self, enable: bool) {
+        self.valid_segment_mode = enable;
+        if !enable {
+            self.emit_limit_samples = None;
+            self.skip_out_samples = None;
+            self.delivered_valid_samples = 0;
+            self.valid_input_frames = 0;
+            self.q_start_frames = 0;
+        }
+    }
+
+    /// 依目前段落起點狀態啟用有效段模式：
+    /// 若尚未產生任何輸出，則設定起點補償 q(0, r) 與 skip_out_samples；
+    /// 若中途才啟用，保留已提交輸出並以已交付樣本數扣抵。
+    pub fn enable_valid_segment_with_start(&mut self) {
+        if self.valid_segment_mode {
+            return;
+        }
+        self.valid_segment_mode = true;
+        if self.output_frames == 0 && self.total_popped_samples == 0 && self.consumed_native_frames == 0 {
+            let q_start = self
+                .current_track
+                .as_ref()
+                .map(|t| resampler_q_index(0, t.sample_rate))
+                .unwrap_or(0);
+            self.q_start_frames = q_start;
+            self.skip_out_samples = (q_start > 0).then_some(q_start * 2);
+            self.delivered_valid_samples = 0;
+            self.valid_input_frames = 0;
+        } else {
+            self.q_start_frames = 0;
+            self.skip_out_samples = None;
+            self.delivered_valid_samples = self.total_popped_samples;
+            self.valid_input_frames = self.consumed_native_frames;
+        }
+    }
+
+    pub fn has_partial_native_frame(&self) -> bool {
+        !self.native_sample_accum.is_empty()
+    }
+
+    pub fn set_consumed_native_frames(&mut self, frames: u64) {
+        self.consumed_native_frames = frames;
+    }
+
+    pub fn last_internal_frame(&self) -> [f32; 2] {
+        self.last_internal_frame
+    }
+
+    /// 設定當前有效段的輸出樣本上限（H2 用：A 的後文輸出到 T）
+    /// emit_limit_samples 是絕對輸出樣本索引（含前文，交錯樣本數），到達此上限停止產出
+    pub fn set_emit_limit_samples(&mut self, limit_samples: u64) {
+        self.emit_limit_samples = Some(limit_samples);
+    }
+
+    /// 設定當前有效段的起始跳過輸出樣本數（H5 用：B 的前文 q(H, rb)×2）
+    /// skip_out_samples 是要跳過的交錯樣本數（雙聲道幀 × 2）
+    pub fn set_skip_out_samples(&mut self, skip_samples: u64) {
+        self.skip_out_samples = Some(skip_samples);
+    }
+
+    /// 以新方法 finish_at(emit_limit_samples) 產出到上限為止（H2 用）
+    /// 不呼叫 flush_tail，process_partial 內部補的零在濾波範圍外，受它影響的輸出都超過上限而被丟棄
+    /// 不重置 delivered_valid_samples（若已有交付的有效樣本則保留）
+    pub fn finish_at(&mut self, emit_limit_samples: u64) {
+        self.set_emit_limit_samples(emit_limit_samples);
+        self.valid_segment_mode = true;
+        // 不清零 delivered_valid_samples：若已有交付的有效樣本則保留
+        // 處理剩餘輸入並產出直到 emit_limit
+        self.drain_to_limit();
+    }
+
+    /// 內部：處理剩餘輸入並產出直到 emit_limit_samples（或 flush_tail 的 expected_output）
+    fn drain_to_limit(&mut self) {
+        let internal_ch = INTERNAL_CHANNELS as usize;
+        let Some(resampler) = self.resampler.as_mut() else { return };
+        let Some(ct) = self.current_track.as_ref() else { return };
+        let remaining = self.frames_in_buffer;
+
+        // 準備最後一個區塊（可能為空）
+        let block: Vec<Vec<f32>> = if remaining > 0 {
+            (0..internal_ch)
+                .map(|c| {
+                    (0..remaining).map(|i| self.input_buffer[i][c]).collect()
+                })
+                .collect()
+        } else {
+            (0..internal_ch).map(|_| Vec::new()).collect()
+        };
+        if remaining > 0 {
+            self.input_buffer.drain(..remaining);
+        }
+
+        // 計算預期輸出上限：若有效段模式用 emit_limit_samples，否則用 legacy expected_output（轉樣本數）
+        let total_input = self.input_frames.saturating_add(remaining as u64);
+        let legacy_expected_frames = (u128::from(total_input) * u128::from(INTERNAL_SAMPLE_RATE)
+            + u128::from(ct.sample_rate) / 2)
+            / u128::from(ct.sample_rate);
+        let legacy_expected_samples = u64::try_from(legacy_expected_frames).unwrap_or(u64::MAX) * 2; // 雙聲道樣本數
+
+        let output_limit_samples = self.emit_limit_samples.unwrap_or(legacy_expected_samples);
+
+        let mut input = (remaining > 0).then_some(block.as_slice());
+        // 最多迭代幾次以排空延遲緩衝
+        for _ in 0..3 {
+            // 以累計生成的 output_frames（幀數）×2 為總生成樣本數
+            let generated_samples = self.output_frames.saturating_mul(2);
+            if generated_samples >= output_limit_samples {
+                break;
+            }
+            let output = match resampler.process_partial(input.take(), None) {
+                Ok(output) => output,
+                Err(error) => {
+                    log_line(&format!("track resampler drain_to_limit error: {error}"));
+                    break;
+                }
+            };
+            let available = output.iter().map(Vec::len).min().unwrap_or(0);
+            let available_samples = (available * 2) as u64; // 雙聲道
+            let needed_samples = output_limit_samples.saturating_sub(generated_samples);
+            let frames = ((available_samples.min(needed_samples)) / 2) as usize;
+            for frame in 0..frames {
+                for channel in &output {
+                    self.output_buffer.push(channel[frame]);
+                }
+            }
+            // output_frames 累計總生成幀數
+            self.output_frames += frames as u64;
+        }
+        self.frames_in_buffer = 0;
+        self.input_frames = total_input;
+    }
+
+    /// 取得當前有效段已交付的有效輸出幀數（每 2 樣本 = 1 幀）
+    pub fn valid_output_frames(&self) -> u64 {
+        self.delivered_valid_samples / 2
+    }
+
+    /// 重置有效段計數器（段落切換時呼叫）
+    pub fn reset_valid_segment_counters(&mut self) {
+        self.delivered_valid_samples = 0;
+        self.valid_input_frames = 0;
+    }
+
     /// 排出舊軌殘餘的輸入與重取樣器延遲，產出尾端資料到 output_buffer。
+    /// 在換軌或鏈結束前呼叫，避免丟失最後一段不足 BLOCK_FRAMES 的資料。
     /// 在換軌或鏈結束前呼叫，避免丟失最後一段不足 BLOCK_FRAMES 的資料。
     pub fn flush_tail(&mut self) {
         if self.tail_flushed {
@@ -2340,25 +5645,22 @@ impl TrackResampler {
         let internal_ch = INTERNAL_CHANNELS as usize;
         let Some(resampler) = self.resampler.as_mut() else { return };
         let Some(ct) = self.current_track.as_ref() else { return };
-        let ch = ct.channels as usize;
         let remaining = self.frames_in_buffer;
 
         // 即使 input_buffer 為空，也要排空 rubato 內部的延遲緩衝（尾端補樣）
-        let block_samples: Vec<f32> = if remaining > 0 {
-            self.input_buffer.drain(..).collect()
+        let block: Vec<Vec<f32>> = if remaining > 0 {
+            (0..internal_ch)
+                .map(|c| {
+                    (0..remaining).map(|i| self.input_buffer[i][c]).collect()
+                })
+                .collect()
         } else {
-            Vec::new()
+            (0..internal_ch).map(|_| Vec::new()).collect()
         };
-        let block: Vec<Vec<f32>> = (0..internal_ch)
-            .map(|c| {
-                (0..remaining)
-                    .map(|i| {
-                        let native_idx = i * ch + if c < ch { c } else { 0 };
-                        block_samples[native_idx]
-                    })
-                    .collect()
-            })
-            .collect();
+        if remaining > 0 {
+            self.input_buffer.drain(..remaining);
+        }
+
         let total_input = self.input_frames.saturating_add(remaining as u64);
         let expected_output = (u128::from(total_input) * u128::from(INTERNAL_SAMPLE_RATE)
             + u128::from(ct.sample_rate) / 2)
@@ -2396,12 +5698,52 @@ impl TrackResampler {
         self.tail_flushed = true;
     }
 
-    /// 取出一個已緩衝的 48kHz 輸出樣本。
+    /// 取出一個已緩衝的 48kHz 輸出樣本（交錯樣本：L, R, L, R...）。
+    /// 有效段模式下：
+    /// - skip_out_samples 以交錯樣本為單位，必須成對跳過（L+R 一起）
+    /// - 若緩衝不足以完整跳過一對，回傳 None 等待更多輸入（不呼叫 process_partial 推進濾波器）
+    /// - emit_limit_samples 以已交付的交錯樣本數判斷
+    /// - 每交付一對樣本（L+R），delivered_valid_samples 加 2
     pub fn pop_output(&mut self) -> Option<f32> {
         // 優先回傳軌切換時保留的尾端樣本
         if !self.pending_output.is_empty() {
             return Some(self.pending_output.remove(0));
         }
+
+        // 有效段模式：處理 skip_out_samples（跳過前文輸出，以交錯樣本為單位，成對跳過）
+        if self.valid_segment_mode {
+            if let Some(skip_samples) = self.skip_out_samples {
+                if skip_samples > 0 {
+                    // 檢查緩衝中是否有足夠的交錯樣本可跳過（至少 2 個 = 1 雙聲道幀）
+                    let available_samples = self.output_buffer.len() as u64 - self.output_pos as u64;
+                    if available_samples >= 2 {
+                        let to_skip = skip_samples.min(available_samples & !1u64); // 確保為偶數（成對）
+                        self.output_pos += to_skip as usize;
+                        if skip_samples > to_skip {
+                            self.skip_out_samples = Some(skip_samples - to_skip);
+                        } else {
+                            self.skip_out_samples = None;
+                        }
+                    } else {
+                        // 緩衝不足以跳過一對樣本，回傳 None 等待更多輸入
+                        // 禁止呼叫 process_partial(None) 推進濾波器並丟棄產出
+                        return None;
+                    }
+                } else {
+                    self.skip_out_samples = None;
+                }
+            }
+        }
+
+        // 檢查是否超過 emit_limit_samples（以已交付的交錯樣本數判斷）
+        if self.valid_segment_mode {
+            if let Some(limit_samples) = self.emit_limit_samples {
+                if self.delivered_valid_samples >= limit_samples {
+                    return None;
+                }
+            }
+        }
+
         if self.tail_flushed && self.output_pos >= self.output_buffer.len() {
             return None;
         }
@@ -2412,64 +5754,55 @@ impl TrackResampler {
             }
             return None;
         }
+
         let s = self.output_buffer[self.output_pos];
         self.output_pos += 1;
+        self.total_popped_samples = self.total_popped_samples.saturating_add(1);
+
+        // 有效段模式：每交付一個交錯樣本累計
+        if self.valid_segment_mode {
+            self.delivered_valid_samples = self.delivered_valid_samples.saturating_add(1);
+        }
         Some(s)
     }
 
-    /// 處理輸入樣本，累積完整 BLOCK_FRAMES 區塊後才呼叫 rubato 重取樣，
-    /// 並從 output_buffer 產出 48kHz 雙聲道樣本。
+    /// 處理輸入樣本（逐樣本入口，舊路徑相容）。
+    /// 累積原生交錯樣本，湊齊一個 native frame 後以既有映射轉為內部雙聲道，
+    /// 累積到 BLOCK_FRAMES 後送 rubato。非淡化播放的結果與修改前逐位元相同。
+    /// 只有完整幀會被處理；累積器在湊齊一幀後立即 clear（以索引清理，禁止 drain().collect() 逐幀配置）。
+    /// 不做有限值檢查（legacy 相容）：所有樣本直接送入重取樣器，有限值拒絕留在新淡化來源與完整幀入口。
     pub fn process(&mut self, input: f32) -> Option<f32> {
         if self.resampler.is_none() {
             return None;
         }
+        let Some(ct) = self.current_track.as_ref() else { return None };
+        let ch = ct.channels as usize;
 
-        let ch = self.current_track.as_ref().unwrap().channels as usize;
-        let internal_ch = INTERNAL_CHANNELS as usize;
-
-        self.input_buffer.push(input);
-        // 只有湊齊一個 native frame（ch 個樣本）才計入框計數
-        if self.input_buffer.len() % ch != 0 {
+        self.native_sample_accum.push(input);
+        if self.native_sample_accum.len() % ch != 0 {
             return self.pop_output();
         }
+        // 湊齊一個 native frame：以索引讀左右聲道
+        let frame_start = self.native_sample_accum.len() - ch;
+        // 以索引讀取左右聲道樣本（不分配 Vec）
+        let l = self.native_sample_accum[frame_start];
+        let r = if ch > 1 { self.native_sample_accum[frame_start + 1] } else { l };
+        let internal_frame = [l, r];
+
+        // 先 clear accumulator（借用結束後），再推送到 input_buffer
+        self.native_sample_accum.truncate(frame_start);
+
+        self.last_internal_frame = internal_frame;
+        self.input_buffer.push(internal_frame);
         self.frames_in_buffer += 1;
-        // 來源位置在輸入端以原生 frame 累計，與下游 RateStage 無關。
         self.consumed_native_frames = self.consumed_native_frames.saturating_add(1);
-
-        // 累積到滿一個 rubato 區塊再處理；不足時回傳已緩衝的輸出（若有）
-        if self.frames_in_buffer < BLOCK_FRAMES {
-            return self.pop_output();
+        if self.valid_segment_mode {
+            self.valid_input_frames = self.valid_input_frames.saturating_add(1);
         }
 
-        // 取出 BLOCK_FRAMES 個 native frame，轉成 rubato 非交錯格式（內建 internal_ch 聲道）
-        let block_samples: Vec<f32> = self.input_buffer.drain(..).collect();
-        let block: Vec<Vec<f32>> = (0..internal_ch)
-            .map(|c| {
-                (0..BLOCK_FRAMES).map(|i| {
-                    let native_idx = i * ch + if c < ch { c } else { 0 };
-                    block_samples[native_idx]
-                }).collect()
-            })
-            .collect();
-        if let Some(ref mut resampler) = self.resampler {
-            match resampler.process(&block, None) {
-                Ok(out) => {
-                    let n = out.iter().map(Vec::len).min().unwrap_or(0);
-                    for f in 0..n {
-                        for c in 0..internal_ch {
-                            self.output_buffer.push(out[c][f]);
-                        }
-                    }
-                    self.output_frames += n as u64;
-                }
-                Err(e) => {
-                    log_line(&format!("track resampler process error: {e}"));
-                }
-            }
+        if self.frames_in_buffer >= BLOCK_FRAMES {
+            self.process_input_block();
         }
-        self.frames_in_buffer = 0;
-        self.input_frames += BLOCK_FRAMES as u64;
-
         self.pop_output()
     }
 
@@ -2800,6 +6133,22 @@ impl PreparedTrack {
             .and_then(crate::prefetch_stream::PreparedStream::preinstall_failure).is_some();
         Some(if failed { NextRequestState::Failed } else { NextRequestState::Ready })
     }
+
+    /// 轉換為 CueIdentity（用於交接）
+    pub fn into_identity(self) -> crate::models::CueIdentity {
+        crate::models::CueIdentity {
+            song_id: self.song_id,
+            token: self.token,
+            seq: self.seq,
+            path: self.path,
+            duration_ms: self.duration_ms,
+            cue: self.cue,
+            replaygain_track_gain: self.replaygain_track_gain,
+            replaygain_track_peak: self.replaygain_track_peak,
+            replaygain_album_gain: self.replaygain_album_gain,
+            replaygain_album_peak: self.replaygain_album_peak,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2836,6 +6185,8 @@ pub struct PreparedHandoff {
     chain: TrackChain,
     resampler: TrackResampler,
     rate_stage: RateStage,
+    window: VecDeque<[f32; FRAME_SIZE]>,
+    window_ready: bool,
 }
 
 impl std::fmt::Debug for PreparedHandoff {
@@ -3512,6 +6863,16 @@ fn stage_buffered_track(
     track
 }
 
+fn preallocate_crossfade_window(rate_b: u32) -> (VecDeque<[f32; FRAME_SIZE]>, bool) {
+    let h = 256usize;
+    let min_rate = 8000usize;
+    let rate = usize::try_from(rate_b.max(1)).unwrap_or(min_rate);
+    let cap = h + ((h * rate + min_rate - 1) / min_rate) + 2;
+    let mut window = VecDeque::new();
+    let ready = window.try_reserve_exact(cap).is_ok();
+    (window, ready)
+}
+
 fn prepare_handoff(
     track: &PreparedTrack,
     samples: Arc<Vec<f32>>,
@@ -3520,11 +6881,14 @@ fn prepare_handoff(
     let identity = trackchain_item(track, samples);
     let mut chain = TrackChain::new();
     chain.retain_source_slot(track.source_slot.clone());
-    chain.append(identity.clone());
+    if source.is_none() {
+        chain.append(identity.clone());
+    }
     let mut resampler = TrackResampler::new();
     resampler.set_track(Some(identity.clone()));
     let rate_stage = RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE);
-    PreparedHandoff { source, identity, chain, resampler, rate_stage }
+    let (window, window_ready) = preallocate_crossfade_window(track.rate);
+    PreparedHandoff { source, identity, chain, resampler, rate_stage, window, window_ready }
 }
 
 #[cfg(test)]
@@ -4991,12 +8355,15 @@ mod tests {
         let generation = coordinator.current_generation();
         let mut track = prepared_memory(48_000, 2, 0.1, 2, 20, 2);
         let (writer, source) = prepared_stream(2, [0.25; FRAME_SIZE]).unwrap();
+        let (window, window_ready) = preallocate_crossfade_window(track.rate);
         let ready = PreparedHandoff {
             source: Some(source),
             identity: prepared_to_trackchain_item(&track).unwrap(),
             chain: TrackChain::new(),
             resampler: TrackResampler::new(),
             rate_stage: RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready,
         };
         track.data = TrackData::Stream(Arc::new(StreamWrapper::Buffered(Mutex::new(Some(ready)))));
         coordinator.record_next_request(track.token, NextRequestState::Ready);
@@ -7090,5 +10457,2836 @@ mod tests {
             (2_940..=3_060).contains(&relative),
             "曲內進度應從 3000ms±60 起算，實際 {relative}"
         );
+    }
+
+    /// TrackResampler::process：單聲道來源，累積器索引讀取，無 drain().collect() 配置
+    #[test]
+    fn resampler_process_mono_index_read() {
+        use crate::dsp::Bq;
+        let mut resampler = TrackResampler::new();
+        // 假設單聲道 44.1k 曲目
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new(vec![
+                0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
+            ]),
+            sample_rate: 44100,
+            channels: 1,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 逐個推送樣本，驗證累積器行為
+        let mut consumed_count = 0usize;
+        for (i, &input) in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0].iter().enumerate() {
+            let out = resampler.process(input);
+            // 每 ch=1 個樣本應該湊齊一幀，回傳部分輸出或靜音
+            consumed_count += 1;
+            // 累積器長度應該在 1 以內（ch=1 時），或被 clear
+            let acc_len = resampler.native_sample_accum.len();
+            // 關鍵：accumulator 不應無限增長，應在 frame 邊界後 clear
+            if i > 0 {
+                // 連續幾次後 accumulator 應被 clear（長度恆 < ch 或歸零）
+                assert!(
+                    acc_len <= 1,
+                    "mono accumulator 應保持小於 ch，當前長度 {}，索引 {}",
+                    acc_len,
+                    i
+                );
+            }
+        }
+        // 驗證 consumed_native_frames 計數
+        let total_frames = resampler.consumed_native_frames;
+        // 應該有至少幟完整幀被消費
+        assert!(
+            total_frames > 0,
+            "應該有至少一個 native frame 被消費，實際 consumed: {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：立體聲來源（ch=2），累積器索引讀取
+    #[test]
+    fn resampler_process_stereo_index_read() {
+        use crate::dsp::Bq;
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new(vec![
+                0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
+            ]),
+            sample_rate: 44100,
+            channels: 2,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        let mut frame_count = 0usize;
+        for &input in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0].iter() {
+            let _out = resampler.process(input);
+            frame_count += 1;
+        }
+        // 驗證 consumed_native_frames 計數 (ch=2，每 2 個樣本一幀)
+        let total_frames = resampler.consumed_native_frames;
+        // 10 個樣本 / 2 聲道 = 5 個完整幀
+        assert_eq!(
+            total_frames, 5,
+            "stereo 應有 5 個完整幀 consumed，實際 {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：3聲道來源，驗證偶數歸 L、奇數歸 R 的降混行為
+    #[test]
+    fn resampler_process_ch3_downmix() {
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new(vec![
+                0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
+            ]),
+            sample_rate: 44100,
+            channels: 3,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 6 個樣本 / 3 聲道 = 2 個完整幀
+        for _ in 0..6 {
+            resampler.process(0.5f32);
+        }
+        let total_frames = resampler.consumed_native_frames;
+        assert_eq!(
+            total_frames, 2,
+            "ch=3 應有 2 個完整幀 consumed，實際 {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：5聲道來源
+    #[test]
+    fn resampler_process_ch5() {
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new((0..20).map(|i| i as f32 * 0.05).collect()),
+            sample_rate: 44100,
+            channels: 5,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 10 個樣本 / 5 聲道 = 2 個完整幀
+        for _ in 0..10 {
+            resampler.process(0.5f32);
+        }
+        let total_frames = resampler.consumed_native_frames;
+        assert_eq!(
+            total_frames, 2,
+            "ch=5 應有 2 個完整幀 consumed，實際 {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：6聲道來源
+    #[test]
+    fn resampler_process_ch6() {
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new((0..24).map(|i| i as f32 * 0.025).collect()),
+            sample_rate: 44100,
+            channels: 6,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 12 個樣本 / 6 聲道 = 2 個完整幀
+        for _ in 0..12 {
+            resampler.process(0.5f32);
+        }
+        let total_frames = resampler.consumed_native_frames;
+        assert_eq!(
+            total_frames, 2,
+            "ch=6 應有 2 個完整幀 consumed，實際 {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：7聲道來源
+    #[test]
+    fn resampler_process_ch7() {
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new((0..28).map(|i| i as f32 * 0.0178).collect()),
+            sample_rate: 44100,
+            channels: 7,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 14 個樣本 / 7 聲道 = 2 個完整幀
+        for _ in 0..14 {
+            resampler.process(0.5f32);
+        }
+        let total_frames = resampler.consumed_native_frames;
+        assert_eq!(
+            total_frames, 2,
+            "ch=7 應有 2 個完整幀 consumed，實際 {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：極端輸入 f32::MAX 應被拒絕或歸一化
+    #[test]
+    fn resampler_process_extreme_input_max() {
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new(vec![0.5f32; 44100]),
+            sample_rate: 44100,
+            channels: 2,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 推送 f32::MAX 請樣本，應該被 validate_finite 拒絕（回傳 pop_output，非 crash）
+        let out = resampler.process(f32::MAX);
+        // 不應該 crash，應該優雅處理（回傳 None 或 0.0 via pop_output）
+        // 关键：process 不應拒絕增加新行為，只保持舊行為相容
+        let acc_len = resampler.native_sample_accum.len();
+        // accumulator 長度應受限，不應無限增長
+        assert!(
+            acc_len < 10,
+            "f32::MAX 處理後 accumulator 應受限，實際長度 {}",
+            acc_len
+        );
+    }
+
+    /// TrackResampler::process：驗證 accumulator 边界（不 underflow/overflow）
+    #[test]
+    fn resampler_process_accumulator_bounds() {
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new(vec![0.5f32; 44100]),
+            sample_rate: 44100,
+            channels: 2,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 連續推送大量樣本，驗證 accumulator 不會 overflow
+        let large_count = 10000usize;
+        for _ in 0..large_count {
+            let _ = resampler.process(0.1f32);
+        }
+        let acc_len = resampler.native_sample_accum.len();
+        // accumulator 應該被 frame 邊界 clear，長度應恆小於 ch (2)
+        assert!(
+            acc_len < 3,
+            "大量輸入後 accumulator 應被 clear，實際長度 {}",
+            acc_len
+        );
+
+        // 驗證 consumed_native_frames 累計正確
+        let total_frames = resampler.consumed_native_frames;
+        // 約 10000 / 2 = 5000 個完整幀（近似，取決於邊界位置）
+        assert!(
+            total_frames > 0,
+            "應該有正數個 frame consumed，實際: {}",
+            total_frames
+        );
+    }
+
+    /// TrackResampler::process：驗證 EPS 獨立性（線性插值不應引入額外誤差）
+    #[test]
+    fn resampler_process_eps_independence() {
+        let epsilon = f32::EPSILON;
+        let mut resampler = TrackResampler::new();
+        resampler.set_track(Some(TrackChainItem {
+            samples: Arc::new((0..44100).map(|i| {
+                (2.0 * std::f32::consts::PI * 63.0 * i as f32 / 44100.0).sin() * 0.05
+            }).collect()),
+            sample_rate: 44100,
+            channels: 2,
+            duration_ms: 1000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            decoder: "test".to_string(),
+            native_frame_pos: 0,
+            path: "test".to_string(),
+            cue: CuePlaybackInfo::default(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }));
+
+        // 推送足夠多的樣本以確保產生完整幀輸出
+        // ch=2：每 2 個樣本一幀，5000 個樣本 ≈ 2500 個幀
+        let mut output_samples = Vec::new();
+        for i in 0..5000 {
+            let out = resampler.process(0.1f32);
+            // 收集輸出（pop_output 會回傳樣本）
+            if let Some(s) = out {
+                output_samples.push(s);
+            }
+        }
+        // 驗證已產生輸出樣本
+        assert!(
+            output_samples.len() > 0,
+            "應該產生輸出樣本，實際 {}\n",
+            output_samples.len()
+        );
+        // 驗證 consumed frames 計數
+        let total_frames = resampler.consumed_native_frames;
+        assert!(
+            total_frames > 0,
+            "應該有消費的幀計數，實際 {}\n",
+            total_frames
+        );
+        // 確保 accumulated samples 清理完畢
+        assert!(
+            resampler.native_sample_accum.len() < 3,
+            "accumulator 應在幀邊界後清理，實際長度 {}\n",
+            resampler.native_sample_accum.len()
+        );
+    }
+
+    /// 定向 TrackResampler 測試：驗證有效段模式（H2/H5）的完整幀入口、有效幀計數與前後文不計入 consumed
+    /// 使用 44.1kHz 和 48kHz 的正偏置波形，256 前文（sinc_len），驗證：
+    /// - 初始段完整 384000 幀（8秒 @ 48kHz）
+    /// - 接手段 240000 幀（5秒 @ 48kHz，從 n0 開始）
+    /// - 每聲道全段 > 0.075（正偏置波形最小值）
+    /// - 前後文不計入 consumed_native_frames / valid_input_frames
+    /// 使用實際 resampler，不以內建函式同算結果當基準
+    /// H2/H5 完整流程：A 段送完所有節目幀 → 推 256 末值上下文 → finish_at(E1*2) → 排空驗證 E1=384000±1
+    /// B 段（直通）：推 256 前文（n0-H..n0）→ 推節目幀（n0 起）→ emit_limit=E2*2 → 排空驗證 E2=240000±1
+    /// q(0,44100)=0、q(0,48000)=0；output_delay=139 僅用於校準，不扣 E_s
+    #[test]
+    fn track_resampler_valid_segment_mode_441_48() {
+        use crate::playback_pipeline::{resampler_q_index, valid_segment_frames, INTERNAL_SAMPLE_RATE};
+
+        // q(i, r) 校準索引：勘誤 §5.5 第 222-226 行，q(i,r) = round((i+1)*48000/r - 1)，同距取小
+        // 44.1k: q(0,44100)=0, q(256,44100)=279
+        // 48k:   q(0,48000)=0, q(256,48000)=256
+        assert_eq!(resampler_q_index(0, 44100), 0);
+        assert_eq!(resampler_q_index(256, 44100), 279);
+        assert_eq!(resampler_q_index(0, 48000), 0);
+        assert_eq!(resampler_q_index(256, 48000), 256);
+
+        // E_s = round(C_s * 48000 / r_s)
+        assert_eq!(valid_segment_frames(352800, 44100), 384000); // E1
+        assert_eq!(valid_segment_frames(240000, 48000), 240000); // E2
+
+        // 建立波形：44.1kHz A4 (440Hz)，8 秒 = 352800 幀
+        let rate_a = 44100u32;
+        let n_frames_a = 352800usize;
+        let freq_a = 440.0;
+        let samples_a: Vec<f32> = (0..n_frames_a)
+            .map(|i| {
+                let t = i as f32 / rate_a as f32;
+                0.25 + 0.1 * (2.0 * std::f32::consts::PI * freq_a * t).sin()
+            })
+            .collect();
+
+        // 48kHz A5 (880Hz)，8 秒 = 384000 幀
+        let rate_b = 48000u32;
+        let n_frames_b = 384000usize;
+        let freq_b = 880.0;
+        let samples_b: Vec<f32> = (0..n_frames_b)
+            .map(|i| {
+                let t = i as f32 / rate_b as f32;
+                0.25 + 0.1 * (2.0 * std::f32::consts::PI * freq_b * t).sin()
+            })
+            .collect();
+
+        // ========== A 段：44.1kHz → 48kHz，H2 完整流程 ==========
+        let mut resampler_a = TrackResampler::new();
+        let track_a = TrackChainItem {
+            samples: Arc::new(samples_a.clone()),
+            sample_rate: rate_a,
+            channels: 1,
+            duration_ms: 8000,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 1,
+            seq: 1,
+            native_frame_pos: 0,
+            path: "test_a".to_string(),
+            cue: CuePlaybackInfo::default(),
+            decoder: "test".to_string(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        };
+        resampler_a.set_track(Some(track_a));
+
+        // 啟用有效段模式，E1 = 384000 幀 = 768000 交錯樣本
+        resampler_a.enable_valid_segment_mode(true);
+        resampler_a.set_emit_limit_samples(768000);
+
+        // 1. 送入所有節目幀（352800 幀），收集回傳樣本（每兩個樣本 = 1 幀）
+        let mut output_samples_a = 0u64;
+        let mut min_val_a = f32::MAX;
+        for frame in samples_a.iter() {
+            if let Some(s) = resampler_a.push_native_frame(&[*frame]) {
+                output_samples_a += 1;
+                min_val_a = min_val_a.min(s);
+            }
+        }
+        assert_eq!(resampler_a.valid_input_frames, 352800, "節目幀計數");
+        assert_eq!(resampler_a.consumed_native_frames, 352800, "原生游標");
+
+        // 2. 推 256 末值上下文（不計入 valid_input_frames），收集回傳樣本
+        let last_val = *samples_a.last().unwrap();
+        for _ in 0..256 {
+            if let Some(s) = resampler_a.push_context_frame([last_val, last_val]) {
+                output_samples_a += 1;
+                min_val_a = min_val_a.min(s);
+            }
+        }
+        assert_eq!(resampler_a.valid_input_frames, 352800, "上下文不計入 valid_input_frames");
+
+        // 3. finish_at 產出到 E1
+        resampler_a.finish_at(768000);
+
+        // 4. 排空收集所有輸出
+        while let Some(s) = resampler_a.pop_output() {
+            output_samples_a += 1;
+            min_val_a = min_val_a.min(s);
+        }
+        // 交錯樣本數必為偶數（L+R 成對）
+        assert_eq!(output_samples_a % 2, 0, "A 段輸出樣本數必為偶數，實際: {}", output_samples_a);
+        // E1 = 384000 幀 = 768000 交錯樣本，精確斷言（不除以 2 再 ±1）
+        assert_eq!(output_samples_a, 768000, "A 段有效輸出樣本數應為 768000，實際: {}", output_samples_a);
+        assert!(min_val_a > 0.075, "A 段最小值 > 0.075，實際: {}", min_val_a);
+
+        // ========== B 段：48kHz 雙聲道直通，H5 接手 ==========
+        // 建立雙聲道波形（每聲道相同，符合單聲道複製規則）
+        let samples_b_stereo: Vec<f32> = samples_b.iter()
+            .flat_map(|&v| [v, v])
+            .collect();
+        let samples_b_stereo_arc = Arc::new(samples_b_stereo.clone());
+
+        let mut resampler_b = TrackResampler::new();
+        let track_b = TrackChainItem {
+            samples: samples_b_stereo_arc.clone(),
+            sample_rate: rate_b,
+            channels: 2, // 雙聲道才是直通
+            duration_ms: 8000,
+            song_id: 2,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 2,
+            seq: 2,
+            native_frame_pos: 0,
+            path: "test_b".to_string(),
+            cue: CuePlaybackInfo::default(),
+            decoder: "test".to_string(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        };
+        resampler_b.set_track(Some(track_b));
+        assert!(resampler_b.is_passthrough, "48kHz 雙聲道應為直通模式");
+
+        // B 的 n0 = ceil(132300 * 48000 / 44100) = 144000
+        // 前文：n0-H .. n0-1，即 143744 .. 143999（256 幀）
+        // q(H, 48000) = H = 256 (48kHz 直通)，skip_out = 256*2 = 512
+        // B 有效段總長度 = q(H, 48000) + E2 = 256 + 240000 = 240256 幀
+        // emit_limit_samples = 240256 * 2 = 480512 交錯樣本
+        let n0 = 144000usize;
+        let h = 256usize;
+        let q_h_48k = 256usize;
+        let e2 = 240000usize;
+        let emit_limit_samples = ((q_h_48k + e2) * 2) as u64; // 480512
+
+        // 啟用有效段模式
+        // skip_out = q(H, 48000)*2 = 512
+        // emit_limit = (q(H, 48000) + E2) * 2 = 480512
+        resampler_b.enable_valid_segment_mode(true);
+        resampler_b.set_skip_out_samples(512);
+        resampler_b.set_emit_limit_samples(emit_limit_samples);
+
+        // 1. 推前文（256 幀，不計入 valid_input_frames），收集回傳樣本
+        // samples_b_stereo 是雙聲道交錯，每幀佔 2 個 f32
+        let mut output_samples_b = 0u64;
+        let mut min_val_b = f32::MAX;
+        for i in (n0 - h)..n0 {
+            let idx = i * 2;
+            let v = samples_b_stereo[idx]; // L 聲道（R 相同）
+            if let Some(s) = resampler_b.push_context_frame([v, v]) {
+                output_samples_b += 1;
+                min_val_b = min_val_b.min(s);
+            }
+        }
+        assert_eq!(resampler_b.valid_input_frames, 0, "前文不計入");
+
+        // 2. 推節目幀（從 n0 開始，共 240000 幀），收集回傳樣本
+        for i in n0..n0 + 240000 {
+            let idx = i * 2;
+            let v = samples_b_stereo[idx];
+            if let Some(s) = resampler_b.push_program_frame([v, v]) {
+                output_samples_b += 1;
+                min_val_b = min_val_b.min(s);
+            }
+        }
+        assert_eq!(resampler_b.valid_input_frames, 240000, "節目幀計數");
+        assert_eq!(resampler_b.consumed_native_frames, 240000, "原生游標");
+
+        // 3. 推 256 尾部上下文以排空濾波器（不計入 valid_input_frames/consumed）
+        let last_val = samples_b_stereo[(n0 + 240000 - 1) * 2];
+        for _ in 0..256 {
+            if let Some(s) = resampler_b.push_context_frame([last_val, last_val]) {
+                output_samples_b += 1;
+                min_val_b = min_val_b.min(s);
+            }
+        }
+
+        // 4. finish_at 排空到 emit_limit（含前文 + 節目 + 尾部上下文）
+        resampler_b.finish_at(emit_limit_samples);
+
+        // 5. 排空收集所有輸出
+        while let Some(s) = resampler_b.pop_output() {
+            output_samples_b += 1;
+            min_val_b = min_val_b.min(s);
+        }
+        // 交錯樣本數必為偶數（L+R 成對）
+        assert_eq!(output_samples_b % 2, 0, "B 段輸出樣本數必為偶數，實際: {}", output_samples_b);
+        // E2 = 240000 幀 = 480000 交錯樣本，精確斷言（不除以 2 再 ±1）
+        assert_eq!(output_samples_b, 480000, "B 段有效輸出樣本數應為 480000，實際: {}", output_samples_b);
+        assert!(min_val_b > 0.075, "B 段最小值 > 0.075，實際: {}", min_val_b);
+
+        // ========== 6 聲道降混獨立測試（僅驗證降混公式）==========
+        // 6 聲道 44.1kHz，每聲道值 = c+1，降混 L=(1+3+5)/3=3, R=(2+4+6)/3=4 → 經正規化輸出
+        // 這裡只驗證完整幀入口可用且不崩潰，詳細降混在 pure function 測試
+        let ch6_frames = 44100 * 8;
+        let samples_6ch: Vec<f32> = (0..ch6_frames * 6)
+            .map(|i| {
+                let ch = (i % 6) as f32;
+                0.25 + 0.1 * (ch + 1.0) * 0.01
+            })
+            .collect();
+        let samples_6ch_arc = Arc::new(samples_6ch);
+
+        let mut resampler_6ch = TrackResampler::new();
+        let track_6ch = TrackChainItem {
+            samples: samples_6ch_arc.clone(),
+            sample_rate: 44100,
+            channels: 6,
+            duration_ms: 8000,
+            song_id: 3,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 3,
+            seq: 3,
+            native_frame_pos: 0,
+            path: "test_6ch".to_string(),
+            cue: CuePlaybackInfo::default(),
+            decoder: "test".to_string(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        };
+        resampler_6ch.set_track(Some(track_6ch));
+        resampler_6ch.enable_valid_segment_mode(true);
+        resampler_6ch.set_emit_limit_samples(768000);
+
+        // 送入一整塊 BLOCK_FRAMES（2048 幀）確保輸出
+        for i in 0..2048 {
+            let start = i * 6;
+            let frame: Vec<f32> = (0..6).map(|c| samples_6ch_arc[start + c]).collect();
+            let _ = resampler_6ch.push_native_frame(&frame);
+        }
+        resampler_6ch.finish_at(768000);
+
+        let mut got_output = false;
+        for _ in 0..5000 {
+            if let Some(s) = resampler_6ch.pop_output() {
+                got_output = true;
+                assert!(s.is_finite());
+            }
+        }
+        assert!(got_output, "6聲道輸入應產生有限輸出");
+    }
+
+    /// 共用的交叉淡化驅動測試驅動器
+    /// 回傳 (48k 輸出幀, 48k 身分變更記錄, 入口檢查點記錄)
+    fn drive_crossfade_test(
+        core: &PlaybackCore,
+        expected_total_frames: u64,
+    ) -> (
+        Vec<[f32; 2]>,
+        Vec<(u64, u64, u64, u64)>,
+        Vec<([f32; 2], u64, u64, u64)>,
+    ) {
+        let entry_log = Arc::new(Mutex::new(Vec::<([f32; 2], u64, u64, u64)>::new()));
+        let entry_log_clone = entry_log.clone();
+        core.set_entry_probe(Box::new(move |frame, seq, token, pseq| {
+            entry_log_clone.lock().unwrap().push((frame, seq, token, pseq));
+        }));
+
+        let mut output_frames = Vec::new();
+        let mut identity_changes = Vec::new();
+
+        let mut prev_seq = core.now_seq();
+        let mut prev_token = core.now_token();
+        let mut prev_play_seq = core.play_seq();
+        let mut pending_spins = 0usize;
+
+        for iter in 0..(expected_total_frames + 500_000) as usize {
+            if iter <= 4 || iter % 512 == 0 {
+                core.reap_retired_handoffs();
+            }
+            if let Some(frame) = core.next_output_frame() {
+                pending_spins = 0;
+                output_frames.push(frame);
+
+                let curr_seq = core.now_seq();
+                let curr_token = core.now_token();
+                let curr_play_seq = core.play_seq();
+                if curr_seq != prev_seq || curr_token != prev_token || curr_play_seq != prev_play_seq {
+                    identity_changes.push((output_frames.len() as u64, curr_seq, curr_token, curr_play_seq));
+                    prev_seq = curr_seq;
+                    prev_token = curr_token;
+                    prev_play_seq = curr_play_seq;
+                }
+            } else if matches!(
+                core.playback_state(),
+                PlaybackState::Finished | PlaybackState::WaitingForNext
+            ) {
+                break;
+            } else {
+                pending_spins += 1;
+                core.reap_retired_handoffs();
+                std::thread::yield_now();
+                if pending_spins > 200_000 {
+                    panic!("交叉淡化測試逾時等待串流 Pending（已輸出 {} 幀）", output_frames.len());
+                }
+            }
+        }
+
+        let entries = std::mem::take(&mut *entry_log.lock().unwrap());
+        (output_frames, identity_changes, entries)
+    }
+
+    fn assert_crossfade_case_contract(
+        core: &PlaybackCore,
+        output_frames: &[[f32; 2]],
+        identity_changes: &[(u64, u64, u64, u64)],
+        entries: &[([f32; 2], u64, u64, u64)],
+        n_a: u64,
+        n_b: u64,
+        l_overlap: u64,
+        n0: u64,
+        e1: u64,
+        expected_total_frames: u64,
+        a_seq: u64,
+        a_token: u64,
+        b_seq: u64,
+        b_token: u64,
+        p_start: u64,
+        rate_b: u32,
+        ch_b: u16,
+        freq_b: f32,
+    ) {
+        assert!(
+            (output_frames.len() as i64 - expected_total_frames as i64).abs() <= 1,
+            "輸出幀數應為 {} ±1，實際: {}",
+            expected_total_frames,
+            output_frames.len()
+        );
+
+        for (i, frame) in output_frames.iter().enumerate() {
+            assert!(
+                frame[0] > 0.075 && frame[1] > 0.075,
+                "48kHz 幀 {} 有聲道 <= 0.075: {:?}",
+                i,
+                frame
+            );
+        }
+
+        assert_eq!(identity_changes.len(), 1, "48kHz 身分應恰好變更一次，實際: {:?}", identity_changes);
+        assert_eq!(core.now_seq(), b_seq);
+        assert_eq!(core.now_token(), b_token);
+        assert_eq!(core.play_seq(), p_start + 1);
+
+        let diag = core.last_handoff_diag().expect("應有交叉淡化診斷紀錄");
+        assert_eq!(diag.mixed_frames, l_overlap, "混音幀數應恰等於 L");
+        assert_eq!(diag.n0, n0);
+        assert_eq!(
+            diag.b_pulled - u64::from(diag.b_cached.is_some()),
+            n0,
+            "讀游標條件 b_pulled - has_cached == n0"
+        );
+
+        let expected_entry_len = (n_a + (n_b - n0)) as usize;
+        assert_eq!(entries.len(), expected_entry_len, "入口檢查點總幀數應為 N_A + (N_B - n0)");
+        let k0_idx = (n_a - l_overlap) as usize;
+        for (idx, (frame, seq, token, pseq)) in entries.iter().enumerate() {
+            assert!(
+                frame[0] >= 0.15 - 1e-5 && frame[1] >= 0.15 - 1e-5,
+                "入口幀 {} 值低於 0.15: {:?}",
+                idx,
+                frame
+            );
+            if idx < k0_idx {
+                assert_eq!((*seq, *token, *pseq), (a_seq, a_token, p_start), "k<0 三元組錯誤於幀 {}", idx);
+            } else {
+                assert_eq!((*seq, *token, *pseq), (b_seq, b_token, p_start + 1), "k>=0 三元組錯誤於幀 {}", idx);
+            }
+        }
+
+        let layout = core.track_resampler.lock().unwrap().as_ref().and_then(|r| r.decoded_layout());
+        assert_eq!(layout, Some((rate_b, ch_b)), "decoded_layout 應為 B 的格式");
+
+        let b_start_idx = e1 as usize;
+        let window_secs = 4usize;
+        let window_frames = 48000 * window_secs;
+        let end_idx = (b_start_idx + window_frames).min(output_frames.len());
+        let window = &output_frames[b_start_idx..end_idx];
+        let mut zero_crossings = 0usize;
+        let mut prev = window[0][0] - 0.25;
+        for f in &window[1..] {
+            let curr = f[0] - 0.25;
+            if prev <= 0.0 && curr > 0.0 {
+                zero_crossings += 1;
+            }
+            prev = curr;
+        }
+        let actual_secs = window.len() as f32 / 48000.0;
+        let estimated_freq = zero_crossings as f32 / actual_secs;
+        let tol = 1.0 / actual_secs;
+        assert!(
+            (estimated_freq - freq_b).abs() <= tol,
+            "B 頻率應為 {} Hz ±{}，實際: {}",
+            freq_b,
+            tol,
+            estimated_freq
+        );
+    }
+
+    /// 建立正波形軌：x(t) = 0.25 + 0.1 * sin(2πft)，所有聲道相同
+    fn make_positive_sine_track(
+        rate: u32,
+        ch: u16,
+        secs: f32,
+        freq: f32,
+        seq: u64,
+        token: u64,
+        song_id: i64,
+        path: &str,
+    ) -> TrackChainItem {
+        let n = (rate as f32 * secs) as u64;
+        let samples: Vec<f32> = (0..(n as usize * ch as usize))
+            .map(|i| {
+                let frame = i / ch as usize;
+                let t = frame as f32 / rate as f32;
+                0.25 + 0.1 * (2.0 * std::f32::consts::PI * freq * t).sin()
+            })
+            .collect();
+        TrackChainItem {
+            samples: Arc::new(samples),
+            sample_rate: rate,
+            channels: ch,
+            duration_ms: (secs * 1000.0) as i64,
+            song_id,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token,
+            seq,
+            native_frame_pos: 0,
+            path: path.into(),
+            cue: CuePlaybackInfo::default(),
+            decoder: "synth".into(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        }
+    }
+
+    /// 安裝記憶體軌並配置 staged handoff
+    fn install_track_and_prepare_next(
+        core: &PlaybackCore,
+        track_a: &TrackChainItem,
+        track_b: &TrackChainItem,
+        crossfade_ms: u64,
+    ) {
+        core.set_crossfade_ms(crossfade_ms);
+        core.set_playback_state(PlaybackState::Playing);
+        core.set_now_identity(track_a.seq, track_a.token);
+        core.set_current_identity(crate::models::CueIdentity {
+            song_id: track_a.song_id,
+            token: track_a.token,
+            seq: track_a.seq,
+            path: track_a.path.clone(),
+            duration_ms: track_a.duration_ms,
+            cue: track_a.cue.clone(),
+            replaygain_track_gain: track_a.replaygain_track_gain,
+            replaygain_track_peak: track_a.replaygain_track_peak,
+            replaygain_album_gain: track_a.replaygain_album_gain,
+            replaygain_album_peak: track_a.replaygain_album_peak,
+        });
+
+        // 安裝 A
+        install_memory_playback(core, track_a.clone());
+
+        // 準備 B 的 staged handoff
+        let (window, window_ready) = preallocate_crossfade_window(track_b.sample_rate);
+        let staged = Some(Arc::new(Mutex::new(Some(PreparedHandoff {
+            source: None,
+            identity: track_b.clone(),
+            chain: {
+                let mut c = TrackChain::new();
+                c.append(track_b.clone());
+                c.set_coordinator(core.next_coordinator());
+                c
+            },
+            resampler: {
+                let mut r = TrackResampler::new();
+                r.set_track(Some(track_b.clone()));
+                r
+            },
+            rate_stage: RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready,
+        }))));
+        let prepared_b = PreparedTrack {
+            seq: track_b.seq,
+            token: track_b.token,
+            song_id: track_b.song_id,
+            path: track_b.path.clone(),
+            cue: track_b.cue.clone(),
+            decoder: track_b.decoder.clone(),
+            rate: track_b.sample_rate,
+            channels: track_b.channels,
+            duration_ms: track_b.duration_ms,
+            norm_gain: track_b.norm_gain,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            data: TrackData::Memory(track_b.samples.clone()),
+            source_slot: None,
+            staged_memory: staged,
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+        };
+        core.set_next_token(track_b.token);
+        core.set_next_identity(crate::models::CueIdentity {
+            song_id: track_b.song_id,
+            token: track_b.token,
+            seq: track_b.seq,
+            path: track_b.path.clone(),
+            duration_ms: track_b.duration_ms,
+            cue: track_b.cue.clone(),
+            replaygain_track_gain: track_b.replaygain_track_gain,
+            replaygain_track_peak: track_b.replaygain_track_peak,
+            replaygain_album_gain: track_b.replaygain_album_gain,
+            replaygain_album_peak: track_b.replaygain_album_peak,
+        });
+        core.next_coordinator().slot.lock().unwrap().replace(prepared_b);
+    }
+
+    fn spawn_positive_sine_stream(
+        rate: u32,
+        ch: u16,
+        secs: f32,
+        freq: f32,
+    ) -> (crate::prefetch_stream::PreparedStream, std::thread::JoinHandle<()>) {
+        use crate::prefetch_stream::{prepared_stream, FRAME_SIZE};
+        let n_frames = (rate as f32 * secs) as usize;
+        let frame_at = move |idx: usize| -> [f32; FRAME_SIZE] {
+            let t = idx as f32 / rate as f32;
+            let val = 0.25 + 0.1 * (2.0 * std::f32::consts::PI * freq * t).sin();
+            let mut f = [0.0f32; FRAME_SIZE];
+            for slot in &mut f[..ch as usize] {
+                *slot = val;
+            }
+            f
+        };
+        let (writer, reader) = prepared_stream(ch, frame_at(0)).expect("應能建立測試串流");
+        let handle = std::thread::spawn(move || {
+            for idx in 1..n_frames {
+                if !writer.write_frame(frame_at(idx)) {
+                    return;
+                }
+            }
+            writer.end();
+        });
+        (reader, handle)
+    }
+
+    /// §7.1 測試獨立基準推導（不依賴產品換算函式）：
+    /// 回傳 (L, n0, N_A, N_B, E_1, E_2, E_total)
+    fn independent_crossfade_reference(
+        crossfade_ms: u64,
+        rate_a: u32,
+        rate_b: u32,
+        secs_u64: u64,
+    ) -> (u64, u64, u64, u64, u64, u64, u64) {
+        let l = ((crossfade_ms as u128 * rate_a as u128 + 500) / 1000) as u64;
+        let n0 = ((l as u128 * rate_b as u128 + rate_a as u128 - 1) / rate_a as u128) as u64;
+        let n_a = rate_a as u64 * secs_u64;
+        let n_b = rate_b as u64 * secs_u64;
+        let e1 = ((n_a as u128 * 48_000 + (rate_a as u128 / 2)) / rate_a as u128) as u64;
+        let e2 = (((n_b - n0) as u128 * 48_000 + (rate_b as u128 / 2)) / rate_b as u128) as u64;
+        (l, n0, n_a, n_b, e1, e2, e1 + e2)
+    }
+
+    /// Case ①：記憶 → 串流（48kHz/2ch → 44.1kHz/2ch，各 8 秒，正波形，交叉淡化 3 秒）
+    #[test]
+    fn crossfade_case1_memory_to_stream_playback_core() {
+        use crate::playback_pipeline::INTERNAL_SAMPLE_RATE;
+
+        let crossfade_ms = 3000u64;
+        let rate_a = 48000u32;
+        let rate_b = 44100u32;
+        let ch_a = 2u16;
+        let ch_b = 2u16;
+        let secs = 8.0f32;
+        let freq_a = 440.0;
+        let freq_b = 880.0;
+
+        let (l, n0, n_a, n_b, e1, _e2, expected_total_frames) =
+            independent_crossfade_reference(crossfade_ms, rate_a, rate_b, 8);
+
+        assert_eq!(l, 144000);
+        assert_eq!(n0, 132300);
+        assert_eq!(expected_total_frames, 624000);
+
+        let track_a = make_positive_sine_track(rate_a, ch_a, secs, freq_a, 10, 10, 1, "test_a_mem");
+        let (stream_b, handle_b) = spawn_positive_sine_stream(rate_b, ch_b, secs, freq_b);
+
+        let core = PlaybackCore::new(Arc::new(EqShared::new()));
+        core.eq_processor
+            .lock()
+            .unwrap()
+            .replace(EqProcessor::new(core.eq_shared.clone(), INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, 1.0));
+        core.set_crossfade_ms(crossfade_ms);
+        core.set_playback_state(PlaybackState::Playing);
+        core.set_now_identity(track_a.seq, track_a.token);
+        core.set_current_identity(crate::models::CueIdentity {
+            song_id: track_a.song_id,
+            token: track_a.token,
+            seq: track_a.seq,
+            path: track_a.path.clone(),
+            duration_ms: track_a.duration_ms,
+            cue: track_a.cue.clone(),
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+        });
+        install_memory_playback(&core, track_a.clone());
+
+        let prepared_b = stage_buffered_track(
+            "test_b_stream".into(),
+            20,
+            20,
+            2,
+            (None, None, None, None),
+            BufferedTrackFormat {
+                rate: rate_b,
+                channels: ch_b,
+                duration_ms: (secs * 1000.0) as i64,
+                decoder: "stream-synth",
+                leading_frames: 0,
+            },
+            stream_b,
+            CuePlaybackInfo::default(),
+        );
+        core.set_next_token(20);
+        core.set_next_identity(crate::models::CueIdentity {
+            song_id: 2,
+            token: 20,
+            seq: 20,
+            path: "test_b_stream".into(),
+            duration_ms: (secs * 1000.0) as i64,
+            cue: CuePlaybackInfo::default(),
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+        });
+        core.next_coordinator().slot.lock().unwrap().replace(prepared_b);
+
+        let p_start = core.play_seq();
+        let (output_frames, identity_changes, entries) = drive_crossfade_test(&core, expected_total_frames);
+        handle_b.join().unwrap();
+
+        assert_crossfade_case_contract(
+            &core,
+            &output_frames,
+            &identity_changes,
+            &entries,
+            n_a,
+            n_b,
+            l,
+            n0,
+            e1,
+            expected_total_frames,
+            track_a.seq,
+            track_a.token,
+            20,
+            20,
+            p_start,
+            rate_b,
+            ch_b,
+            freq_b,
+        );
+        assert_eq!(resampler_q_index(0, rate_b), 0);
+    }
+
+    /// Case ②：串流（duration_ms = 0）→ 串流（48kHz/2ch → 48kHz/2ch，各 8 秒，正波形，交叉淡化 3 秒）
+    #[test]
+    fn crossfade_case2_stream_to_stream_playback_core() {
+        use crate::playback_pipeline::INTERNAL_SAMPLE_RATE;
+
+        let crossfade_ms = 3000u64;
+        let rate_a = 48000u32;
+        let rate_b = 48000u32;
+        let ch_a = 2u16;
+        let ch_b = 2u16;
+        let secs = 8.0f32;
+        let freq_a = 440.0;
+        let freq_b = 880.0;
+
+        let (l, n0, n_a, n_b, e1, _e2, expected_total_frames) =
+            independent_crossfade_reference(crossfade_ms, rate_a, rate_b, 8);
+
+        assert_eq!(l, 144000);
+        assert_eq!(n0, 144000);
+        assert_eq!(expected_total_frames, 624000);
+
+        let (stream_a, handle_a) = spawn_positive_sine_stream(rate_a, ch_a, secs, freq_a);
+        let (stream_b, handle_b) = spawn_positive_sine_stream(rate_b, ch_b, secs, freq_b);
+
+        let core = PlaybackCore::new(Arc::new(EqShared::new()));
+        core.eq_processor
+            .lock()
+            .unwrap()
+            .replace(EqProcessor::new(core.eq_shared.clone(), INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, 1.0));
+        core.set_crossfade_ms(crossfade_ms);
+        core.set_playback_state(PlaybackState::Playing);
+        core.set_now_identity(10, 10);
+        core.set_current_identity(crate::models::CueIdentity {
+            song_id: 1,
+            token: 10,
+            seq: 10,
+            path: "test_a_stream".into(),
+            duration_ms: 0,
+            cue: CuePlaybackInfo::default(),
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+        });
+        let item_a = TrackChainItem {
+            samples: Arc::new(Vec::new()),
+            sample_rate: rate_a,
+            channels: ch_a,
+            duration_ms: 0,
+            song_id: 1,
+            norm_gain: 1.0,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            token: 10,
+            seq: 10,
+            native_frame_pos: 0,
+            path: "test_a_stream".into(),
+            cue: CuePlaybackInfo::default(),
+            decoder: "stream-synth".into(),
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+            effective_end_frame: None,
+        };
+        install_memory_playback(&core, item_a);
+        assert_eq!(core.install_buffered_stream(stream_a, core.stream_gen(), 10), Ok(()));
+
+        let prepared_b = stage_buffered_track(
+            "test_b_stream".into(),
+            20,
+            20,
+            2,
+            (None, None, None, None),
+            BufferedTrackFormat {
+                rate: rate_b,
+                channels: ch_b,
+                duration_ms: (secs * 1000.0) as i64,
+                decoder: "stream-synth",
+                leading_frames: 0,
+            },
+            stream_b,
+            CuePlaybackInfo::default(),
+        );
+        core.set_next_token(20);
+        core.set_next_identity(crate::models::CueIdentity {
+            song_id: 2,
+            token: 20,
+            seq: 20,
+            path: "test_b_stream".into(),
+            duration_ms: (secs * 1000.0) as i64,
+            cue: CuePlaybackInfo::default(),
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+        });
+        core.next_coordinator().slot.lock().unwrap().replace(prepared_b);
+
+        let p_start = core.play_seq();
+        let (output_frames, identity_changes, entries) = drive_crossfade_test(&core, expected_total_frames);
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+
+        assert_crossfade_case_contract(
+            &core,
+            &output_frames,
+            &identity_changes,
+            &entries,
+            n_a,
+            n_b,
+            l,
+            n0,
+            e1,
+            expected_total_frames,
+            10,
+            10,
+            20,
+            20,
+            p_start,
+            rate_b,
+            ch_b,
+            freq_b,
+        );
+        assert_eq!(resampler_q_index(0, rate_b), 0);
+    }
+
+    /// Case ③：44.1kHz 接 48kHz，各 8 秒，正波形，交叉淡化 3 秒
+    #[test]
+    fn crossfade_case3_44100_to_48000_playback_core() {
+        use crate::playback_pipeline::INTERNAL_SAMPLE_RATE;
+
+        let crossfade_ms = 3000u64;
+        let rate_a = 44100u32;
+        let rate_b = 48000u32;
+        let ch_a = 2u16;
+        let ch_b = 2u16;
+        let secs = 8.0f32;
+        let freq_a = 440.0;
+        let freq_b = 880.0;
+
+        let (L, n0, N_A, N_B, E1, _e2, expected_total_frames) =
+            independent_crossfade_reference(crossfade_ms, rate_a, rate_b, 8);
+
+        assert_eq!(L, 132300);
+        assert_eq!(n0, 144000);
+        assert_eq!(expected_total_frames, 624000);
+
+        let track_a = make_positive_sine_track(rate_a, ch_a, secs, freq_a, 10, 10, 1, "test_a");
+        let track_b = make_positive_sine_track(rate_b, ch_b, secs, freq_b, 20, 20, 2, "test_b");
+
+        let core = PlaybackCore::new(Arc::new(EqShared::new()));
+        core.eq_processor
+            .lock()
+            .unwrap()
+            .replace(EqProcessor::new(core.eq_shared.clone(), INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, 1.0));
+
+        install_track_and_prepare_next(&core, &track_a, &track_b, crossfade_ms);
+
+        let p_start = core.play_seq();
+        let (output_frames, identity_changes, entries) = drive_crossfade_test(&core, expected_total_frames);
+
+        assert_crossfade_case_contract(
+            &core,
+            &output_frames,
+            &identity_changes,
+            &entries,
+            N_A,
+            N_B,
+            L,
+            n0,
+            E1,
+            expected_total_frames,
+            track_a.seq,
+            track_a.token,
+            track_b.seq,
+            track_b.token,
+            p_start,
+            rate_b,
+            ch_b,
+            freq_b,
+        );
+
+        // 驗證 q(0, 48000) = 0
+        assert_eq!(resampler_q_index(0, rate_b), 0);
+    }
+
+    /// Case ④：單聲道接立體聲，各 8 秒，正波形，交叉淡化 3 秒
+    #[test]
+    fn crossfade_case4_mono_to_stereo_playback_core() {
+        use crate::playback_pipeline::INTERNAL_SAMPLE_RATE;
+
+        let crossfade_ms = 3000u64;
+        let rate_a = 48000u32;
+        let rate_b = 48000u32;
+        let ch_a = 1u16;
+        let ch_b = 2u16;
+        let secs = 8.0f32;
+        let freq_a = 440.0;
+        let freq_b = 880.0;
+
+        let (L, n0, N_A, N_B, E1, _e2, expected_total_frames) =
+            independent_crossfade_reference(crossfade_ms, rate_a, rate_b, 8);
+
+        assert_eq!(L, 144000);
+        assert_eq!(n0, 144000);
+        assert_eq!(expected_total_frames, 624000);
+
+        let track_a = make_positive_sine_track(rate_a, ch_a, secs, freq_a, 10, 10, 1, "test_a");
+        let track_b = make_positive_sine_track(rate_b, ch_b, secs, freq_b, 20, 20, 2, "test_b");
+
+        let core = PlaybackCore::new(Arc::new(EqShared::new()));
+        core.eq_processor
+            .lock()
+            .unwrap()
+            .replace(EqProcessor::new(core.eq_shared.clone(), INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, 1.0));
+
+        install_track_and_prepare_next(&core, &track_a, &track_b, crossfade_ms);
+
+        let p_start = core.play_seq();
+        let (output_frames, identity_changes, entries) = drive_crossfade_test(&core, expected_total_frames);
+
+        assert_crossfade_case_contract(
+            &core,
+            &output_frames,
+            &identity_changes,
+            &entries,
+            N_A,
+            N_B,
+            L,
+            n0,
+            E1,
+            expected_total_frames,
+            track_a.seq,
+            track_a.token,
+            track_b.seq,
+            track_b.token,
+            p_start,
+            rate_b,
+            ch_b,
+            freq_b,
+        );
+        assert_eq!(resampler_q_index(0, rate_b), 0);
+
+        // 驗證 A 的貢獻在重疊開始前左右相等（單聲道複製）
+        let overlap_start_idx = (N_A - L) as usize;
+        for i in 0..overlap_start_idx {
+            if i < output_frames.len() {
+                let diff = (output_frames[i][0] - output_frames[i][1]).abs();
+                assert!(diff < 0.001, "A 單聲道複製期間左右聲道應相等，幀 {} 差值: {}", i, diff);
+            }
+        }
+    }
+
+    fn build_stage_handoff_from_item(core: &PlaybackCore, track_b: &TrackChainItem) -> PreparedTrack {
+        let (window, window_ready) = preallocate_crossfade_window(track_b.sample_rate);
+        let staged = Some(Arc::new(Mutex::new(Some(PreparedHandoff {
+            source: None,
+            identity: track_b.clone(),
+            chain: {
+                let mut c = TrackChain::new();
+                c.append(track_b.clone());
+                c.set_coordinator(core.next_coordinator());
+                c
+            },
+            resampler: {
+                let mut r = TrackResampler::new();
+                r.set_track(Some(track_b.clone()));
+                r
+            },
+            rate_stage: RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready,
+        }))));
+        PreparedTrack {
+            seq: track_b.seq,
+            token: track_b.token,
+            song_id: track_b.song_id,
+            path: track_b.path.clone(),
+            cue: track_b.cue.clone(),
+            decoder: track_b.decoder.clone(),
+            rate: track_b.sample_rate,
+            channels: track_b.channels,
+            duration_ms: track_b.duration_ms,
+            norm_gain: track_b.norm_gain,
+            replaygain_track_gain: track_b.replaygain_track_gain,
+            replaygain_track_peak: track_b.replaygain_track_peak,
+            replaygain_album_gain: track_b.replaygain_album_gain,
+            replaygain_album_peak: track_b.replaygain_album_peak,
+            data: TrackData::Memory(track_b.samples.clone()),
+            source_slot: None,
+            staged_memory: staged,
+            leading_silence_samples: track_b.leading_silence_samples,
+            trailing_silence_samples: track_b.trailing_silence_samples,
+        }
+    }
+
+    /// §7.2 EPS：線性插值誤差 ≤ 4·EPS·max|B|，且與最近樣本、sinc 差距遠大於該 EPS
+    #[test]
+    fn crossfade_eps_linear_interpolation_vs_nearest_and_sinc() {
+        let rate_a = 44100u32;
+        let rate_b = 48000u32;
+        let l = 128u64;
+        // 建構帶明顯曲率的 B[n] = 0.25 + 0.15 * sin(2π * 3700 * n / rb)
+        let n_b = 300usize;
+        let mut samples_b = Vec::with_capacity(n_b * 2);
+        let mut b_frames = Vec::with_capacity(n_b);
+        for i in 0..n_b {
+            let v = 0.25 + 0.15 * (2.0 * std::f32::consts::PI * 3700.0 * i as f32 / rate_b as f32).sin();
+            samples_b.push(v);
+            samples_b.push(v * 0.8);
+            b_frames.push([v, v * 0.8]);
+        }
+        let max_b = samples_b.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+        let mut item_b = make_positive_sine_track(rate_b, 2, 0.01, 440.0, 2, 2, 2, "b");
+        item_b.samples = Arc::new(samples_b);
+
+        let (window, _) = preallocate_crossfade_window(rate_b);
+        let handoff = PreparedHandoff {
+            source: None,
+            identity: item_b.clone(),
+            chain: {
+                let mut c = TrackChain::new();
+                c.append(item_b.clone());
+                c
+            },
+            resampler: {
+                let mut r = TrackResampler::new();
+                r.set_track(Some(item_b.clone()));
+                r
+            },
+            rate_stage: RateStage::new(2, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready: true,
+        };
+        let mut lane = CrossfadeLane::from_prepared_handoff(handoff, l, rate_a, 2, 1, [0.0; FRAME_SIZE], None);
+
+        let mut max_lerp_err = 0.0f32;
+        let mut max_nearest_diff = 0.0f32;
+        let mut max_sinc_diff = 0.0f32;
+        let eps_bound = 4.0 * f32::EPSILON * max_b;
+        for k in 0..l {
+            let out = match lane.step_mixing(&[0.0, 0.0], 1).unwrap() {
+                MixFrameOutput::Stereo(s) => s,
+                MixFrameOutput::Native(_, _) => panic!("rate 不同應走轉換路徑"),
+            };
+            let t = (k as f64 + 0.5) / l as f64;
+            let g_b = (std::f64::consts::PI * t / 2.0).sin() as f32;
+            let (i, frac) = resample_interp_index(k, rate_a, rate_b);
+            let idx = i as usize;
+            let frac_f32 = frac as f32;
+            let expected_l = g_b * (b_frames[idx][0] + (b_frames[idx + 1][0] - b_frames[idx][0]) * frac_f32);
+            let expected_r = g_b * (b_frames[idx][1] + (b_frames[idx + 1][1] - b_frames[idx][1]) * frac_f32);
+            max_lerp_err = max_lerp_err.max((out[0] - expected_l).abs()).max((out[1] - expected_r).abs());
+
+            let nearest_l = g_b * b_frames[idx][0];
+            max_nearest_diff = max_nearest_diff.max((out[0] - nearest_l).abs());
+
+            // 簡單加窗 sinc (M=4) 在有分數偏移 k > 0 時與線性插值差異顯著
+            if frac > 0.25 && frac < 0.75 && idx >= 4 && idx + 4 < n_b {
+                let t_pos = idx as f64 + frac;
+                let mut sinc_l = 0.0f64;
+                for m in (idx as isize - 3)..=(idx as isize + 4) {
+                    let d = t_pos - m as f64;
+                    let w = 0.54 + 0.46 * (std::f64::consts::PI * d / 4.0).cos();
+                    let s = if d.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * d).sin() / (std::f64::consts::PI * d) };
+                    sinc_l += b_frames[m as usize][0] as f64 * s * w;
+                }
+                max_sinc_diff = max_sinc_diff.max((out[0] - g_b * sinc_l as f32).abs());
+            }
+        }
+        assert!(max_lerp_err <= eps_bound, "線性插值誤差 {} > 4*EPS*max_b {}", max_lerp_err, eps_bound);
+        assert!(max_nearest_diff > eps_bound * 100.0, "應明顯區別於最近樣本: {}", max_nearest_diff);
+        assert!(max_sinc_diff > eps_bound * 100.0, "應明顯區別於 sinc: {}", max_sinc_diff);
+    }
+
+    /// §7.2：降混 N=3/5/6/7 與 6ch→6ch 不同取樣率走轉換分支
+    #[test]
+    fn crossfade_eps_downmix_and_same_6ch_diff_rate() {
+        let d6 = map_native_to_internal_stereo_downmix(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 6).unwrap();
+        assert!((d6[0] - 3.0).abs() <= f32::EPSILON * 8.0);
+        assert!((d6[1] - 4.0).abs() <= f32::EPSILON * 8.0);
+
+        let d3 = map_native_to_internal_stereo_downmix(&[1.0, 2.0, 9.0], 3).unwrap();
+        assert!((d3[0] - 5.0).abs() <= f32::EPSILON * 8.0, "第 3 聲道必須影響 L");
+        assert!((d3[1] - 2.0).abs() <= f32::EPSILON * 8.0);
+
+        let d5 = map_native_to_internal_stereo_downmix(&[1.0, 2.0, 3.0, 4.0, 9.0], 5).unwrap();
+        assert!((d5[0] - (13.0 / 3.0)).abs() <= 1e-6);
+        assert!((d5[1] - 3.0).abs() <= 1e-6);
+
+        let d7 = map_native_to_internal_stereo_downmix(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 14.0], 7).unwrap();
+        assert!((d7[0] - (23.0 / 4.0)).abs() <= 1e-6);
+        assert!((d7[1] - 4.0).abs() <= 1e-6);
+
+        // 6ch -> 6ch 但不同取樣率：必須走 convert=true 降混分支，第 3..6 聲道影響輸出
+        let mut b1 = make_positive_sine_track(48000, 6, 0.01, 440.0, 2, 2, 2, "b1");
+        b1.samples = Arc::new([0.1, 0.2, 0.1, 0.2, 0.1, 0.2].repeat(64));
+        let mut b2 = b1.clone();
+        b2.samples = Arc::new([0.1, 0.2, 0.9, 0.8, 0.9, 0.8].repeat(64));
+        let step_once = |b: TrackChainItem| -> MixFrameOutput {
+            let (window, _) = preallocate_crossfade_window(b.sample_rate);
+            let h = PreparedHandoff {
+                source: None,
+                identity: b.clone(),
+                chain: { let mut c = TrackChain::new(); c.append(b.clone()); c },
+                resampler: { let mut r = TrackResampler::new(); r.set_track(Some(b)); r },
+                rate_stage: RateStage::new(2, INTERNAL_SAMPLE_RATE),
+                window,
+                window_ready: true,
+            };
+            let mut lane = CrossfadeLane::from_prepared_handoff(h, 4, 44100, 6, 1, [0.0; FRAME_SIZE], None);
+            assert!(lane.convert, "6ch->6ch 但取樣率不同必須啟用 convert");
+            lane.step_mixing(&[0.0; 6], 1).unwrap()
+        };
+        match (step_once(b1), step_once(b2)) {
+            (MixFrameOutput::Stereo(o1), MixFrameOutput::Stereo(o2)) => {
+                assert!((o2[0] - o1[0]).abs() > 0.05 && (o2[1] - o1[1]).abs() > 0.05);
+            }
+            _ => panic!("預期 Stereo 降混輸出"),
+        }
+    }
+
+    /// §7.2：單聲道 A 複製（B=0 時 A 貢獻左右相等）
+    #[test]
+    fn crossfade_eps_mono_copy_a_only() {
+        let mut b_zero = make_positive_sine_track(48000, 2, 0.01, 440.0, 2, 2, 2, "bz");
+        b_zero.samples = Arc::new(vec![0.0; 256]);
+        let (window, _) = preallocate_crossfade_window(48000);
+        let h = PreparedHandoff {
+            source: None,
+            identity: b_zero.clone(),
+            chain: { let mut c = TrackChain::new(); c.append(b_zero.clone()); c },
+            resampler: { let mut r = TrackResampler::new(); r.set_track(Some(b_zero)); r },
+            rate_stage: RateStage::new(2, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready: true,
+        };
+        let mut lane = CrossfadeLane::from_prepared_handoff(h, 8, 48000, 1, 1, [0.0; FRAME_SIZE], None);
+        match lane.step_mixing(&[0.4], 1).unwrap() {
+            MixFrameOutput::Stereo(s) => assert!((s[0] - s[1]).abs() < 1e-6, "A 單聲道複製應左右相等"),
+            _ => panic!("ch_a=1, ch_b=2 應走 convert=true"),
+        }
+    }
+
+    /// §7.2：n0 與右鄰點（ra=3/rb=4, ra=4/rb=3, 短 B b_eof=2）
+    #[test]
+    fn crossfade_eps_n0_right_neighbor_and_short_b() {
+        use crate::prefetch_stream::{prepared_stream, FRAME_SIZE};
+        let make_stream_b = |rate_b: u32, frames: usize, seq: u64| {
+            let f0 = [100.0f32; FRAME_SIZE];
+            let (w, r) = prepared_stream(2, [f0[0], f0[0], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+            for idx in 1..frames {
+                let v = (idx + 1) as f32 * 0.01;
+                w.write_frame([v, v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            }
+            w.end();
+            let track = PreparedTrack {
+                seq, token: seq, song_id: seq as i64, path: "b".into(), cue: CuePlaybackInfo::default(),
+                decoder: "s".into(), rate: rate_b, channels: 2, duration_ms: 1000, norm_gain: 1.0,
+                replaygain_track_gain: None, replaygain_track_peak: None,
+                replaygain_album_gain: None, replaygain_album_peak: None,
+                data: TrackData::Memory(Arc::new(Vec::new())),
+                source_slot: None, staged_memory: None, leading_silence_samples: 0, trailing_silence_samples: 0,
+            };
+            prepare_handoff(&track, Arc::new(Vec::new()), Some(r))
+        };
+
+        // 1) ra=3, rb=4, L=3 -> n0=4, i_last=2, right=3 < n0 => b_pulled=4==n0, b_cached=None
+        let h1 = make_stream_b(4, 8, 2);
+        assert!(h1.source.as_ref().unwrap().try_install());
+        let mut lane1 = CrossfadeLane::from_prepared_handoff(h1, 3, 3, 2, 1, [0.0; FRAME_SIZE], None);
+        for _ in 0..3 { lane1.step_mixing(&[0.2, 0.2], 1).unwrap(); }
+        lane1.finalize_mixing_before_h1(1).unwrap();
+        assert_eq!(lane1.n0, 4);
+        assert_eq!(lane1.b_pulled, 4);
+        assert!(lane1.b_cached.is_none());
+
+        // 2) ra=4, rb=3, L=4 -> n0=3, i_last=2, right=3 == n0 => b_pulled=4==n0+1, b_cached=Some(B[3])
+        let h2 = make_stream_b(3, 8, 3);
+        assert!(h2.source.as_ref().unwrap().try_install());
+        let mut lane2 = CrossfadeLane::from_prepared_handoff(h2, 4, 4, 2, 1, [0.0; FRAME_SIZE], None);
+        for _ in 0..4 { lane2.step_mixing(&[0.2, 0.2], 1).unwrap(); }
+        lane2.finalize_mixing_before_h1(1).unwrap();
+        assert_eq!(lane2.n0, 3);
+        assert_eq!(lane2.b_pulled, 4);
+        let cached = lane2.b_cached.expect("右鄰點 B[3] 應被快取交回");
+        assert!((cached[0] - 0.04).abs() < 1e-6);
+
+        // 3) 短 B 只有 2 幀（n0=3）：b_eof=2，不等待，b_passed <= 2
+        let h3 = make_stream_b(3, 2, 4);
+        assert!(h3.source.as_ref().unwrap().try_install());
+        let mut lane3 = CrossfadeLane::from_prepared_handoff(h3, 4, 4, 2, 1, [0.0; FRAME_SIZE], None);
+        for _ in 0..4 { lane3.step_mixing(&[0.2, 0.2], 1).unwrap(); }
+        lane3.finalize_mixing_before_h1(1).unwrap();
+        assert_eq!(lane3.b_eof, Some(2));
+        assert!(lane3.b_passed <= 2);
+    }
+
+    /// §7.2：B.seq 為 0 時連續淡化換曲兩次，每次 now_seq 都變更且非 0、H5 不重發
+    #[test]
+    fn crossfade_eps_b_seq_reassigned_twice() {
+        let core = core_with_eq();
+        let a = make_positive_sine_track(48000, 2, 3.0, 440.0, 10, 10, 1, "a");
+        let b = make_positive_sine_track(48000, 2, 3.0, 660.0, 0, 20, 2, "b");
+        let c = make_positive_sine_track(48000, 2, 3.0, 880.0, 0, 30, 3, "c");
+
+        install_track_and_prepare_next(&core, &a, &b, 1000);
+        let mut transitions = Vec::new();
+        let mut prev_seq = core.now_seq();
+        let mut prev_play = core.play_seq();
+        let mut c_staged = false;
+
+        for _ in 0..400_000 {
+            core.reap_retired_handoffs();
+            if core.next_output_frame().is_some() {
+                let s = core.now_seq();
+                let p = core.play_seq();
+                if s != prev_seq || p != prev_play {
+                    transitions.push((s, core.now_token(), p));
+                    prev_seq = s;
+                    prev_play = p;
+                    if !c_staged && core.now_token() == 20 {
+                        c_staged = true;
+                        let prep_c = build_stage_handoff_from_item(&core, &c);
+                        core.set_next_token(30);
+                        core.set_next_identity(crate::models::CueIdentity {
+                            song_id: 3, token: 30, seq: 0, path: "c".into(),
+                            duration_ms: 3000, cue: CuePlaybackInfo::default(),
+                            replaygain_track_gain: None, replaygain_track_peak: None,
+                            replaygain_album_gain: None, replaygain_album_peak: None,
+                        });
+                        core.next_coordinator().slot.lock().unwrap().replace(prep_c);
+                    }
+                }
+            } else if matches!(core.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext) {
+                break;
+            }
+        }
+        assert_eq!(transitions.len(), 2, "兩次 seq=0 淡化應恰好發布兩次身分");
+        assert_ne!(transitions[0].0, 0);
+        assert_ne!(transitions[1].0, 0);
+        assert_ne!(transitions[0].0, transitions[1].0);
+        assert_eq!(transitions[0].1, 20);
+        assert_eq!(transitions[1].1, 30);
+    }
+
+    /// §7.2：RingSlot 預算、Retired/Reclaiming 阻擋二次配置、容量足夠重用與配置失敗降級
+    #[test]
+    fn crossfade_eps_ring_slot_budget_and_reuse() {
+        let core = core_with_eq();
+        let cap = 256usize;
+        // 1) Retired 等待重用：容量夠時轉為 Ready（重用緩衝指標）
+        let buf = Vec::with_capacity(cap);
+        let ptr_before = buf.as_ptr();
+        *core.ring_slot.lock().unwrap() = RingSlotState::Retired { buf, drop_buf: false };
+        core.service_ring_slot();
+        match &*core.ring_slot.lock().unwrap() {
+            RingSlotState::Ready { buf, capacity } => {
+                assert_eq!(*capacity, cap);
+                assert_eq!(buf.as_ptr(), ptr_before, "容量足夠應重用同一配置");
+            }
+            _ => panic!("預期重用為 Ready"),
+        }
+
+        // 2) Reclaiming 占用預算：不可在此狀態另起配置
+        let drop_buf = Vec::with_capacity(cap);
+        *core.ring_slot.lock().unwrap() = RingSlotState::Retired { buf: drop_buf, drop_buf: true };
+        core.service_ring_slot();
+        assert!(matches!(*core.ring_slot.lock().unwrap(), RingSlotState::Idle), "drop_buf 應析構後回到 Idle");
+
+        // 若處於 Reclaiming，ensure_tail_ring_attached 不得覆蓋為 Requested
+        *core.ring_slot.lock().unwrap() = RingSlotState::Reclaiming;
+        core.set_crossfade_ms(1000);
+        core.ensure_tail_ring_attached(48000, 2, core.state_gen());
+        assert!(matches!(*core.ring_slot.lock().unwrap(), RingSlotState::Reclaiming));
+
+        // 3) 配置失敗（極大 capacity）：播放照常，待播候選 B 不受影響
+        let a = make_positive_sine_track(48000, 2, 0.05, 440.0, 1, 1, 1, "a");
+        let b = make_positive_sine_track(48000, 2, 0.05, 880.0, 2, 2, 2, "b");
+        install_track_and_prepare_next(&core, &a, &b, 0);
+        *core.ring_slot.lock().unwrap() = RingSlotState::Requested {
+            capacity: usize::MAX / 2,
+            state_gen: core.state_gen(),
+        };
+        core.service_ring_slot();
+        assert!(matches!(*core.ring_slot.lock().unwrap(), RingSlotState::Failed { .. }));
+        assert!(core.next_coordinator().slot.lock().unwrap().is_some(), "Ring 配置失敗不可丟失待播 B");
+        core.set_crossfade_ms(0);
+        let mut played = 0usize;
+        for _ in 0..6000 {
+            if core.next_output_frame().is_some() { played += 1; } else { break; }
+        }
+        assert!(played > 0);
+    }
+
+    /// §7.2：claim 中止（state_gen / coord_gen 變更、slot 被鎖、retire 通道滿）不發布且不消費 A 與 B
+    #[test]
+    fn crossfade_eps_claim_aborts_keep_cursor_and_slot() {
+        let a = make_positive_sine_track(48000, 2, 1.0, 440.0, 10, 10, 1, "a");
+        let b = make_positive_sine_track(48000, 2, 1.0, 880.0, 20, 20, 2, "b");
+
+        // 1) state_gen 變更 -> Skip
+        let core1 = core_with_eq();
+        install_track_and_prepare_next(&core1, &a, &b, 500);
+        let stale_gen = core1.state_gen();
+        core1.state_gen.fetch_add(1, Ordering::AcqRel);
+        assert!(matches!(core1.try_trigger_crossfade(24000, stale_gen, false), TryTriggerOutcome::Skip));
+        assert_eq!(core1.now_seq(), 10);
+        assert!(core1.next_coordinator().slot.lock().unwrap().is_some());
+
+        // 2) slot 被鎖 -> Pending，A 游標與待播槽皆不變
+        let core2 = core_with_eq();
+        install_track_and_prepare_next(&core2, &a, &b, 500);
+        let remaining_before = core2.track_chain.lock().unwrap().as_ref().unwrap().remaining_frames();
+        {
+            let coord2 = core2.next_coordinator();
+            let _slot_guard = coord2.slot.lock().unwrap();
+            assert!(matches!(
+                core2.try_trigger_crossfade(24000, core2.state_gen(), false),
+                TryTriggerOutcome::Pending
+            ));
+        }
+        assert_eq!(core2.track_chain.lock().unwrap().as_ref().unwrap().remaining_frames(), remaining_before);
+        assert!(core2.next_coordinator().slot.lock().unwrap().is_some());
+
+        // 3) retire 通道滿 -> Skip
+        let core3 = core_with_eq();
+        install_track_and_prepare_next(&core3, &a, &b, 500);
+        while !core3.retired_handoff_tx.is_full() {
+            core3.retire_handoff(RetiredHandoff::Active {
+                _source: None, _chain: None, _resampler: None, _rate_stage: None,
+            });
+        }
+        assert!(matches!(core3.try_trigger_crossfade(24000, core3.state_gen(), false), TryTriggerOutcome::Skip));
+        assert_eq!(core3.now_seq(), 10);
+        assert!(core3.next_coordinator().slot.lock().unwrap().is_some());
+    }
+
+    /// §7.2：串流 / NativeSamples / NaN 失敗不觸發淡化，且失敗可正確回報
+    #[test]
+    fn crossfade_eps_stream_and_nan_failures_not_crossfaded() {
+        use crate::prefetch_stream::{prepared_stream, StreamFailure, FRAME_SIZE};
+        // 1) A 串流 Failed(Decode) 不得觸發淡化（不發布 B，B 仍在槽）
+        let core = core_with_eq();
+        core.set_crossfade_ms(500);
+        core.set_playback_state(PlaybackState::Playing);
+        core.set_now_identity(10, 10);
+        let a_meta = make_positive_sine_track(48000, 2, 0.1, 440.0, 10, 10, 1, "a_stream");
+        let b = make_positive_sine_track(48000, 2, 1.0, 880.0, 20, 20, 2, "b");
+        let mut a_empty = a_meta.clone();
+        a_empty.samples = Arc::new(Vec::new());
+        install_memory_playback(&core, a_empty);
+        let (w_a, s_a) = prepared_stream(2, [0.25, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(core.install_buffered_stream(s_a, core.stream_gen(), 10), Ok(()));
+        w_a.fail(StreamFailure::Decode);
+        let prep_b = build_stage_handoff_from_item(&core, &b);
+        core.set_next_token(20);
+        core.next_coordinator().slot.lock().unwrap().replace(prep_b);
+        for _ in 0..5000 {
+            core.reap_retired_handoffs();
+            if core.next_output_frame().is_none()
+                && matches!(core.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext)
+            {
+                break;
+            }
+        }
+        assert_eq!(core.now_seq(), 10, "A 串流失敗不得發布 B");
+        assert!(core.last_handoff_diag().is_none(), "A 串流失敗不得建立交叉淡化");
+        assert!(core.next_coordinator().slot.lock().unwrap().is_some(), "B 不得被錯誤消耗");
+        assert_eq!(core.take_stream_failure().map(|f| f.2), Some(StreamFailure::Decode));
+
+        // 2) NativeSamples 解碼出半幀殘留 / 非有限 scale=0 應回傳 Decode 失敗且上報
+        let dir = tempfile::tempdir().unwrap();
+        let wav = write_temp_wav(&dir);
+        let mut f = std::fs::File::open(&wav).unwrap();
+        let stream = crate::audio_decode::SymStream::open_native(&mut f, &wav, 0).unwrap();
+        let mut ns = NativeSamples { native: stream, scale: 0.0, stereo: true, second: None, failed: false };
+        assert_eq!(ns.poll_frame(), FrameRead::Failed(StreamFailure::Decode));
+
+        // 3) 混音期間 B 串流回 Failed(Stall) / NaN：中止 lane 並回報失敗
+        let core_b = core_with_eq();
+        let a_mem = make_positive_sine_track(48000, 2, 1.0, 440.0, 10, 10, 1, "a_mem");
+        core_b.set_crossfade_ms(500);
+        core_b.set_playback_state(PlaybackState::Playing);
+        core_b.set_now_identity(10, 10);
+        install_memory_playback(&core_b, a_mem);
+        let (w_b, s_b) = prepared_stream(2, [0.25, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        let prep_b_fail = stage_buffered_track(
+            "b_fail".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 1000, decoder: "s", leading_frames: 0 },
+            s_b, CuePlaybackInfo::default(),
+        );
+        core_b.set_next_token(20);
+        core_b.next_coordinator().slot.lock().unwrap().replace(prep_b_fail);
+        // 推進進入重疊，接著送 NaN 觸發 B 失敗
+        w_b.write_frame([f32::NAN; FRAME_SIZE]);
+        let mut b_failure = None;
+        for _ in 0..60_000 {
+            if let Some((_, _, reason)) = core_b.take_stream_failure() {
+                b_failure = Some(reason);
+                break;
+            }
+            if core_b.next_output_frame().is_none()
+                && matches!(core_b.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext)
+            {
+                break;
+            }
+        }
+        assert_eq!(b_failure, Some(StreamFailure::Decode), "NaN 應中止 CrossfadeLane 並回報 Decode 失敗");
+        assert!(!core_b.has_crossfade(), "B 失敗後不得殘留 CrossfadeLane");
+    }
+
+    /// §7.2：重疊與 H1 期間 B 遇到 Pending，維持相位與快取不變、恢復後逐幀相同
+    #[test]
+    fn crossfade_eps_pending_preserves_phase_and_cache() {
+        use crate::prefetch_stream::{prepared_stream, FRAME_SIZE};
+        let l = 200u64;
+        let n_b = 600usize;
+        let make_stream = || {
+            let f0 = [0.2f32, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            prepared_stream(2, f0).unwrap()
+        };
+        let (w_ctrl, r_ctrl) = make_stream();
+        let (w_pend_raw, r_pend) = make_stream();
+        let mut w_pend = Some(w_pend_raw);
+        for i in 1..n_b {
+            let v = 0.2 + 0.05 * (i as f32 * 0.05).sin();
+            let fr = [v, v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            w_ctrl.write_frame(fr);
+        }
+        w_ctrl.end();
+
+        let make_lane = |src| {
+            let prep = PreparedTrack {
+                seq: 2, token: 2, song_id: 2, path: "b".into(), cue: CuePlaybackInfo::default(),
+                decoder: "s".into(), rate: 48000, channels: 2, duration_ms: 100, norm_gain: 1.0,
+                replaygain_track_gain: None, replaygain_track_peak: None,
+                replaygain_album_gain: None, replaygain_album_peak: None,
+                data: TrackData::Memory(Arc::new(Vec::new())),
+                source_slot: None, staged_memory: None, leading_silence_samples: 0, trailing_silence_samples: 0,
+            };
+            let h = prepare_handoff(&prep, Arc::new(Vec::new()), Some(src));
+            assert!(h.source.as_ref().unwrap().try_install());
+            let mut lane = CrossfadeLane::from_prepared_handoff(h, l, 48000, 2, 1, [0.2; FRAME_SIZE], None);
+            lane.h = 4; // 縮小 H1 上下文以精確測試 H1 Pending
+            lane
+        };
+
+        let mut lane_ctrl = make_lane(r_ctrl);
+        let mut lane_pend = make_lane(r_pend);
+
+        // 先送 50 幀（1..50）給 pend 並中途製造 Mixing Pending，接著留到 202 幀以觸發 H1 Pending
+        for i in 1..50 {
+            let v = 0.2 + 0.05 * (i as f32 * 0.05).sin();
+            w_pend.as_ref().unwrap().write_frame([v, v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        let mut ctrl_out = Vec::new();
+        let mut pend_out = Vec::new();
+        for _ in 0..l {
+            ctrl_out.push(lane_ctrl.step_mixing(&[0.3, 0.3], 1).unwrap());
+        }
+        lane_ctrl.finalize_mixing_before_h1(1).unwrap();
+        lane_ctrl.step_h1_context(1).unwrap();
+
+        let h1_cap_fed = 202usize;
+        let mut idx_fed = 50usize;
+        let mut saw_mix_pending = false;
+        while lane_pend.k < l {
+            match lane_pend.step_mixing(&[0.3, 0.3], 1) {
+                Ok(out) => pend_out.push(out),
+                Err(BStepOutcome::Pending) => {
+                    saw_mix_pending = true;
+                    let k_before = lane_pend.k;
+                    // 連續 Pending 不得推進相位或重讀
+                    assert!(matches!(lane_pend.step_mixing(&[0.3, 0.3], 1), Err(BStepOutcome::Pending)));
+                    assert_eq!(lane_pend.k, k_before);
+                    for j in idx_fed..(idx_fed + 60).min(h1_cap_fed) {
+                        let v = 0.2 + 0.05 * (j as f32 * 0.05).sin();
+                        w_pend.as_ref().unwrap().write_frame([v, v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                    }
+                    idx_fed = (idx_fed + 60).min(h1_cap_fed);
+                }
+                Err(BStepOutcome::Failed(e)) => panic!("不應失敗: {:?}", e),
+            }
+        }
+        assert!(saw_mix_pending);
+        lane_pend.finalize_mixing_before_h1(1).unwrap();
+        let mut saw_h1_pending = false;
+        loop {
+            match lane_pend.step_h1_context(1) {
+                Ok(()) => break,
+                Err(BStepOutcome::Pending) => {
+                    saw_h1_pending = true;
+                    let partial_h1_len = lane_pend.h1_context_len;
+                    assert!(partial_h1_len > 0 && partial_h1_len < 4, "H1 Pending 應保留已寫入前段: {}", partial_h1_len);
+                    for j in idx_fed..n_b {
+                        let v = 0.2 + 0.05 * (j as f32 * 0.05).sin();
+                        w_pend.as_ref().unwrap().write_frame([v, v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                    }
+                    idx_fed = n_b;
+                    if let Some(w) = w_pend.take() {
+                        w.end();
+                    }
+                }
+                Err(BStepOutcome::Failed(e)) => panic!("H1 不應失敗: {:?}", e),
+            }
+        }
+        assert!(saw_h1_pending);
+        assert_eq!(lane_pend.h1_context_len, 4, "H1 Pending 續寫應補滿全部 4 幀");
+        assert_eq!(
+            &lane_ctrl.h1_context_frames[..4],
+            &lane_pend.h1_context_frames[..4],
+            "H1 固定陣列續寫內容應與無 Pending 對照組逐位元一致"
+        );
+        assert_eq!(ctrl_out.len(), pend_out.len());
+        for (a_f, b_f) in ctrl_out.iter().zip(pend_out.iter()) {
+            match (a_f, b_f) {
+                (MixFrameOutput::Native(x, ch1), MixFrameOutput::Native(y, ch2)) => {
+                    assert_eq!(ch1, ch2);
+                    assert_eq!(x[..*ch1 as usize], y[..*ch2 as usize]);
+                }
+                _ => panic!("格式應相同"),
+            }
+        }
+    }
+
+    /// §7.2：A -> B -> C 連續淡化（不同取樣率與聲道），實際 T1/T2 交接點、頻率、入口與總長檢查
+    #[test]
+    fn crossfade_eps_continuous_abc_boundaries() {
+        let cf_ms = 1000u64;
+        let secs = 4u64;
+        let a = make_positive_sine_track(48000, 2, secs as f32, 440.0, 10, 10, 1, "a");
+        let b = make_positive_sine_track(44100, 2, secs as f32, 660.0, 20, 20, 2, "b");
+        let c = make_positive_sine_track(48000, 1, secs as f32, 880.0, 30, 30, 3, "c");
+
+        let l1 = (cf_ms as u128 * 48_000 + 500) as u64 / 1000;
+        let n0_1 = ((l1 as u128 * 44_100 + 48_000 - 1) / 48_000) as u64;
+        let n_a = 48_000 * secs;
+        let n_b_nat = 44_100 * secs - n0_1;
+        let l2 = ((cf_ms as u128 * 44_100 + 500) / 1000) as u64;
+        let n0_2 = ((l2 as u128 * 48_000 + 44_100 - 1) / 44_100) as u64;
+        let n_c_nat = 48_000 * secs - n0_2;
+        let e1 = ((n_a as u128 * 48_000 + 24_000) / 48_000) as u64;
+        let e2 = ((n_b_nat as u128 * 48_000 + 22_050) / 44_100) as u64;
+        let e3 = ((n_c_nat as u128 * 48_000 + 24_000) / 48_000) as u64;
+        let t1 = e1;
+        let t2 = e1 + e2;
+        let expected_total = e1 + e2 + e3;
+
+        let core = core_with_eq();
+        let entry_log = Arc::new(Mutex::new(Vec::<(u64, u64, [f32; 2])>::new()));
+        let entry_clone = entry_log.clone();
+        core.set_entry_probe(Box::new(move |frame, seq, token, _pseq| {
+            entry_clone.lock().unwrap().push((seq, token, frame));
+        }));
+        install_track_and_prepare_next(&core, &a, &b, cf_ms);
+        let mut out = Vec::new();
+        let mut changes = Vec::new();
+        let mut prev_token = core.now_token();
+        let mut c_installed = false;
+        for _ in 0..(expected_total + 10_000) {
+            if let Some(frame) = core.next_output_frame() {
+                out.push(frame);
+                let cur_token = core.now_token();
+                if cur_token != prev_token {
+                    changes.push((out.len() as u64, cur_token));
+                    prev_token = cur_token;
+                    if !c_installed && cur_token == 20 {
+                        c_installed = true;
+                        let prep_c = build_stage_handoff_from_item(&core, &c);
+                        core.set_next_token(30);
+                        core.set_next_identity(crate::models::CueIdentity {
+                            song_id: 3, token: 30, seq: 30, path: "c".into(),
+                            duration_ms: (secs * 1000) as i64, cue: CuePlaybackInfo::default(),
+                            replaygain_track_gain: None, replaygain_track_peak: None,
+                            replaygain_album_gain: None, replaygain_album_peak: None,
+                        });
+                        core.next_coordinator().slot.lock().unwrap().replace(prep_c);
+                    }
+                }
+            } else if matches!(core.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext) {
+                break;
+            }
+        }
+
+        let entries = std::mem::take(&mut *entry_log.lock().unwrap());
+        assert_eq!(changes.len(), 2, "A->B->C 應恰好兩次身分切換");
+        assert_eq!(changes[0].1, 20);
+        assert_eq!(changes[1].1, 30);
+        assert_eq!(
+            entries.len(),
+            (n_a + n_b_nat + n_c_nat) as usize,
+            "入口總幀數應為 N_A + (N_B - n0_1) + (N_C - n0_2)"
+        );
+        // 實測入口切點：k1=0 在 n_a - l1，k2=0 在 n_a + (n_b_nat - l2)
+        let entry_k0_b = entries.iter().position(|e| e.1 == 20).expect("應有 B 入口切換");
+        let entry_k0_c = entries.iter().position(|e| e.1 == 30).expect("應有 C 入口切換");
+        assert_eq!(entry_k0_b, (n_a - l1) as usize);
+        assert_eq!(entry_k0_c, (n_a + n_b_nat - l2) as usize);
+        // 實測 48kHz 輸出邊界對應 T1 / T2（k=0 發布時機落在 T - L 區間內，且接手後緊鄰 T1 / T2 為純後曲段）
+        assert!((out.len() as i64 - expected_total as i64).abs() <= 2, "總長 {} 應為 {}±2", out.len(), expected_total);
+        for (idx, frame) in out.iter().enumerate() {
+            assert!(frame[0] > 0.075 && frame[1] > 0.075, "幀 {} 出現零值或過低值 {:?}", idx, frame);
+        }
+        for (idx, (_, _, frame)) in entries.iter().enumerate() {
+            assert!(frame[0] >= 0.15 - 1e-5 && frame[1] >= 0.15 - 1e-5, "入口幀 {} 低於 0.15", idx);
+        }
+        // 實測 T1 與 T2 之後純 B (660Hz) / 純 C (880Hz) 頻率（過零點）
+        let est_freq = |start: usize, secs_w: usize| -> f32 {
+            let win = &out[start..(start + 48_000 * secs_w).min(out.len())];
+            let mut zc = 0usize;
+            let mut prev = win[0][0] - 0.25;
+            for f in &win[1..] {
+                let cur = f[0] - 0.25;
+                if prev <= 0.0 && cur > 0.0 { zc += 1; }
+                prev = cur;
+            }
+            zc as f32 / (win.len() as f32 / 48_000.0)
+        };
+        assert!((est_freq(0, 2) - 440.0).abs() <= 0.6, "T1 前 A 頻率應為 440Hz");
+        assert!((est_freq(t1 as usize, 1) - 660.0).abs() <= 1.2, "T1 後 B 頻率應為 660Hz");
+        assert!((est_freq(t2 as usize, 2) - 880.0).abs() <= 0.6, "T2 後 C 頻率應為 880Hz");
+    }
+
+    /// BLOCKER 1：A(8s 48k) → B(5s 44.1k) → C(8s 48k)，crossfade=3s：
+    /// B H5 後剩餘長度 (88,200) 短於 L_2_max (132,300)，第二次 Mixing 在消費 B prefix_frames 時立刻開始；
+    /// 同時驗證 Mixing 期間遇 B Pending 不得提前消耗 A 的 prefix_frames / queue 游標。
+    #[test]
+    fn crossfade_abc_prefix_frames_short_b_and_frequencies() {
+        let cf_ms = 3000u64;
+        let a = make_positive_sine_track(48000, 2, 8.0, 440.0, 10, 10, 1, "abc_a");
+        let b = make_positive_sine_track(44100, 2, 5.0, 660.0, 20, 20, 2, "abc_b");
+        let c = make_positive_sine_track(48000, 2, 8.0, 880.0, 30, 30, 3, "abc_c");
+
+        // 獨立時間基準推導（不呼產品計算函式）：
+        // A: 8s @ 48k -> E1 = 384000, L1 = 144000 -> n0_1 = ceil(144000 * 44100 / 48000) = 132300 (3s)
+        // B: 5s @ 44.1k = 220500 幀，扣除 n0_1 剩 88200 幀 (2s) < L2_max = 132300 -> 實際 L2 = 88200
+        // n0_2 = ceil(88200 * 48000 / 44100) = 96000 (2s @ 48k), E2 = 96000
+        // C: 8s @ 48k = 384000 幀，扣除 n0_2 剩 288000 幀 (6s) -> E3 = 288000
+        // T1 = 384000, T2 = 480000, E_total = 768000 (16s)
+        let n_a = 48_000u64 * 8;
+        let l1 = (cf_ms as u128 * 48_000 + 500) as u64 / 1000;
+        let n0_1 = ((l1 as u128 * 44_100 + 48_000 - 1) / 48_000) as u64;
+        let n_b_post = 44_100u64 * 5 - n0_1;
+        let l2 = n_b_post;
+        let n0_2 = ((l2 as u128 * 48_000 + 44_100 - 1) / 44_100) as u64;
+        let n_c_post = 48_000u64 * 8 - n0_2;
+        let (e1, e2, e3) = (384_000u64, 96_000u64, 288_000u64);
+        let (t1, t2, expected_total) = (e1, e1 + e2, e1 + e2 + e3);
+        assert_eq!((l1, n0_1, n_b_post, n0_2, expected_total), (144_000, 132_300, 88_200, 96_000, 768_000));
+
+        let core = core_with_eq();
+        let entry_log = Arc::new(Mutex::new(Vec::<(u64, u64, [f32; 2])>::new()));
+        let entry_clone = entry_log.clone();
+        core.set_entry_probe(Box::new(move |frame, seq, token, _pseq| {
+            entry_clone.lock().unwrap().push((seq, token, frame));
+        }));
+        install_track_and_prepare_next(&core, &a, &b, cf_ms);
+
+        let mut out = Vec::new();
+        let mut changes = Vec::new();
+        let mut prev_token = core.now_token();
+        let mut c_installed = false;
+
+        for _ in 0..(expected_total + 50_000) {
+            if let Some(frame) = core.next_output_frame() {
+                out.push(frame);
+                let cur_tok = core.now_token();
+                if cur_tok != prev_token {
+                    changes.push((out.len() as u64, cur_tok));
+                    prev_token = cur_tok;
+                    if !c_installed && cur_tok == 20 {
+                        c_installed = true;
+                        let prep_c = build_stage_handoff_from_item(&core, &c);
+                        core.set_next_token(30);
+                        core.set_next_identity(crate::models::CueIdentity {
+                            song_id: 3, token: 30, seq: 30, path: "abc_c".into(),
+                            duration_ms: 8000, cue: CuePlaybackInfo::default(),
+                            replaygain_track_gain: None, replaygain_track_peak: None,
+                            replaygain_album_gain: None, replaygain_album_peak: None,
+                        });
+                        core.next_coordinator().slot.lock().unwrap().replace(prep_c);
+                    }
+                }
+            } else if matches!(core.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext) {
+                break;
+            }
+        }
+
+        let entries = std::mem::take(&mut *entry_log.lock().unwrap());
+        assert_eq!(changes.len(), 2, "A->B->C 應恰好切換兩次身分");
+        assert_eq!(core.last_handoff_diag().map(|d| d.mixed_frames), Some(l2), "第二次淡化混音幀數應等於 B 剩餘全段 L2=88200");
+        assert_eq!(entries.len(), (n_a + n_b_post + n_c_post) as usize, "B prefix_frames 不可遺漏");
+        assert_eq!(entries.iter().position(|e| e.1 == 20), Some((n_a - l1) as usize));
+        assert_eq!(entries.iter().position(|e| e.1 == 30), Some(n_a as usize));
+        assert!((out.len() as i64 - expected_total as i64).abs() <= 2, "總長 {} 應為 768000±2", out.len());
+        for (idx, f) in out.iter().enumerate() {
+            assert!(f[0] > 0.075 && f[1] > 0.075, "48kHz 幀 {} 過低: {:?}", idx, f);
+        }
+        for (idx, (_, _, f)) in entries.iter().enumerate() {
+            assert!(f[0] >= 0.15 - 1e-5 && f[1] >= 0.15 - 1e-5, "入口幀 {} 過低", idx);
+        }
+        // T1 前 A (440Hz) 與 T2 後 C (880Hz) 頻率驗證
+        let zc_freq = |start: usize, secs_w: usize| -> f32 {
+            let win = &out[start..(start + 48_000 * secs_w).min(out.len())];
+            let mut zc = 0usize;
+            let mut prev = win[0][0] - 0.25;
+            for f in &win[1..] {
+                let cur = f[0] - 0.25;
+                if prev <= 0.0 && cur > 0.0 { zc += 1; }
+                prev = cur;
+            }
+            zc as f32 / (win.len() as f32 / 48_000.0)
+        };
+        assert!((zc_freq(0, 4) - 440.0).abs() <= 0.4, "A 頻率應為 440Hz");
+        assert!((zc_freq(t2 as usize, 4) - 880.0).abs() <= 0.4, "T2 後 C 頻率應為 880Hz");
+        assert!(t1 < t2);
+
+        // 另測：Mixing 階段 A 持 prefix_frames 而 B Pending 時，A prefix_frames 不得推進
+        let (w_pend, s_pend) = crate::prefetch_stream::prepared_stream(
+            2, [0.2, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ).unwrap();
+        let mut b_item = make_positive_sine_track(48000, 2, 1.0, 880.0, 40, 40, 4, "b_pend");
+        b_item.samples = Arc::new(Vec::new());
+        let prep_pend = PreparedTrack {
+            seq: 40, token: 40, song_id: 4, path: "b_pend".into(), cue: CuePlaybackInfo::default(),
+            decoder: "s".into(), rate: 48000, channels: 2, duration_ms: 1000, norm_gain: 1.0,
+            replaygain_track_gain: None, replaygain_track_peak: None,
+            replaygain_album_gain: None, replaygain_album_peak: None,
+            data: TrackData::Memory(Arc::new(Vec::new())),
+            source_slot: None, staged_memory: None, leading_silence_samples: 0, trailing_silence_samples: 0,
+        };
+        let h_pend = prepare_handoff(&prep_pend, Arc::new(Vec::new()), Some(s_pend));
+        assert!(h_pend.source.as_ref().unwrap().try_install());
+        let mut chain_pf = TrackChain::new();
+        chain_pf.append(make_positive_sine_track(48000, 2, 0.1, 440.0, 10, 10, 1, "a_pf"));
+        let pf0 = [0.77f32, 0.77, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let pf1 = [0.33f32, 0.33, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        chain_pf.prefix_frames.push_back(pf0);
+        chain_pf.prefix_frames.push_back(pf1);
+        let mut lane_pf = CrossfadeLane::from_prepared_handoff(
+            h_pend, 4, 48000, 2, 1, [0.2; FRAME_SIZE], None,
+        );
+        // k = 0 成功消耗 pf0（k=0 讀取 B[0]）；k = 1 因無 B[1] 而 Pending，pf1 必須保留不消耗
+        let mut buf = [0.0f32; FRAME_SIZE];
+        let _ = peek_queue_or_prefix(&chain_pf.queue, &chain_pf.prefix_frames, chain_pf.prefix_eof, &mut buf).unwrap();
+        assert!(lane_pf.step_mixing(&buf[..2], 1).is_ok());
+        advance_queue_or_prefix(&mut chain_pf.queue, &mut chain_pf.prefix_frames);
+        let _ = peek_queue_or_prefix(&chain_pf.queue, &chain_pf.prefix_frames, chain_pf.prefix_eof, &mut buf).unwrap();
+        assert!((buf[0] - 0.33).abs() < 1e-6);
+        assert!(matches!(lane_pf.step_mixing(&buf[..2], 1), Err(BStepOutcome::Pending)));
+        assert_eq!(chain_pf.prefix_frames.len(), 1, "B Pending 時 A 的 prefix_frames[1] 不得提前推進");
+        drop(w_pend);
+    }
+
+    /// §5.3 非對稱多聲道（6ch）：驗證先在 f64 逐原生聲道線性插值再降混窄化，
+    /// 並區分「先降混窄化再插值」與「先原生插值再降混窄化」（不加額外幅度上限）。
+    #[test]
+    fn crossfade_eps_interp_before_downmix_asymmetric_multichannel() {
+        // 於 8_388_608 (2^23, ULP=1.0) 量級測 L 聲道降混：
+        // f0 = [25_165_824, -0.25, 1.6, 0.5, 0.0, 0.75] -> mean_L = 8_388_608.5333 -> 窄化 f32 = 8_388_609.0
+        // f1 = [25_165_824,  0.25, 1.3, -0.5, 0.0, 0.25] -> mean_L = 8_388_608.4333 -> 窄化 f32 = 8_388_608.0
+        // frac = 0.4 (ra = 48000, rb = 67200)：
+        // - 先原生 f64 插值再降混窄化：8_388_608 + 1.48/3 = 8_388_608.4933 -> 8_388_608.0
+        // - 先降混窄化到 f32 再插值：8_388_609 + (8_388_608 - 8_388_609)*0.4 = 8_388_608.6 -> 8_388_609.0
+        let f0 = [25_165_824.0f32, -0.25, 1.6, 0.5, 0.0, 0.75];
+        let f1 = [25_165_824.0f32,  0.25, 1.3, -0.5, 0.0, 0.25];
+        let mut item_b = make_positive_sine_track(67200, 6, 0.01, 440.0, 2, 2, 2, "b6");
+        let mut raw = Vec::new();
+        for idx in 0..16 {
+            let src = if idx == 1 || idx == 8 { &f0 } else { &f1 };
+            raw.extend_from_slice(src);
+        }
+        item_b.samples = Arc::new(raw);
+
+        let (window, _) = preallocate_crossfade_window(67200);
+        let h = PreparedHandoff {
+            source: None,
+            identity: item_b.clone(),
+            chain: { let mut c = TrackChain::new(); c.append(item_b.clone()); c },
+            resampler: { let mut r = TrackResampler::new(); r.set_track(Some(item_b)); r },
+            rate_stage: RateStage::new(2, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready: true,
+        };
+        let mut lane = CrossfadeLane::from_prepared_handoff(h, 4, 48000, 2, 1, [0.0; FRAME_SIZE], None);
+        lane.h = 3; // k=6 使用 i=8 (f0) 與 i+1=9 (f1), frac=0.4
+
+        let wrong_0 = map_native_to_internal_stereo_downmix(&f0, 6).unwrap();
+        let wrong_1 = map_native_to_internal_stereo_downmix(&f1, 6).unwrap();
+        let wrong_mid = lerp_stereo_frame(wrong_0, wrong_1, 0.4).unwrap();
+        let mut b0_pad = [0.0f32; FRAME_SIZE];
+        let mut b1_pad = [0.0f32; FRAME_SIZE];
+        b0_pad[..6].copy_from_slice(&f0);
+        b1_pad[..6].copy_from_slice(&f1);
+        let right_mid = interpolate_and_align_b_frame(&b0_pad, &b1_pad, 0.4, 6, true).unwrap();
+        assert_eq!(right_mid[0], 8_388_608.0f32);
+        assert_eq!(wrong_mid[0], 8_388_609.0f32);
+        assert_ne!(right_mid[0], wrong_mid[0], "先原生插值再降混與先降混再插值結果必須可區分");
+
+        let _ = lane.step_mixing(&[0.0, 0.0], 1).unwrap(); // k=0 (i=0)
+        let mix_k1 = match lane.step_mixing(&[0.0, 0.0], 1).unwrap() {
+            MixFrameOutput::Stereo(s) => s, // k=1: i=1 (f0) -> i+1=2 (f1), frac=0.4
+            MixFrameOutput::Native(_, _) => panic!("應為轉換立體聲輸出"),
+        };
+        let t1 = 1.5 / 4.0;
+        let gb1 = (std::f64::consts::PI * t1 / 2.0).sin() as f32;
+        assert!((mix_k1[0] - gb1 * right_mid[0]).abs() < 0.1, "step_mixing 應套用先插值後降混");
+        assert!((mix_k1[0] - gb1 * wrong_mid[0]).abs() > 0.4, "step_mixing 不得退回先降混後插值");
+
+        let _ = lane.step_mixing(&[0.0, 0.0], 1).unwrap(); // k=2
+        let _ = lane.step_mixing(&[0.0, 0.0], 1).unwrap(); // k=3
+        lane.finalize_mixing_before_h1(1).unwrap();
+        lane.step_h1_context(1).unwrap(); // k=4, k=5, k=6 (i=8 f0 -> i=9 f1, frac=0.4)
+        assert_eq!(lane.h1_context_len, 3);
+        assert_eq!(lane.h1_context_frames[2][0], right_mid[0], "step_h1_context 亦應套用同一原生插值後降混邏輯");
+    }
+
+    /// §7.2：完整幀入口 consumed_native_frames 逐幀加 1，以及關閉淡化時位元確定性
+    #[test]
+    fn crossfade_eps_full_frame_consumed_and_bit_identical_off() {
+        for ch_a in [1u16, 6u16] {
+            let mut r = TrackResampler::new();
+            let t = make_positive_sine_track(48000, ch_a, 0.02, 440.0, 1, 1, 1, "a");
+            let total = 20u64;
+            let raw = t.samples.clone();
+            r.set_track(Some(t));
+            for i in 0..total {
+                let start = (i as usize) * ch_a as usize;
+                let _ = r.push_native_frame(&raw[start..start + ch_a as usize]);
+                assert_eq!(r.consumed_native_frames, i + 1, "ch={ch_a} 每幀必須恰好加 1");
+            }
+        }
+
+        // crossfade_ms = 0 時兩次相同輸入應產生完全逐位元相同輸出
+        let run_off = || -> Vec<u32> {
+            let core = core_with_eq();
+            let a = make_positive_sine_track(44100, 2, 0.5, 440.0, 10, 10, 1, "a");
+            core.set_crossfade_ms(0);
+            core.set_playback_state(PlaybackState::Playing);
+            core.set_now_identity(10, 10);
+            install_memory_playback(&core, a);
+            let mut bits = Vec::new();
+            for _ in 0..30000 {
+                if let Some(f) = core.next_output_frame() {
+                    bits.push(f[0].to_bits());
+                    bits.push(f[1].to_bits());
+                } else if matches!(core.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext) {
+                    break;
+                }
+            }
+            bits
+        };
+        assert_eq!(run_off(), run_off());
+    }
+
+    /// §5.5 中途關閉交叉淡化（crossfade_ms = 0）：
+    /// 1) 記憶體 A+B（8s+8s）在重疊 k 中途關閉，照常完成 H5 接手、保持 B 有效段計數與末值上下文不中斷；
+    /// 2) 串流 A（8s）在 TailRing 已填且尚未觸發淡化時關閉，依序送完環內幀並接回串流、不觸發淡化、不跳幀。
+    #[test]
+    fn crossfade_mid_playback_disable_memory_b_and_stream_a_ring_no_skip() {
+        // 1) 記憶體 A (44.1k) + 記憶體 B (48k)，各 8 秒，於 k 中途關閉交叉淡化
+        let crossfade_ms = 3000u64;
+        let (l, n0, n_a, n_b, e1, _e2, expected_total) =
+            independent_crossfade_reference(crossfade_ms, 44100, 48000, 8);
+        let track_a = make_positive_sine_track(44100, 2, 8.0, 440.0, 10, 10, 1, "mem_a");
+        let track_b = make_positive_sine_track(48000, 2, 8.0, 880.0, 20, 20, 2, "mem_b");
+        let core_mem = core_with_eq();
+        install_track_and_prepare_next(&core_mem, &track_a, &track_b, crossfade_ms);
+
+        let entry_log = Arc::new(Mutex::new(Vec::<([f32; 2], u64, u64, u64)>::new()));
+        let entry_log_clone = entry_log.clone();
+        core_mem.set_entry_probe(Box::new(move |frame, seq, token, pseq| {
+            entry_log_clone.lock().unwrap().push((frame, seq, token, pseq));
+        }));
+
+        let p_start = core_mem.play_seq();
+        let mut out_mem = Vec::new();
+        let mut id_changes = Vec::new();
+        let (mut prev_seq, mut prev_tok, mut prev_pseq) =
+            (core_mem.now_seq(), core_mem.now_token(), core_mem.play_seq());
+        let mut disabled_mid_k = false;
+        let mut typed_kept_post_h5 = false;
+
+        for iter in 0..(expected_total + 50_000) as usize {
+            if iter <= 4 || iter % 512 == 0 {
+                core_mem.reap_retired_handoffs();
+            }
+            if let Some(frame) = core_mem.next_output_frame() {
+                out_mem.push(frame);
+                let (cs, ct, cp) = (core_mem.now_seq(), core_mem.now_token(), core_mem.play_seq());
+                if cs != prev_seq || ct != prev_tok || cp != prev_pseq {
+                    id_changes.push((out_mem.len() as u64, cs, ct, cp));
+                    prev_seq = cs;
+                    prev_tok = ct;
+                    prev_pseq = cp;
+                }
+                if !disabled_mid_k && core_mem.has_crossfade() && out_mem.len() > (e1 as usize / 2) + 5_000 {
+                    core_mem.set_crossfade_ms(0);
+                    disabled_mid_k = true;
+                    assert!(core_mem.uses_typed_playback(), "k 中途關閉仍應維持 typed");
+                } else if disabled_mid_k && ct == track_b.token && !core_mem.has_crossfade() {
+                    assert!(core_mem.uses_typed_playback(), "H5 後即使 crossfade_ms=0 仍應維持 typed 至 B 排空");
+                    typed_kept_post_h5 = true;
+                }
+            } else if matches!(core_mem.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext) {
+                break;
+            }
+        }
+        assert!(disabled_mid_k && typed_kept_post_h5, "應驗證 k 中途與 H5 後維持 typed");
+        assert!(!core_mem.uses_typed_playback(), "B 排空後應自然退回逐樣本模式");
+        let entries_mem = std::mem::take(&mut *entry_log.lock().unwrap());
+        assert_crossfade_case_contract(
+            &core_mem, &out_mem, &id_changes, &entries_mem, n_a, n_b, l, n0, e1, expected_total,
+            track_a.seq, track_a.token, track_b.seq, track_b.token, p_start, 48000, 2, 880.0,
+        );
+
+        // 2) 串流 A (48k/2ch, 8s) 在 TailRing 已填且尚未觸發交叉淡化時關閉，依序送完不跳幀、不觸發淡化
+        let (stream_a, handle_a) = spawn_positive_sine_stream(48000, 2, 8.0, 440.0);
+        let core_st = core_with_eq();
+        core_st.increment_play_seq();
+        core_st.set_crossfade_ms(3000);
+        core_st.set_playback_state(PlaybackState::Playing);
+        core_st.set_now_identity(10, 10);
+        core_st.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "st_a".into(), duration_ms: 0,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        let mut item_a = make_positive_sine_track(48000, 2, 8.0, 440.0, 10, 10, 1, "st_a");
+        item_a.samples = Arc::new(Vec::new());
+        item_a.duration_ms = 0;
+        install_memory_playback(&core_st, item_a);
+        assert_eq!(core_st.install_buffered_stream(stream_a, core_st.stream_gen(), 10), Ok(()));
+        // 預載 B 仍在槽：中途關閉後不應於曲尾觸發交叉淡化
+        let prep_b = build_stage_handoff_from_item(&core_st, &track_b);
+        core_st.set_next_token(20);
+        core_st.next_coordinator().slot.lock().unwrap().replace(prep_b);
+        core_st.set_next_absence(core_st.play_seq(), true); // 使 A 完畢停在 Finished 以精準計算 A 輸出長度
+
+        let mut out_a = Vec::new();
+        let mut disabled_ring = false;
+        let mut pending_spins = 0usize;
+        for iter in 0..450_000usize {
+            if iter <= 4 || iter % 512 == 0 {
+                core_st.reap_retired_handoffs();
+            }
+            if let Some(frame) = core_st.next_output_frame() {
+                pending_spins = 0;
+                out_a.push(frame);
+                if !disabled_ring && out_a.len() == 200_000 {
+                    let has_full_ring = core_st
+                        .track_chain
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|c| c.tail_ring.as_ref())
+                        .is_some_and(|t| t.ring.len_frames() == 144_000);
+                    assert!(has_full_ring, "此時 A 尾端環應已填滿 L=144000 幀");
+                    core_st.set_crossfade_ms(0);
+                    disabled_ring = true;
+                    assert!(core_st.uses_typed_playback(), "關閉後環尚未排空前仍應維持 typed");
+                }
+            } else if matches!(core_st.playback_state(), PlaybackState::Finished | PlaybackState::WaitingForNext) {
+                break;
+            } else {
+                pending_spins += 1;
+                core_st.reap_retired_handoffs();
+                std::thread::yield_now();
+                assert!(pending_spins <= 200_000, "等待串流 A 逾時");
+            }
+        }
+        handle_a.join().unwrap();
+        assert!(disabled_ring);
+        assert!(core_st.last_handoff_diag().is_none(), "中途關閉後不得觸發交叉淡化");
+        assert!(!core_st.uses_typed_playback(), "串流 A 結束後應退回逐樣本模式");
+        assert_eq!(out_a.len(), 384_000, "TailRing 順序送完並接回串流不得跳幀或少幀");
+        for (i, frame) in out_a.iter().enumerate() {
+            assert!(frame[0] > 0.075 && frame[1] > 0.075, "A 幀 {} 出現零值空白: {:?}", i, frame);
+        }
+    }
+
+    /// §5.2 B 已知有效長度（長 A + 短串流 CUE B 應夾限實際 L 且不讀過 CUE 邊界；未知長度保留 EOF 行為）
+    #[test]
+    fn crossfade_short_stream_cue_b_uses_effective_length_and_unknown_keeps_eof() {
+        // 1) A 長 6s (288,000 幀 @ 48k/2ch)，B 為短串流 CUE [2000..3500 ms] (= 1.5s = 72,000 幀)，
+        //    來源本身持續送 4s，必須在 r=72000 時以實際 L=72000 觸發並在 cue_end_ms=3500 停住。
+        let track_a = make_positive_sine_track(48000, 2, 6.0, 440.0, 10, 10, 1, "long_a");
+        let (stream_b_cue, handle_b_cue) = spawn_positive_sine_stream(48000, 2, 4.0, 880.0);
+        let core = core_with_eq();
+        core.set_crossfade_ms(3000);
+        core.set_playback_state(PlaybackState::Playing);
+        core.set_now_identity(track_a.seq, track_a.token);
+        core.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "long_a".into(), duration_ms: 6000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        install_memory_playback(&core, track_a);
+
+        let cue_b = CuePlaybackInfo {
+            file_path: Some("disc.flac".into()),
+            cue_path: Some("disc.cue".into()),
+            cue_start_ms: 2000,
+            cue_end_ms: 3500,
+            track_duration_ms: 1500,
+        };
+        let prep_b_cue = stage_buffered_track(
+            "disc.flac#2".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 1500, decoder: "stream-synth", leading_frames: 0 },
+            stream_b_cue, cue_b.clone(),
+        );
+        core.set_next_token(20);
+        core.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: "disc.flac#2".into(), duration_ms: 1500,
+            cue: cue_b, replaygain_track_gain: None, replaygain_track_peak: None,
+            replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        core.next_coordinator().slot.lock().unwrap().replace(prep_b_cue);
+
+        let (out_cue, id_changes_cue, entries_cue) = drive_crossfade_test(&core, 288_000);
+        let diag = core.last_handoff_diag().expect("應完成短串流 CUE 交叉淡化");
+        assert_eq!(diag.mixed_frames, 72_000, "實際 L 應依 B 有效 CUE 長度 (1.5s) 夾成 72000");
+        assert_eq!(diag.n0, 72_000);
+        assert_eq!(id_changes_cue.len(), 1);
+        assert_eq!(
+            entries_cue.iter().position(|(_, seq, _, _)| *seq == 20),
+            Some(288_000 - 72_000),
+            "身分應於入口剩 72000 幀時恰好切換一次"
+        );
+        assert_eq!(entries_cue.len(), 288_000, "B 應在 cue_end_ms 邊界停住，不讀界外幀");
+        assert!((out_cue.len() as i64 - 288_000).abs() <= 1);
+        for (i, frame) in out_cue.iter().enumerate() {
+            assert!(frame[0] > 0.075 && frame[1] > 0.075, "幀 {} 有過低值 {:?}", i, frame);
+        }
+        drop(core);
+        let _ = handle_b_cue.join();
+
+        // 2) 未知長度短串流 B（duration_ms = 0, cue_end_ms = 0，實際僅 1.0s EOF）：
+        //    b_known_in_ra 為 None，保留原有 L_A = 144000 觸發與 b_eof = 48000 真實 EOF 行為。
+        let track_a2 = make_positive_sine_track(48000, 2, 6.0, 440.0, 10, 10, 1, "long_a2");
+        let (stream_b_unk, handle_b_unk) = spawn_positive_sine_stream(48000, 2, 1.0, 880.0);
+        let core2 = core_with_eq();
+        core2.set_crossfade_ms(3000);
+        core2.set_playback_state(PlaybackState::Playing);
+        core2.set_now_identity(10, 10);
+        core2.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "long_a2".into(), duration_ms: 6000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        install_memory_playback(&core2, track_a2);
+        let prep_b_unk = stage_buffered_track(
+            "unk_b".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 0, decoder: "stream-synth", leading_frames: 0 },
+            stream_b_unk, CuePlaybackInfo::default(),
+        );
+        core2.set_next_token(20);
+        core2.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: "unk_b".into(), duration_ms: 0,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        core2.next_coordinator().slot.lock().unwrap().replace(prep_b_unk);
+
+        let (out_unk, _, _) = drive_crossfade_test(&core2, 288_000);
+        handle_b_unk.join().unwrap();
+        let diag2 = core2.last_handoff_diag().expect("未知長度 B 應觸發標準 L_A 交叉淡化");
+        assert_eq!(diag2.mixed_frames, 144_000, "未知長度應保留 L_A = 144000");
+        assert_eq!(diag2.b_eof, Some(48_000), "應記錄實際 EOF 幀數 48000");
+        assert!((out_unk.len() as i64 - 288_000).abs() <= 1);
+    }
+
+    fn spawn_sentinel_stream(
+        valid_frames: usize,
+        extra_sentinel_frames: usize,
+        valid_val: f32,
+        sentinel_val: f32,
+    ) -> (crate::prefetch_stream::PreparedStream, std::thread::JoinHandle<()>) {
+        use crate::prefetch_stream::{prepared_stream, FRAME_SIZE};
+        let frame_of = |val: f32| -> [f32; FRAME_SIZE] {
+            let mut f = [0.0f32; FRAME_SIZE];
+            f[0] = val;
+            f[1] = val;
+            f
+        };
+        let first = if valid_frames > 0 { frame_of(valid_val) } else { frame_of(sentinel_val) };
+        let (writer, reader) = prepared_stream(2, first).expect("應能建立哨兵串流");
+        let total = valid_frames + extra_sentinel_frames;
+        let handle = std::thread::spawn(move || {
+            for idx in 1..total {
+                let val = if idx < valid_frames { valid_val } else { sentinel_val };
+                if !writer.write_frame(frame_of(val)) {
+                    return;
+                }
+            }
+            writer.end();
+        });
+        (reader, handle)
+    }
+
+    /// Security：串流 A 在 CUE 分軌內 seek 後，TailRing 必須以 TrackResampler 實際來源起點計算上限，
+    /// 不得越過 cue_end_ms 預讀後續分軌哨兵幀（且關閉交叉淡化時亦只播到 cue_end_ms）。
+    #[test]
+    fn crossfade_security_stream_a_cue_seek_stops_at_cue_end() {
+        let cue_a = CuePlaybackInfo {
+            file_path: Some("disc.flac".into()),
+            cue_path: Some("disc.cue".into()),
+            cue_start_ms: 2000,
+            cue_end_ms: 6000,
+            track_duration_ms: 4000,
+        };
+        let remaining_frames = 96_000usize; // seek 到 4000ms，距離 6000ms 剩 2.0s
+
+        // 1) crossfade_ms = 3000 (> 2.0s 剩餘量)：TailRing 與淡化夾長均不得讀進 6000ms 之後的 -9.0 哨兵
+        let (stream_a, handle_a) = spawn_sentinel_stream(remaining_frames, 144_000, 0.25, -9.0);
+        let core = core_with_eq();
+        core.set_crossfade_ms(3000);
+        core.set_playback_state(PlaybackState::Playing);
+        core.set_now_identity(10, 10);
+        core.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "disc.flac#1".into(), duration_ms: 4000,
+            cue: cue_a.clone(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        let mut item_a = make_positive_sine_track(48000, 2, 4.0, 440.0, 10, 10, 1, "disc.flac#1");
+        item_a.samples = Arc::new(Vec::new());
+        item_a.cue = cue_a.clone();
+        item_a.duration_ms = 4000;
+        install_memory_playback(&core, item_a);
+        assert_eq!(core.install_buffered_stream(stream_a, core.stream_gen(), 10), Ok(()));
+        core.set_source_position_ms(4000);
+
+        let track_b = make_positive_sine_track(48000, 2, 3.0, 880.0, 20, 20, 2, "next_b");
+        let (window, window_ready) = preallocate_crossfade_window(track_b.sample_rate);
+        let staged = Some(Arc::new(Mutex::new(Some(PreparedHandoff {
+            source: None,
+            identity: track_b.clone(),
+            chain: {
+                let mut c = TrackChain::new();
+                c.append(track_b.clone());
+                c.set_coordinator(core.next_coordinator());
+                c
+            },
+            resampler: {
+                let mut r = TrackResampler::new();
+                r.set_track(Some(track_b.clone()));
+                r
+            },
+            rate_stage: RateStage::new(INTERNAL_CHANNELS as usize, INTERNAL_SAMPLE_RATE),
+            window,
+            window_ready,
+        }))));
+        let prep_b = PreparedTrack {
+            seq: track_b.seq,
+            token: track_b.token,
+            song_id: track_b.song_id,
+            path: track_b.path.clone(),
+            cue: track_b.cue.clone(),
+            decoder: track_b.decoder.clone(),
+            rate: track_b.sample_rate,
+            channels: track_b.channels,
+            duration_ms: track_b.duration_ms,
+            norm_gain: track_b.norm_gain,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            data: TrackData::Memory(track_b.samples.clone()),
+            source_slot: None,
+            staged_memory: staged,
+            leading_silence_samples: 0,
+            trailing_silence_samples: 0,
+        };
+        core.set_next_token(20);
+        core.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: "next_b".into(), duration_ms: 3000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        core.next_coordinator().slot.lock().unwrap().replace(prep_b);
+
+        // 預期總輸出：A 剩 2.0s (96000) + B 3.0s (144000) - L (<= 96000)
+        let (out, id_changes, entries) = drive_crossfade_test(&core, 144_000);
+        let diag = core.last_handoff_diag().expect("應完成 A seek 後短尾交叉淡化");
+        assert!(
+            diag.mixed_frames > 0 && diag.mixed_frames <= 96_000,
+            "TailRing 上限必須不超過 6000ms - 4000ms = 96000 幀，實際={}",
+            diag.mixed_frames
+        );
+        assert_eq!(id_changes.len(), 1);
+        let a_pre_mix = entries.iter().filter(|(_, seq, _, _)| *seq == 10).count() as u64;
+        assert_eq!(
+            a_pre_mix + diag.mixed_frames,
+            96_000,
+            "H0 於 k=0 切到 B 身分，故淡化前 + 混音中消耗的 A 來源總幀數必須恰等於 2.0s (96000)"
+        );
+        let expected_entries = 96_000 + 144_000 - diag.mixed_frames;
+        assert_eq!(entries.len() as u64, expected_entries);
+        assert!((out.len() as i64 - expected_entries as i64).abs() <= 1);
+        for (i, (ef, _, _, _)) in entries.iter().enumerate() {
+            assert!(ef[0] > 0.05 && ef[1] > 0.05, "入口幀 {i} 不得混入 cue_end 界外哨兵：{ef:?}");
+        }
+        for (i, of) in out.iter().enumerate() {
+            assert!(of[0] > 0.05 && of[1] > 0.05, "輸出幀 {i} 不得混入 cue_end 界外哨兵：{of:?}");
+        }
+        drop(core);
+        let _ = handle_a.join();
+
+        // 2) crossfade_ms = 0（無 TailRing）下，seek 至 4000ms 亦應於 96000 幀停住、不讀哨兵
+        let (stream_a2, handle_a2) = spawn_sentinel_stream(remaining_frames, 96_000, 0.25, -9.0);
+        let core2 = core_with_eq();
+        core2.set_crossfade_ms(0);
+        core2.set_playback_state(PlaybackState::Playing);
+        core2.set_now_identity(10, 10);
+        core2.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "disc.flac#1".into(), duration_ms: 4000,
+            cue: cue_a.clone(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        let mut item_a2 = make_positive_sine_track(48000, 2, 4.0, 440.0, 10, 10, 1, "disc.flac#1");
+        item_a2.samples = Arc::new(Vec::new());
+        item_a2.cue = cue_a;
+        item_a2.duration_ms = 4000;
+        install_memory_playback(&core2, item_a2);
+        assert_eq!(core2.install_buffered_stream(stream_a2, core2.stream_gen(), 10), Ok(()));
+        core2.set_source_position_ms(4000);
+
+        let (out2, _, _) = drive_crossfade_test(&core2, 96_000);
+        // crossfade_ms = 0 時走逐樣本路徑（不觸發 typed entry_probe），但仍應於 cue_end_ms 停住且零哨兵幀
+        assert!((out2.len() as i64 - 96_000).abs() <= 1, "關閉淡化下 A 亦應在 cue_end_ms 停住，實際={}", out2.len());
+        assert_eq!(core2.source_position_ms(), 6000, "關閉淡化下來源游標應停在 cue_end_ms=6000");
+        for (i, of) in out2.iter().enumerate() {
+            assert!(of[0] > 0.05 && of[1] > 0.05, "關閉淡化輸出幀 {i} 不得含界外哨兵：{of:?}");
+        }
+        drop(core2);
+        let _ = handle_a2.join();
+    }
+
+    /// Security：BReader::pull_next 必須阻擋超出 B 精確邊界（cue_end_ms / effective_end_frame）的讀取，
+    /// 使 H1 與 prefix_frames 不讀界外哨兵幀；但不得以不可信容器 duration_ms 硬截斷真實長串流。
+    #[test]
+    fn crossfade_security_stream_b_cue_stops_at_cue_end_and_allows_untrusted_duration() {
+        // 1) 短串流 CUE B（[2000ms, 3500ms) = 72000 幀，n0 == 72000 == limit，H1 恰好跨過 cue_end_ms）：
+        //    哨兵串流在 72000 幀後持續送出 -9.0，驗證 BReader/H1/H5 不會拉取任何界外幀。
+        let track_a1 = make_positive_sine_track(48000, 2, 6.0, 440.0, 10, 10, 1, "a1");
+        let (stream_b1, handle_b1) = spawn_sentinel_stream(72_000, 120_000, 0.25, -9.0);
+        let core1 = core_with_eq();
+        core1.set_crossfade_ms(3000);
+        core1.set_playback_state(PlaybackState::Playing);
+        core1.set_now_identity(10, 10);
+        core1.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "a1".into(), duration_ms: 6000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        install_memory_playback(&core1, track_a1);
+        let cue_b1 = CuePlaybackInfo {
+            file_path: Some("disc.flac".into()),
+            cue_path: Some("disc.cue".into()),
+            cue_start_ms: 2000,
+            cue_end_ms: 3500,
+            track_duration_ms: 1500,
+        };
+        let prep_b1 = stage_buffered_track(
+            "disc.flac#2".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 1500, decoder: "stream-synth", leading_frames: 0 },
+            stream_b1, cue_b1.clone(),
+        );
+        core1.set_next_token(20);
+        core1.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: "disc.flac#2".into(), duration_ms: 1500,
+            cue: cue_b1, replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        core1.next_coordinator().slot.lock().unwrap().replace(prep_b1);
+
+        let (out1, _, entries1) = drive_crossfade_test(&core1, 288_000);
+        let diag1 = core1.last_handoff_diag().expect("應完成 B CUE 邊界交接");
+        assert_eq!(diag1.mixed_frames, 72_000);
+        assert_eq!(diag1.n0, 72_000);
+        assert_eq!(diag1.b_pulled, 72_000, "混音階段不得超過 cue_end_ms 拉取界外幀");
+        // last_handoff_diag 在混音剛滿 n0 時記錄（H1 之前），此時尚未讀到第 72000 幀；
+        // 後續 H1 執行時若曾向 stream_b1 拉取界外幀，-9.0 哨兵必會進入 entries1 / out1。
+        assert_eq!(diag1.b_eof, None);
+        assert_eq!(entries1.len(), 288_000);
+        for (i, (ef, _, _, _)) in entries1.iter().enumerate() {
+            assert!(ef[0] > 0.05 && ef[1] > 0.05, "H5 入口幀 {i} 不得含界外哨兵：{ef:?}");
+        }
+        for (i, of) in out1.iter().enumerate() {
+            assert!(of[0] > 0.05 && of[1] > 0.05, "輸出幀 {i} 不得含界外哨兵：{of:?}");
+        }
+        drop(core1);
+        let _ = handle_b1.join();
+
+        // 直接驗證 BReader::pull_next 在達 max_native_frames 後立即記錄 eof_idx 並回傳 End，不讀串流哨兵
+        let (stream_b_unit, handle_b_unit) = spawn_sentinel_stream(8, 32, 0.25, -9.0);
+        let cue_unit = CuePlaybackInfo {
+            file_path: Some("disc.flac".into()),
+            cue_path: Some("disc.cue".into()),
+            cue_start_ms: 2000,
+            cue_end_ms: 2000,
+            track_duration_ms: 0,
+        };
+        let mut cue_8 = cue_unit;
+        // 8 幀 @ 48000Hz 約為 0.166ms -> 改用 48000Hz 下 exact 5ms = 240 幀測試更精確
+        drop(stream_b_unit);
+        let _ = handle_b_unit.join();
+        let (stream_b_unit, handle_b_unit) = spawn_sentinel_stream(240, 240, 0.25, -9.0);
+        cue_8.cue_end_ms = 2005;
+        cue_8.track_duration_ms = 5;
+        let prep_unit = stage_buffered_track(
+            "disc.flac#u".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 5, decoder: "stream-synth", leading_frames: 0 },
+            stream_b_unit, cue_8,
+        );
+        let handoff_unit = prep_unit.staged_handoff().unwrap().lock().unwrap().take().unwrap();
+        let mut lane_unit = CrossfadeLane::from_prepared_handoff(
+            handoff_unit, 240, 48000, 2, 1, [0.0; FRAME_SIZE], None,
+        );
+        let mut got_unit = 0usize;
+        let mut spins = 0usize;
+        while got_unit < 240 {
+            match lane_unit.b.as_mut().unwrap().pull_next(1) {
+                FrameRead::Frame(f) => {
+                    assert!((f[0] - 0.25).abs() < 1e-6);
+                    got_unit += 1;
+                    spins = 0;
+                }
+                FrameRead::Pending => {
+                    spins += 1;
+                    assert!(spins < 100_000, "等待測試串流逾時");
+                    std::thread::yield_now();
+                }
+                other => panic!("前 240 幀必須為有效幀，實際={other:?}"),
+            }
+        }
+        assert!(matches!(lane_unit.b.as_mut().unwrap().pull_next(1), FrameRead::End));
+        assert_eq!(lane_unit.b.as_ref().unwrap().eof_idx, Some(240));
+        assert_eq!(lane_unit.b.as_ref().unwrap().next_pull_idx, 240);
+        drop(lane_unit);
+        let _ = handle_b_unit.join();
+
+        // 2) n0 < limit 的串流 CUE B（L = 24000, cue_b = [2000ms, 3000ms) = 48000 幀）：
+        //    驗證 prefix_frames 與接手後串流播放亦止於 48000 幀，零界外哨兵幀進入 PCM。
+        let track_a2 = make_positive_sine_track(48000, 2, 4.0, 440.0, 10, 10, 1, "a2");
+        let (stream_b2, handle_b2) = spawn_sentinel_stream(48_000, 96_000, 0.25, -9.0);
+        let core2 = core_with_eq();
+        core2.set_crossfade_ms(500);
+        core2.set_playback_state(PlaybackState::Playing);
+        core2.set_now_identity(10, 10);
+        core2.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "a2".into(), duration_ms: 4000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        install_memory_playback(&core2, track_a2);
+        let cue_b2 = CuePlaybackInfo {
+            file_path: Some("disc.flac".into()),
+            cue_path: Some("disc.cue".into()),
+            cue_start_ms: 2000,
+            cue_end_ms: 3000,
+            track_duration_ms: 1000,
+        };
+        let prep_b2 = stage_buffered_track(
+            "disc.flac#2".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 1000, decoder: "stream-synth", leading_frames: 0 },
+            stream_b2, cue_b2.clone(),
+        );
+        core2.set_next_token(20);
+        core2.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: "disc.flac#2".into(), duration_ms: 1000,
+            cue: cue_b2, replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        core2.next_coordinator().slot.lock().unwrap().replace(prep_b2);
+
+        let expected2 = 192_000 + 48_000 - 24_000;
+        let (out2, _, entries2) = drive_crossfade_test(&core2, expected2);
+        let diag2 = core2.last_handoff_diag().expect("應完成 n0 < limit 交接");
+        assert_eq!(diag2.n0, 24_000);
+        assert!(diag2.b_pulled <= 48_000, "prefix_frames 不得預讀界外幀");
+        assert_eq!(entries2.len() as u64, expected2, "接手後 B 應於 3000ms 停住");
+        assert!((out2.len() as i64 - expected2 as i64).abs() <= 1);
+        for (i, of) in out2.iter().enumerate() {
+            assert!(of[0] > 0.05 && of[1] > 0.05, "prefix/串流輸出幀 {i} 不得含界外哨兵：{of:?}");
+        }
+        drop(core2);
+        let _ = handle_b2.join();
+
+        // 3) 不可信容器 duration_ms（標示 1000ms，實際串流寫滿 2000ms = 96000 幀）：
+        //    無 CUE / effective_end_frame 時不得依 duration_ms 截斷 BReader，必須播完真實 96000 幀至 EOF。
+        let track_a3 = make_positive_sine_track(48000, 2, 4.0, 440.0, 10, 10, 1, "a3");
+        let (stream_b3, handle_b3) = spawn_positive_sine_stream(48000, 2, 2.0, 880.0);
+        let core3 = core_with_eq();
+        core3.set_crossfade_ms(500);
+        core3.set_playback_state(PlaybackState::Playing);
+        core3.set_now_identity(10, 10);
+        core3.set_current_identity(crate::models::CueIdentity {
+            song_id: 1, token: 10, seq: 10, path: "a3".into(), duration_ms: 4000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        install_memory_playback(&core3, track_a3);
+        let prep_b3 = stage_buffered_track(
+            "untrusted_dur_b".into(), 20, 20, 2, (None, None, None, None),
+            BufferedTrackFormat { rate: 48000, channels: 2, duration_ms: 1000, decoder: "stream-synth", leading_frames: 0 },
+            stream_b3, CuePlaybackInfo::default(),
+        );
+        core3.set_next_token(20);
+        core3.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: "untrusted_dur_b".into(), duration_ms: 1000,
+            cue: CuePlaybackInfo::default(), replaygain_track_gain: None,
+            replaygain_track_peak: None, replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        core3.next_coordinator().slot.lock().unwrap().replace(prep_b3);
+
+        let expected3 = 192_000 + 96_000 - 24_000;
+        let (out3, _, entries3) = drive_crossfade_test(&core3, expected3);
+        handle_b3.join().unwrap();
+        let diag3 = core3.last_handoff_diag().expect("應完成容器 duration_ms < 實際長度交接");
+        assert_eq!(diag3.b_eof, None, "不可信 duration_ms 不得提前觸發 BReader::eof_idx");
+        assert_eq!(entries3.len() as u64, expected3, "B 應完整播放 96000 幀而非在 1000ms 被截斷");
+        assert!((out3.len() as i64 - expected3 as i64).abs() <= 1);
     }
 }

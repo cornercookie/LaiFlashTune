@@ -4,7 +4,7 @@ use crate::models::{
 };
 use crate::playback_pipeline::{
     BLOCK_FRAMES, BLOCK_BYTES, CHANNEL_CAPACITY_BYTES, CHANNEL_CAPACITY_CHUNKS, DeviceConverter,
-    OutputProxy, PlaybackCore, PlaybackState, PreparedTrack, RecycleItem,
+    NativeSamples, OutputProxy, PlaybackCore, PlaybackState, PreparedTrack, RecycleItem,
     TrackChain, TrackResampler, TrackChainItem, INTERNAL_CHANNELS, INTERNAL_SAMPLE_RATE,
 };
 use crate::dsp::{DspSource, FxParams, FxChain, RateStage, BLOCK as DSP_BLOCK};
@@ -15,7 +15,7 @@ use crate::scanner::{playback_backend_for, meta_backend_for};
 use crate::tools::locate;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use rodio::Source;
-use crate::output_backend::playback::{self, FrameConverter, PlaybackOutput};
+use crate::output_backend::playback::{self, FrameConverter, PlaybackOutput, ProgramRead};
 use crate::output_backend::{OutputFormat, SampleType, TrackBoundary};
 use crate::output_control::{self, AudioOutputPref, Catalog, OutputError, OutputMode, OutputOutcome, OutputReply, OutputStatus};
 use crate::native_pcm::NativeFormat;
@@ -1409,6 +1409,10 @@ struct AudioEngine {
     last_manual_load: Option<ManualLoadResult>,
     /// 手動載入最高受理 token 水位（v0.17）：僅嚴格大於此水位的手動 Load token 才會被受理，預設 0
     manual_load_token_high_water: u64,
+    /// §5.8 WASAPI 獨佔交叉淡化跨曲沿用的有效裝置格式（僅存記憶體，不進設定檔）
+    carried_format: Option<OutputFormat>,
+    /// 最近已同步的核心交叉淡化交接計數
+    last_handoff_count: u64,
 }
 
 const RADIO_SAMPLE_RATE: u32 = 44_100;
@@ -1521,26 +1525,6 @@ impl NativePlayback {
                 break;
             }
         }
-    }
-}
-
-struct NativeSamples {
-    native: SymStream,
-    scale: f32,
-    stereo: bool,
-    second: Option<f32>,
-}
-
-impl Iterator for NativeSamples {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        if let Some(second) = self.second.take() {
-            return Some(second);
-        }
-        let [left, right] = self.native.next_native().ok().flatten()?;
-        self.second = self.stereo.then_some(right as f32 / self.scale);
-        Some(left as f32 / self.scale)
     }
 }
 
@@ -1732,6 +1716,8 @@ impl AudioEngine {
             cached_volume_db: Some(20.0 * initial_gain.log10()),
             last_manual_load: None,
             manual_load_token_high_water: 0,
+            carried_format: None,
+            last_handoff_count: 0,
         };
 
         // 初始化 EQ processor
@@ -1824,18 +1810,23 @@ impl AudioEngine {
             self.presentation_origin_ms
                 + self.output.as_ref().map_or(0, PlaybackOutput::position_ms).saturating_sub(self.presentation_base_ms)
         } else {
-            let seek_origin = self.core.seek_origin_ms() as i64;
-            let played_samples = self.core.played_out_frames() as i64;
-            // played_out_frames 以樣本數累計（每次 next() 回傳一個 f32 樣本），
-            // 立體聲兩個樣本為一個 frame，故除以 (取樣率 × 聲道數) 換算成毫秒
-            let played_ms = (played_samples * 1000 / (INTERNAL_SAMPLE_RATE as i64 * INTERNAL_CHANNELS as i64)).max(0);
             // 對外進度一律是曲內相對時間：來源絕對位置扣掉分軌起點，避免重複加起點。
             let cue_start_ms = self
                 .core
-                .current_track_meta()
+                .logical_track_meta()
                 .map(|track| track.cue.cue_start_ms.max(0))
                 .unwrap_or(0);
-            cue_relative_position_ms(seek_origin + played_ms, cue_start_ms)
+            let abs_ms = if self.core.has_crossfade() {
+                self.core.source_position_ms()
+            } else {
+                let seek_origin = self.core.seek_origin_ms() as i64;
+                let played_samples = self.core.played_out_frames() as i64;
+                // played_out_frames 以樣本數累計（每次 next() 回傳一個 f32 樣本），
+                // 立體聲兩個樣本為一個 frame，故除以 (取樣率 × 聲道數) 換算成毫秒
+                let played_ms = (played_samples * 1000 / (INTERNAL_SAMPLE_RATE as i64 * INTERNAL_CHANNELS as i64)).max(0);
+                seek_origin + played_ms
+            };
+            cue_relative_position_ms(abs_ms, cue_start_ms)
         }
     }
 
@@ -1865,7 +1856,7 @@ impl AudioEngine {
 
         // 單一當前軌快照：用於 duration、song_id 與 seek 細節（不改變 trim/time 語義）
         // 取自 TrackResampler 當前軌中繼（記憶體與長串流皆有效），不再依賴 TrackChain
-        let current_track = self.core.current_track_meta();
+        let current_track = self.core.logical_track_meta();
 
         s.duration_ms = if self.kind == "radio" {
             0
@@ -2025,7 +2016,7 @@ impl AudioEngine {
     fn get_current_duration(&self) -> i64 {
         // 軌資料建立時已把來源檔長度換算成曲內時長，長串流亦須從 resampler 中繼讀取。
         self.core
-            .current_track_meta()
+            .logical_track_meta()
             .map(|track| track.duration_ms.max(0))
             .or_else(|| {
                 self.core.track_chain.lock().ok().and_then(|guard| {
@@ -2304,7 +2295,7 @@ impl AudioEngine {
     }
 
     fn seek_load_request(&self, position_ms: i64, play: bool) -> Option<LocalLoadRequest> {
-        let (path, song_id, rg, original_end, cue) = match self.core.current_track_meta() {
+        let (path, song_id, rg, original_end, cue) = match self.core.logical_track_meta() {
             Some(track) => {
                 let original_end = track.effective_end_frame.map(|frame| OriginalTrackEnd {
                     frame, sample_rate: track.sample_rate, channels: track.channels,
@@ -2412,6 +2403,7 @@ impl AudioEngine {
         self.native = None;
         self.native_checked = false;
         self.native_format = None;
+        self.carried_format = None;
         self.presentation_origin_ms = 0;
         self.presentation_base_ms = 0;
         self.decode_failure = None;
@@ -2941,7 +2933,7 @@ impl AudioEngine {
     fn restart_from(&mut self, ms: i64, play: bool) {
         // 交接後 seek：current_path/current_decoder 可能已過期，優先從 TrackResampler 當前軌中繼讀取（長串流亦有效）。
         // 於拆除舊 TrackChain/resampler 前擷取一次快照（含 RG 標籤與 norm_gain，用於重開舊檔）。
-        let (path, decoder, song_id, rg_tags, cue) = match self.core.current_track_meta() {
+        let (path, decoder, song_id, rg_tags, cue) = match self.core.logical_track_meta() {
             Some(meta) => (
                 meta.path.clone(),
                 meta.decoder.clone(),
@@ -2965,6 +2957,7 @@ impl AudioEngine {
         let current_seq = self.core.now_seq();
         let current_token = self.core.now_token();
 
+        self.core.abort_handoff();
         self.core.track_chain.lock().unwrap().take();
         self.core.track_resampler.lock().unwrap().take();
         self.core.reset_played_out_frames();
@@ -3090,8 +3083,13 @@ impl AudioEngine {
                 if !native.processed.is_empty() { return; }
             }
         }
+        let had_pending_route = output.pending_route();
         match output.advance_route() {
             Ok(true) => {
+                if had_pending_route {
+                    self.carried_format = None;
+                    self.converter.reset();
+                }
                 self.output_control.routed |= self.output_control.pending.is_some();
                 self.core.set_output_boundary_mode(output.exclusive_requested());
             }
@@ -3163,7 +3161,7 @@ impl AudioEngine {
                 return;
             }
             self.decode_failure = None;
-            self.source_trimmed = self.core.current_track_meta().is_some_and(|track| {
+            self.source_trimmed = self.core.logical_track_meta().is_some_and(|track| {
                 track.leading_silence_samples > 0 || track.trailing_silence_samples > 0
             });
             self.presentation_origin_ms = 0;
@@ -3173,10 +3171,27 @@ impl AudioEngine {
             self.converter = FrameConverter::default();
             self.native_checked = false;
             self.native_format = None;
+            self.carried_format = None;
             if self.native.as_ref().is_some_and(|native| native.detached) {
                 self.core.set_output_dsp_rate(INTERNAL_SAMPLE_RATE);
             }
             self.native = None;
+        }
+        let hc = self.core.handoff_count();
+        if hc != self.last_handoff_count {
+            self.last_handoff_count = hc;
+            self.carried_format = if output.active_mode() == Some("wasapi_exclusive") {
+                output.format()
+            } else {
+                None
+            };
+            self.native = None;
+            self.native_format = None;
+            self.native_checked = true;
+            self.decode_failure = None;
+            self.source_trimmed = self.core.logical_track_meta().is_some_and(|track| {
+                track.leading_silence_samples > 0 || track.trailing_silence_samples > 0
+            });
         }
         let input_rate = if radio.is_some() { RADIO_SAMPLE_RATE } else { INTERNAL_SAMPLE_RATE };
         let requested_rate = self.core.track_resampler.lock().unwrap().as_ref()
@@ -3190,7 +3205,11 @@ impl AudioEngine {
             }
             self.native_checked = true;
         }
-        let format = self.native_format.map(|native| native.output)
+        let format = output
+            .exclusive_requested()
+            .then_some(self.carried_format)
+            .flatten()
+            .or_else(|| self.native_format.map(|native| native.output))
             .unwrap_or_else(|| OutputFormat::stereo(requested_rate, SampleType::Float, 32));
         if let Err(fault) = output.ensure(format) {
             self.error = playback::message(fault);
@@ -3211,6 +3230,7 @@ impl AudioEngine {
                 && output.active_mode() == Some("wasapi_exclusive")
                 && output.format().is_some_and(|format| native.format.supports(format))
                 && !self.source_trimmed
+                && self.core.crossfade_ms() == 0
         });
         if native_compatible {
             if let Some(native) = &mut self.native {
@@ -3342,29 +3362,39 @@ impl AudioEngine {
             self.core.set_seek_origin_ms(cursor.max(0) as u64);
             self.core.reset_played_out_frames();
             self.decode_failure = Some(native.stream.failure_signal());
-            self.core.set_stream_source(Some(Box::new(NativeSamples {
+            self.core.install_native_stream(NativeSamples {
                 native: native.stream,
                 scale: (1_u32 << (native.format.output.valid_bits - 1)) as f32,
                 stereo: native.format.output.channels == 2,
                 second: None,
-            })));
+                failed: false,
+            });
         }
         output.expect_audio(true);
         let mut radio = radio;
         if let Some(radio) = &mut radio {
             radio.align_fade(&self.core, rate);
         }
+        let use_typed = radio.is_none()
+            && (self.core.uses_typed_playback() || self.converter.has_pending_frames());
         for _ in 0..output.slots() {
             let core = &self.core;
-            let frame = self.converter.next(input_rate, rate, || {
-                if let Some(radio) = &mut radio {
-                    return Some([radio.source.next()?, radio.source.next()?]);
+            let frame = if use_typed {
+                match self.converter.try_next(input_rate, rate, || core.poll_output_frame()) {
+                    ProgramRead::Frame(frame) => Some(frame),
+                    ProgramRead::Pending | ProgramRead::Drained => None,
                 }
-                if core.playback_state() != PlaybackState::Playing {
-                    return None;
-                }
-                core.next_output_frame()
-            });
+            } else {
+                self.converter.next(input_rate, rate, || {
+                    if let Some(radio) = &mut radio {
+                        return Some([radio.source.next()?, radio.source.next()?]);
+                    }
+                    if core.playback_state() != PlaybackState::Playing {
+                        return None;
+                    }
+                    core.next_output_frame()
+                })
+            };
             let Some(frame) = frame else {
                 output.expect_audio(false);
                 if fade_pending && radio.is_some() {
@@ -4925,6 +4955,8 @@ mod tests {
             cached_volume_db: Some(0.0),
             last_manual_load: None,
             manual_load_token_high_water: 0,
+            carried_format: None,
+            last_handoff_count: 0,
         };
         // 觸發重算
         update_loudness_params(&engine, 1.0);
@@ -4985,6 +5017,8 @@ mod tests {
             cached_volume_db: Some(-30.0),
             last_manual_load: None,
             manual_load_token_high_water: 0,
+            carried_format: None,
+            last_handoff_count: 0,
         };
         // 關閉響度補償
         eq_shared.update(|p| p.loudness_enabled = false);
@@ -5903,6 +5937,8 @@ mod tests {
             cached_volume_db: Some(0.0),
             last_manual_load: None,
             manual_load_token_high_water: 0,
+            carried_format: None,
+            last_handoff_count: 0,
         }
     }
 
@@ -6298,6 +6334,225 @@ mod tests {
                 outcome: ManualLoadOutcome::Loaded
             }),
             "受理後既有手動回執應保留為終態"
+        );
+    }
+
+    #[test]
+    fn crossfade_logical_track_meta_tracks_b_for_duration_position_and_seek() {
+        use crate::output_backend::playback::ProgramRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = write_long_test_wav(&dir, "track_a.wav", 48_000, 2);
+        let path_b = write_long_test_wav(&dir, "track_b.wav", 48_000, 4);
+        let str_a = path_a.to_str().unwrap().to_string();
+        let str_b = path_b.to_str().unwrap().to_string();
+
+        let mut engine = play_seq_test_engine();
+        engine.core.set_crossfade_ms(500);
+        engine.crossfade_ms = 500;
+        engine
+            .load_at(&str_a, 1, 0, true, (None, None, None, None), CuePlaybackInfo::default(), 10, 10)
+            .unwrap();
+
+        let gen = engine.core.next_coordinator().set_next_with_cue(
+            str_b.clone(),
+            CuePlaybackInfo::default(),
+            2,
+            20,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        engine.next_coord_gen = gen;
+        engine.core.set_next_token(20);
+        engine.core.set_next_identity(crate::models::CueIdentity {
+            song_id: 2,
+            token: 20,
+            seq: 20,
+            path: str_b.clone(),
+            duration_ms: 4_000,
+            cue: CuePlaybackInfo::default(),
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+        });
+        let mut staged = false;
+        for _ in 0..200 {
+            if let Some(res) = engine.core.next_coordinator().poll_completion_filtered(
+                engine.next_coord_gen,
+                Some(&engine.core.fade_gate),
+            ) {
+                assert!(res.is_ok(), "預載 B 應成功: {:?}", res.err());
+                staged = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(staged && engine.core.next_coordinator().has_next(), "B 應已進入待播槽");
+
+        // 推進直到進入交叉淡化重疊（has_crossfade() == true、尚未 H5）
+        let mut entered_overlap = false;
+        for _ in 0..200_000 {
+            match engine.core.poll_output_frame() {
+                ProgramRead::Frame(_) => {
+                    if engine.core.has_crossfade() {
+                        entered_overlap = true;
+                        break;
+                    }
+                }
+                ProgramRead::Pending | ProgramRead::Drained => break,
+            }
+        }
+        assert!(entered_overlap, "應進入交叉淡化重疊期");
+        assert_eq!(engine.core.handoff_count(), 1, "k=0 應遞增 handoff_count 一次");
+
+        // 重疊期間實體 resampler 仍為 A，但邏輯中繼已為 B
+        assert_eq!(engine.core.current_track_meta().map(|t| t.song_id), Some(1));
+        assert_eq!(engine.core.logical_track_meta().map(|t| t.song_id), Some(2));
+        assert_eq!(engine.get_current_duration(), 4_000);
+        let seek_req = engine.seek_load_request(250, true).expect("seek 應取得邏輯軌");
+        assert_eq!(seek_req.song_id, 2);
+        assert!(seek_req.path.ends_with("track_b.wav"), "seek 路徑應為 B: {}", seek_req.path);
+        let mut snap = crate::models::EngineSnapshot::default();
+        engine.fill_snapshot(&mut snap);
+        assert_eq!(snap.song_id, 2);
+        assert_eq!(snap.duration_ms, 4_000);
+
+        // 繼續推進至 H5 接手完成
+        let mut exited_overlap = false;
+        for _ in 0..200_000 {
+            match engine.core.poll_output_frame() {
+                ProgramRead::Frame(_) => {
+                    if !engine.core.has_crossfade() {
+                        exited_overlap = true;
+                        break;
+                    }
+                }
+                ProgramRead::Pending | ProgramRead::Drained => break,
+            }
+        }
+        assert!(exited_overlap, "應完成 H5 接手");
+        assert_eq!(engine.core.handoff_count(), 2, "H5 應再遞增 handoff_count 一次");
+        assert_eq!(engine.core.current_track_meta().map(|t| t.song_id), Some(2));
+    }
+
+    #[test]
+    fn crossfade_carried_format_and_native_return_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = write_long_test_wav(&dir, "native_ret.wav", 48_000, 1);
+        let mut engine = play_seq_test_engine();
+        engine.carried_format = Some(OutputFormat::stereo(44_100, SampleType::Int, 16));
+        engine.reset_output_source();
+        assert_eq!(engine.carried_format, None, "reset_output_source 應清除 carried_format");
+
+        // install_native_stream 交回 StreamInput::Native，於 crossfade_ms > 0 走 Typed 路徑
+        let flac = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/formats/sample_44100_stereo.flac");
+        let mut f = std::fs::File::open(&flac).unwrap();
+        let stream = SymStream::open_native(&mut f, &flac, 0).unwrap();
+        engine.core.install_native_stream(NativeSamples {
+            native: stream,
+            scale: 32768.0,
+            stereo: true,
+            second: None,
+            failed: false,
+        });
+        assert!(engine.core.is_native_stream_installed());
+
+        // restart_from 必須先呼叫 abort_handoff() 遞增 state_gen
+        let wav_str = wav.to_str().unwrap().to_string();
+        engine
+            .load_at(&wav_str, 1, 0, true, (None, None, None, None), CuePlaybackInfo::default(), 1, 1)
+            .unwrap();
+        let gen_before = engine.core.state_gen();
+        engine.restart_from(100, false);
+        assert!(engine.core.state_gen() > gen_before, "restart_from 應透過 abort_handoff 遞增 state_gen");
+    }
+
+    /// §5.5 重疊期間 position_ms() 必須使用 B 起點 + b_passed（並扣掉 B cue_start_ms），
+    /// 不得依賴 played_out_frames（即使 DSP / 輸出累計與 b_passed 不同，仍追蹤 b_passed）。
+    #[test]
+    fn crossfade_position_uses_b_passed_during_lane_not_played_out_frames() {
+        use crate::output_backend::playback::ProgramRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = write_long_test_wav(&dir, "pos_a.wav", 48_000, 2);
+        let path_b = write_long_test_wav(&dir, "pos_b.wav", 48_000, 4);
+        let str_a = path_a.to_str().unwrap().to_string();
+        let str_b = path_b.to_str().unwrap().to_string();
+        let cue_b = CuePlaybackInfo {
+            file_path: Some(str_b.clone()),
+            cue_path: Some(dir.path().join("disc.cue").to_str().unwrap().to_string()),
+            cue_start_ms: 2_000,
+            cue_end_ms: 4_000,
+            track_duration_ms: 2_000,
+        };
+        let virtual_b = format!("{str_b}#2");
+
+        let mut engine = play_seq_test_engine();
+        engine.core.set_crossfade_ms(500);
+        engine.crossfade_ms = 500;
+        engine
+            .load_at(&str_a, 1, 0, true, (None, None, None, None), CuePlaybackInfo::default(), 10, 10)
+            .unwrap();
+
+        let gen = engine.core.next_coordinator().set_next_with_cue(
+            virtual_b.clone(), cue_b.clone(), 2, 20, None, None, None, None, false,
+        );
+        engine.next_coord_gen = gen;
+        engine.core.set_next_token(20);
+        engine.core.set_next_identity(crate::models::CueIdentity {
+            song_id: 2, token: 20, seq: 20, path: virtual_b, duration_ms: 2_000, cue: cue_b,
+            replaygain_track_gain: None, replaygain_track_peak: None,
+            replaygain_album_gain: None, replaygain_album_peak: None,
+        });
+        let mut staged = false;
+        for _ in 0..200 {
+            if let Some(res) = engine.core.next_coordinator().poll_completion_filtered(
+                engine.next_coord_gen,
+                Some(&engine.core.fade_gate),
+            ) {
+                assert!(res.is_ok());
+                staged = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(staged);
+
+        // 推進到進入重疊後再跑 9600 幀 (~200ms)
+        let mut entered = false;
+        let mut overlap_frames = 0usize;
+        for _ in 0..200_000 {
+            match engine.core.poll_output_frame() {
+                ProgramRead::Frame(_) => {
+                    if engine.core.has_crossfade() {
+                        entered = true;
+                        overlap_frames += 1;
+                        if overlap_frames >= 9_600 {
+                            break;
+                        }
+                    }
+                }
+                ProgramRead::Pending | ProgramRead::Drained => break,
+            }
+        }
+        assert!(entered && overlap_frames >= 9_600 && engine.core.has_crossfade());
+
+        let pos_before_skew = engine.position_ms();
+        let expected_from_source = cue_relative_position_ms(engine.core.source_position_ms(), 2_000);
+        assert_eq!(pos_before_skew, expected_from_source, "應直接依 core.source_position_ms() 回報曲內時間");
+        assert!(pos_before_skew >= 150 && pos_before_skew < 500, "應在 B 前 500ms 重疊區間內: {}", pos_before_skew);
+
+        // 刻意把 played_out_frames 增加 2000ms（模擬與 DSP/輸出延遲分離），position_ms() 必須不受影響
+        engine.core.add_played_out_frames(48_000 * 2 * 2);
+        let pos_after_skew = engine.position_ms();
+        assert_eq!(
+            pos_after_skew, pos_before_skew,
+            "重疊期間 position_ms() 必須讀 b_passed，不隨 played_out_frames 跳至 2000ms"
         );
     }
 }
