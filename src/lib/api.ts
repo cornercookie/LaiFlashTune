@@ -189,6 +189,12 @@ export const radioResolve = (url: string) => invokeCmd<string>('radio_resolve_cm
 export const radioRecordStart = (options: import('../types').RecordOptions) => invokeCmd('radio_record_start_cmd', { options });
 export const radioRecordStop = () => invokeCmd<import('../types').RecordStatus>('radio_record_stop_cmd');
 export const radioRecordStatus = () => invokeCmd<import('../types').RecordStatus>('radio_record_status_cmd');
+export const scheduleList = () => invokeCmd<import('../types').ScheduleTask[]>('schedule_list_cmd');
+export const scheduleSave = (task: import('../types').ScheduleTask) => invokeCmd<number>('schedule_save_cmd', { task });
+export const scheduleDelete = (id: number) => invokeCmd('schedule_delete_cmd', { id });
+export const systemSuspend = (hibernate: boolean) => invokeCmd('system_suspend_cmd', { hibernate });
+export const onScheduleFire = (cb: (f: import('../types').ScheduleFire) => void) =>
+  listen<import('../types').ScheduleFire>('schedule-fire', (event) => cb(event.payload));
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

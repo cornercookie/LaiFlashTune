@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookmarkPlus, Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
-import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec } from '../types';
+import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec, ScheduleFire } from '../types';
 import {
-  cueAddSplit, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
+  cueAddSplit, onScheduleFire, systemSuspend, shutdownNow, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
   listPlaylistItems, listPlaylists, listRecent, onScanProgress, playerLoad, playerPause, updatePlaylist, updatePlaylistOrder,
   playerPlay, playerPrepare, playerSetNext, playerClearNext, playerSeek, playerSetCrossfade, playerSetEq, playerSetMode, playerSetNormalize, playerSetPreamp, playerSetEqEnabled, playerSetFx, playerSetVolume, playerStatus,
   removeFromPlaylist, revealInExplorer, saveConfig, saveLyrics, scanFolders, searchSongs, setLyricsOffset, songPlayed, songsByField,
@@ -34,6 +34,8 @@ import {
 import { EqPanel, RadioView, SettingsView, TagView } from './Tools';
 import { BatchTagTools } from './BatchTagTools';
 import { BatchConvert } from './BatchConvert';
+import { ScheduleView } from './ScheduleView';
+import { rampSteps } from './scheduleText';
 import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
 import { FX_DEFAULT, parseAuto, pickAutoPreset, sceneFx, type AutoEq, type Fx, type Scene } from './fx';
@@ -41,7 +43,7 @@ import { sessionRestoreActions } from './openWithRestore';
 import { emptySession, parseSession, type Session } from './session';
 import { decideNext, nextRequestAction, type DecideNextInput } from './nextTrack';
 
-type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'bookmarks' | 'stats' | 'radio' | 'tags' | 'convert' | 'settings';
+type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'bookmarks' | 'stats' | 'radio' | 'tags' | 'convert' | 'schedule' | 'settings';
 
 type OpenTab = { key: string; kind: 'all' | 'recent' | 'queue' | 'playlist'; playlistId?: number; name: string };
 
@@ -1548,6 +1550,80 @@ export default function Shell() {
     pushVolume(v, mute);
   };
 
+  // P3-4：排程任務的動作。後端時間到就發 schedule-fire，這裡用目前的播放函式執行。
+  const [shutdownIn, setShutdownIn] = useState<number | null>(null);
+  const rampRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rampVolume = (to: number, seconds: number, from?: number) => {
+    if (rampRef.current) { clearInterval(rampRef.current); rampRef.current = null; }
+    if (from !== undefined) setSliderVolume(from);
+    if (seconds <= 0) { setSliderVolume(to); return; }
+    const steps = rampSteps(from ?? volRef.current, to, seconds);
+    let i = 0;
+    rampRef.current = setInterval(() => {
+      setSliderVolume(steps[i]);
+      i += 1;
+      if (i >= steps.length && rampRef.current) { clearInterval(rampRef.current); rampRef.current = null; }
+    }, 250);
+  };
+  const scheduleRef = useRef<(f: ScheduleFire) => Promise<void>>(async () => {});
+  scheduleRef.current = async (f: ScheduleFire) => {
+    const a = f.action;
+    const note = (text: string) => setScan(`排程「${f.name}」：${text}`);
+    switch (a.kind) {
+      case 'next': await step(1); note('下一首'); return;
+      case 'pause': await playerPause(); await flushNowRef.current().catch(() => {}); note('已暫停'); return;
+      case 'resume': await playerPlay(); note('繼續播放'); return;
+      case 'playPlaylist': {
+        const pl = playlists.find((p) => p.id === a.playlistId);
+        let list: Song[] = [];
+        if (pl?.is_smart) list = await smartPlaylistSongs(a.playlistId, 5000, 0);
+        else list = (await listPlaylistItems(a.playlistId)).flatMap((i) => (i.song ? [{ ...i.song, item_id: i.id }] : []));
+        if (!list.length) { setEngineError(`排程「${f.name}」：歌單是空的或找不到`); return; }
+        const first = a.shuffle ? list[Math.floor(Math.random() * list.length)] : list[0];
+        if (a.alarm) rampVolume(a.volume ?? 0.6, a.rampSeconds ?? 60, 0.1);
+        await playSong(first, list);
+        note(`播放「${pl?.name ?? '歌單'}」`);
+        return;
+      }
+      case 'playSong': {
+        const song = await getSong(a.songId);
+        if (!song) { setEngineError(`排程「${f.name}」：找不到這首歌`); return; }
+        if (a.alarm) rampVolume(a.volume ?? 0.6, a.rampSeconds ?? 60, 0.1);
+        await playSong(song, [song]);
+        note(`播放「${song.title || song.path}」`);
+        return;
+      }
+      case 'volume': rampVolume(a.volume, a.fadeSeconds ?? 0); note(`音量調到 ${Math.round(a.volume * 100)}%`); return;
+      case 'recordStart': await radioRecordStart(a.options); note('開始錄音'); return;
+      case 'recordStop': await radioRecordStop(); note('停止錄音'); return;
+      case 'sleep':
+      case 'hibernate':
+        await flushNowRef.current().catch(() => {});
+        await systemSuspend(a.kind === 'hibernate');
+        return;
+      case 'shutdown': setShutdownIn(60); note('60 秒後關機，可以取消'); return;
+      case 'quit': {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().close(); // 走一般的關閉流程（先寫入工作階段）
+        return;
+      }
+    }
+  };
+  useEffect(() => {
+    const p = onScheduleFire((f) => { scheduleRef.current(f).catch((e) => setEngineError(`排程「${f.name}」失敗：${e instanceof Error ? e.message : String(e)}`)); });
+    return () => { p.then((off) => off()).catch(() => {}); };
+  }, []);
+  useEffect(() => {
+    if (shutdownIn === null) return;
+    if (shutdownIn <= 0) {
+      setShutdownIn(null);
+      void flushNowRef.current().catch(() => {}).then(() => shutdownNow()).catch((e) => setEngineError(String(e)));
+      return;
+    }
+    const t = setTimeout(() => setShutdownIn((c) => (c === null ? null : c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [shutdownIn]);
+
   const toggleMute = () => {
     if (!muted && volume > 0) {
       setMuted(true);
@@ -1574,7 +1650,7 @@ export default function Shell() {
     return idx;
   })();
 
-  const tool = view === 'radio' || view === 'tags' || view === 'convert' || view === 'settings' || view === 'bookmarks' || view === 'stats';
+  const tool = view === 'radio' || view === 'tags' || view === 'convert' || view === 'schedule' || view === 'settings' || view === 'bookmarks' || view === 'stats';
   const facetField = view === 'artists' ? 'artist' : view === 'albums' ? 'album' : view === 'genres' ? 'genre' : view === 'folders' ? 'folder' : null;
 
   useEffect(() => {
@@ -1783,9 +1859,9 @@ export default function Shell() {
             }
           }}>匯入 m3u</button>
           <div className="mt-4 mb-1 px-3 text-[11px] tracking-widest text-[#8a847a]">工具</div>
-          {(['radio', 'tags', 'convert', 'settings'] as View[]).map((id) => (
+          {(['radio', 'tags', 'convert', 'schedule', 'settings'] as View[]).map((id) => (
             <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => { if (id === 'convert') { const picked = new Set(selected); setConvertTargets(ordered.filter((row) => picked.has(rowKey(row)) && row.id > 0)); } setView(id); }}>
-              {id === 'radio' ? '電台' : id === 'tags' ? '標籤' : id === 'convert' ? '轉檔' : '資料夾設定'}
+              {id === 'radio' ? '電台' : id === 'tags' ? '標籤' : id === 'convert' ? '轉檔' : id === 'schedule' ? '鬧鐘與排程' : '資料夾設定'}
             </button>
           ))}
           <button className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${eqOpen ? 'text-[#e23b2f]' : 'text-[#8a847a]'}`} aria-pressed={eqOpen} onClick={() => setEqOpen((v) => !v)}>等化器{eqEnabled ? '' : '（關）'}</button>
@@ -1954,6 +2030,7 @@ export default function Shell() {
               }}
             />
           )}
+          {view === 'schedule' && <ScheduleView />}
           {view === 'stats' && <StatsView onError={(text) => setEngineError(text)} />}
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} onCoverChanged={(id) => { coverPending.current.delete(id); setCovers((cur) => { const next = { ...cur }; delete next[id]; return next; }); }} />}
@@ -2032,6 +2109,12 @@ export default function Shell() {
         </aside>
         )}
       </div>
+      {shutdownIn !== null && (
+        <div className="shrink-0 border-t border-[#e23b2f] px-4 py-2 flex items-center gap-3 text-sm" role="alert">
+          <span>排程：{shutdownIn} 秒後關機。</span>
+          <button type="button" className="round w-auto px-4" onClick={() => { setShutdownIn(null); setScan('已取消關機'); }}>取消關機</button>
+        </div>
+      )}
       <footer className="shrink-0 border-t border-[#2a2723] px-4 py-2">
         <div className="flex items-center gap-3 min-w-0">
           {activeId && activeId > 0 && !radioTitle && covers[activeId] ? <img src={covers[activeId] ?? undefined} alt="" className="w-9 h-9 object-cover shrink-0" /> : null}

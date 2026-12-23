@@ -590,6 +590,32 @@ pub fn radio_record_status_cmd() -> Result<crate::radiorec::RecordStatus, String
     Ok(crate::radiorec::status())
 }
 
+/// 排程任務清單（P3-4），含下一次觸發時間。
+#[tauri::command]
+pub fn schedule_list_cmd(state: State<'_, DbState>) -> Result<Vec<crate::schedule::Task>, String> {
+    let conn = db_lock(&state);
+    crate::schedule::list(&conn)
+}
+
+/// 新增或修改排程任務（P3-4）。id 為 0 是新增。從現在開始算，不補之前錯過的。
+#[tauri::command]
+pub fn schedule_save_cmd(state: State<'_, DbState>, task: crate::schedule::Task) -> Result<i64, String> {
+    let conn = db_lock(&state);
+    crate::schedule::save(&conn, &task)
+}
+
+#[tauri::command]
+pub fn schedule_delete_cmd(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = db_lock(&state);
+    crate::schedule::delete(&conn, id)
+}
+
+/// 讓電腦睡眠（hibernate=false）或休眠（P3-4 排程動作）。前端先寫入工作階段再呼叫。
+#[tauri::command]
+pub fn system_suspend_cmd(hibernate: bool) -> Result<(), String> {
+    crate::schedule::suspend(hibernate)
+}
+
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
 #[tauri::command]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {

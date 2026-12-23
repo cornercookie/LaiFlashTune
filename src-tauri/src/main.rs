@@ -30,6 +30,7 @@ mod cueedit;
 mod rgcalc;
 mod convert;
 mod radiorec;
+mod schedule;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -129,6 +130,8 @@ fn main() {
             transport::install(app.handle());
             #[cfg(windows)]
             hotkeys::start(app.handle().clone());
+            #[cfg(windows)]
+            schedule::start(app.handle().clone(), db::db_path());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -236,6 +239,10 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::system_suspend_cmd,
+                    commands::schedule_delete_cmd,
+                    commands::schedule_save_cmd,
+                    commands::schedule_list_cmd,
                     commands::radio_record_status_cmd,
                     commands::radio_record_stop_cmd,
                     commands::radio_record_start_cmd,

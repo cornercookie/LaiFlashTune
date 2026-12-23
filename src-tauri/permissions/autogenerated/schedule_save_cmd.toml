@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-schedule-save-cmd"
+description = "Enables the schedule_save_cmd command without any pre-configured scope."
+commands.allow = ["schedule_save_cmd"]
+
+[[permission]]
+identifier = "deny-schedule-save-cmd"
+description = "Denies the schedule_save_cmd command without any pre-configured scope."
+commands.deny = ["schedule_save_cmd"]

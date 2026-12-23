@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-schedule-delete-cmd"
+description = "Enables the schedule_delete_cmd command without any pre-configured scope."
+commands.allow = ["schedule_delete_cmd"]
+
+[[permission]]
+identifier = "deny-schedule-delete-cmd"
+description = "Denies the schedule_delete_cmd command without any pre-configured scope."
+commands.deny = ["schedule_delete_cmd"]

@@ -376,3 +376,21 @@ export interface ConvertSummary { batch: number; total: number; done: number; fa
 /** 電台錄音（P3-3）。 */
 export interface RecordOptions { outputDir: string; split: 'none' | 'title' | 'minutes'; minutes?: number | null; format: 'raw' | 'flac' | 'ogg' | 'mp3' | 'wav' | 'wavpack' }
 export interface RecordStatus { recording: boolean; file: string | null; elapsedMs: number; bytes: number; title: string | null; files: string[]; message: string | null }
+
+/** 鬧鐘與排程（P3-4）。 */
+export type ScheduleTrigger =
+  | { kind: 'once'; at: string }
+  | { kind: 'daily'; time: string }
+  | { kind: 'weekly'; days: number[]; time: string }
+  | { kind: 'monthly'; day: number; time: string }
+  | { kind: 'yearly'; month: number; day: number; time: string }
+  | { kind: 'interval'; minutes: number; from?: string | null; to?: string | null };
+export type ScheduleAction =
+  | { kind: 'next' } | { kind: 'pause' } | { kind: 'resume' }
+  | { kind: 'playPlaylist'; playlistId: number; shuffle?: boolean; alarm?: boolean; volume?: number | null; rampSeconds?: number | null }
+  | { kind: 'playSong'; songId: number; alarm?: boolean; volume?: number | null; rampSeconds?: number | null }
+  | { kind: 'volume'; volume: number; fadeSeconds?: number | null }
+  | { kind: 'recordStart'; options: RecordOptions } | { kind: 'recordStop' }
+  | { kind: 'sleep' } | { kind: 'hibernate' } | { kind: 'shutdown' } | { kind: 'quit' };
+export interface ScheduleTask { id: number; name: string; enabled: boolean; trigger: ScheduleTrigger; action: ScheduleAction; lastRun?: string | null; nextRun?: string | null; note?: string | null }
+export interface ScheduleFire { taskId: number; name: string; action: ScheduleAction }

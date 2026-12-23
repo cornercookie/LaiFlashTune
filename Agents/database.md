@@ -155,3 +155,17 @@ erDiagram
 `session.eq` 與預設由 `eq.ts` 的 `migrateBands` 在讀取時換算成 20 段。10 段依對數頻率內插。18 段保留原中心點增益，43 Hz 依 31 與 63 Hz 內插，22 kHz 沿用 16 kHz。寫回 20 段後，本任務前的 18 段版本無法解讀該向量。
 
 設定缺欄時，`db.rs` 的 `load_config` 沿用 `AppConfig::default()` 的 `volume_curve = "log"` 與 `loudness_compensation = false`。
+
+
+## scheduled_tasks（P3-4）
+
+| 欄位 | 說明 |
+| --- | --- |
+| id | 主鍵 |
+| name | 任務名稱 |
+| enabled | 1／0 |
+| trigger_json | 觸發條件（once、daily、weekly、monthly、yearly、interval） |
+| action_json | 動作（固定清單） |
+| last_run | 上一次執行（本機時間） |
+| created_at | 建立或修改的時間，錯過的計算從這裡開始 |
+| note | 停用原因等說明 |
