@@ -293,6 +293,7 @@ pub fn query(conn: &rusqlite::Connection, spec: &SmartSpec, page_limit: i64, off
     let order = order_sql(spec);
     let cap = spec.limit.unwrap_or(i64::MAX);
     // 規格上限 50、第二頁 offset 500 時應該是空的：先在子查詢取前 cap 首，再分頁。
+    // SQLite 不保證子查詢的順序會留到外層，所以先算列號，內外層都依列號排。
     params.push(Value::Integer(cap));
     let cap_idx = params.len();
     params.push(Value::Integer(page_limit.max(0)));
@@ -300,8 +301,11 @@ pub fn query(conn: &rusqlite::Connection, spec: &SmartSpec, page_limit: i64, off
     params.push(Value::Integer(offset.max(0)));
     let off_idx = params.len();
     let sql = format!(
-        "SELECT {SONG_COLUMNS} FROM (SELECT * FROM songs WHERE {where_sql} ORDER BY {order} LIMIT ?{cap_idx}) AS picked
-         LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        "SELECT {SONG_COLUMNS} FROM (
+           SELECT *, ROW_NUMBER() OVER (ORDER BY {order}) AS smart_rn FROM songs WHERE {where_sql}
+           ORDER BY smart_rn LIMIT ?{cap_idx}
+         ) AS picked
+         ORDER BY smart_rn LIMIT ?{lim_idx} OFFSET ?{off_idx}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), song_from_row_pub)?;

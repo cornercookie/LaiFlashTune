@@ -15,4 +15,4 @@
 
 ## Design／實作審查
 
-待進行（P2 全部完成後送審）。
+自我審查（2026-12-24，非獨立審查）：repo 流程要的 Spec／Code／Security 獨立審查需要另一個審查者，這次只有實作者自己複查，結果記在 `planning/P2-library-playlists/Review.md` 的「P2 實作自我審查」。獨立審查仍待做。

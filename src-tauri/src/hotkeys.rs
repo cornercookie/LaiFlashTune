@@ -125,7 +125,7 @@ mod platform {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
-    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PostThreadMessageW, MSG, WM_APP, WM_HOTKEY};
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_USER};
 
     const WM_REBIND: u32 = WM_APP + 1;
 
@@ -141,6 +141,9 @@ mod platform {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("global-hotkeys".into()).spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
+            // 執行緒第一次取訊息時才有訊息佇列；先建好再通知可以開始，否則太早的 PostThreadMessageW 會失敗。
+            let mut warm = MSG::default();
+            let _ = unsafe { PeekMessageW(&mut warm, None, WM_USER, WM_USER, PM_NOREMOVE) };
             let _ = SHARED.set(Mutex::new(Shared { thread_id: tid, pending: Vec::new(), reply: None }));
             let _ = ready_tx.send(());
             let mut active: Vec<String> = Vec::new();
