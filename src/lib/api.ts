@@ -175,6 +175,16 @@ export const cueAddSplit = (songId: number, positionMs: number, title?: string) 
   invokeCmd<string>('cue_add_split_cmd', { songId, positionMs: Math.round(positionMs), title: title ?? null });
 export const replaygainCalc = (songIds: number[], album: boolean, write: boolean) =>
   invokeCmd<import('../types').RgRow[]>('replaygain_calc_cmd', { songIds, album, write });
+export const convertInfo = () => invokeCmd<import('../types').ConvertInfo>('convert_info_cmd');
+export const setExternalEncoders = (encoders: import('../types').ExternalEncoder[]) => invokeCmd('set_external_encoders_cmd', { encoders });
+export const convertStart = (songIds: number[], options: import('../types').ConvertOptions) =>
+  invokeCmd<[number, number]>('convert_start_cmd', { songIds, options });
+export const convertCancel = (batch: number) => invokeCmd<boolean>('convert_cancel_cmd', { batch });
+export const shutdownNow = () => invokeCmd('shutdown_now_cmd');
+export const onConvertProgress = (cb: (p: import('../types').ConvertProgress) => void) =>
+  listen<import('../types').ConvertProgress>('convert-progress', (event) => cb(event.payload));
+export const onConvertDone = (cb: (s: import('../types').ConvertSummary) => void) =>
+  listen<import('../types').ConvertSummary>('convert-done', (event) => cb(event.payload));
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

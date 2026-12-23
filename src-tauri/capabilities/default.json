@@ -74,7 +74,8 @@
     "allow-batch-tag-preview-cmd", "allow-batch-tag-apply-cmd",
     "allow-detect-bpm-cmd",
     "allow-cue-add-split-cmd",
-    "allow-replaygain-calc-cmd"
+    "allow-replaygain-calc-cmd",
+    "allow-convert-info-cmd", "allow-set-external-encoders-cmd", "allow-convert-start-cmd", "allow-convert-cancel-cmd", "allow-shutdown-now-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -114,6 +115,7 @@
     "batch_tag_preview_cmd", "batch_tag_apply_cmd",
     "detect_bpm_cmd",
     "cue_add_split_cmd",
-    "replaygain_calc_cmd"
+    "replaygain_calc_cmd",
+    "convert_info_cmd", "set_external_encoders_cmd", "convert_start_cmd", "convert_cancel_cmd", "shutdown_now_cmd"
   ]
 }

@@ -514,6 +514,58 @@ pub fn replaygain_calc_cmd(state: State<'_, DbState>, song_ids: Vec<i64>, album:
     crate::extras::replaygain(&state, &song_ids, album, write)
 }
 
+/// 批次轉檔能用的格式、外部編碼器、預設平行數（P3-2）。
+#[tauri::command]
+pub fn convert_info_cmd(state: State<'_, DbState>) -> Result<crate::convert::ConvertInfo, String> {
+    let conn = db_lock(&state);
+    Ok(crate::convert::info(&conn))
+}
+
+/// 存外部命令列編碼器（P3-2）。路徑要是完整路徑的 .exe，參數要有 %input% 與 %output%。
+#[tauri::command]
+pub fn set_external_encoders_cmd(state: State<'_, DbState>, encoders: Vec<crate::convert::ExternalEncoder>) -> Result<(), String> {
+    let conn = db_lock(&state);
+    crate::convert::save_externals(&conn, &encoders)
+}
+
+/// 開始批次轉檔（P3-2）。回傳 [批號, 工作數]。進度事件：convert-progress、convert-done。
+#[tauri::command]
+pub fn convert_start_cmd(app: AppHandle, state: State<'_, DbState>, song_ids: Vec<i64>, options: crate::convert::ConvertOptions) -> Result<(u64, usize), String> {
+    let a1 = app.clone();
+    let a2 = app;
+    crate::extras::convert_start(
+        &state,
+        &song_ids,
+        options,
+        std::sync::Arc::new(move |p| { let _ = a1.emit("convert-progress", p); }),
+        std::sync::Arc::new(move |s| { let _ = a2.emit("convert-done", s); }),
+    )
+}
+
+/// 取消一批轉檔（P3-2）：停掉正在跑的，刪掉沒做完的輸出檔。
+#[tauri::command]
+pub fn convert_cancel_cmd(batch: u64) -> Result<bool, String> {
+    Ok(crate::convert::cancel(batch))
+}
+
+/// 轉檔完成後關機（P3-2）。前端先顯示可以取消的倒數，倒數完才呼叫這個；用 `/t 0`，
+/// 因為 `/t` 大於 0 會隱含 `/f` 強制關閉其他程式（預審 #1）。
+#[tauri::command]
+pub fn shutdown_now_cmd() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("shutdown")
+            .args(["/s", "/t", "0"])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|e| format!("關機指令執行失敗：{e}"))?;
+        if !status.success() {
+            return Err("關機指令被拒絕".into());
+        }
+    }
+    Ok(())
+}
+
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
 #[tauri::command]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {

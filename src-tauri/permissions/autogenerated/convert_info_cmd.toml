@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-convert-info-cmd"
+description = "Enables the convert_info_cmd command without any pre-configured scope."
+commands.allow = ["convert_info_cmd"]
+
+[[permission]]
+identifier = "deny-convert-info-cmd"
+description = "Denies the convert_info_cmd command without any pre-configured scope."
+commands.deny = ["convert_info_cmd"]

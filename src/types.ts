@@ -341,3 +341,34 @@ export interface BatchResult {
 /** ReplayGain 計算結果（P3-1 D）。gainDb 對 −18 LUFS。 */
 export interface RgGain { loudness: number; gainDb: number; peak: number }
 export interface RgRow { songId: number; name: string; track: RgGain | null; album: RgGain | null; error: string | null; written: boolean }
+
+/** 批次轉檔（P3-2）。 */
+export interface ExternalEncoder { name: string; ext: string; path: string; args: string }
+export interface ConvertInfo {
+  ffmpeg: boolean;
+  formats: { key: string; label: string; ext: string; lossless: boolean }[];
+  externals: ExternalEncoder[];
+  defaultWorkers: number;
+}
+export interface ConvertOptions {
+  format: string;
+  bitrateKbps?: number | null;
+  quality?: number | null;
+  flacLevel?: number | null;
+  sampleRate?: number | null;
+  bitDepth?: number | null;
+  channels?: number | null;
+  outputDir: string;
+  template: string;
+  mode: 'single' | 'perFolder' | 'all';
+  normalize: 'none' | 'replaygain' | 'loudnorm';
+  keepTags: boolean;
+  keepCover: boolean;
+  workers?: number | null;
+}
+export interface ConvertProgress {
+  batch: number; index: number; name: string;
+  state: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+  percent: number; message: string | null; output: string | null;
+}
+export interface ConvertSummary { batch: number; total: number; done: number; failed: string[]; cancelled: boolean }

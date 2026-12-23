@@ -410,6 +410,35 @@ pub fn replaygain(state: &DbState, song_ids: &[i64], with_album: bool, write: bo
     Ok(rows)
 }
 
+/// 開始批次轉檔（P3-2）。先排好工作（撞名或已有檔案就整批不開始），馬上回傳批號；進度與結束用事件
+/// `convert-progress`、`convert-done` 通知前端。
+pub fn convert_start(
+    state: &DbState,
+    song_ids: &[i64],
+    options: crate::convert::ConvertOptions,
+    on_progress: std::sync::Arc<dyn Fn(crate::convert::Progress) + Send + Sync>,
+    on_done: std::sync::Arc<dyn Fn(crate::convert::BatchSummary) + Send + Sync>,
+) -> Result<(u64, usize), String> {
+    let ffmpeg = locate("ffmpeg.exe").map(|(p, _, _)| p).ok_or("這台電腦找不到 ffmpeg，無法轉檔")?;
+    if song_ids.len() > crate::batchtag::MAX_SONGS {
+        return Err(format!("一次最多 {} 首", crate::batchtag::MAX_SONGS));
+    }
+    let (songs, externals) = {
+        let conn = db_lock(state);
+        let mut v = Vec::new();
+        for id in song_ids {
+            if let Some(s) = get_song(&conn, *id).map_err(|e| e.to_string())? { v.push(s); }
+        }
+        (v, crate::convert::load_externals(&conn))
+    };
+    let tags: Vec<TagEdit> = songs.iter().map(crate::tagedit::read).collect();
+    let out_dir = PathBuf::from(options.output_dir.trim());
+    validate_local_path(&out_dir)?;
+    let jobs = crate::convert::plan(&songs, &tags, &options, &externals)?;
+    let n = jobs.len();
+    Ok((crate::convert::start(jobs, options, externals, ffmpeg, on_progress, on_done), n))
+}
+
 /// 批次工具預覽（P3-1 B）。
 pub fn batch_preview(state: &DbState, req: &crate::batchtag::BatchRequest) -> Result<Vec<crate::batchtag::PreviewRow>, String> {
     let (songs, tags, roots) = batch_ctx_parts(state, &req.song_ids)?;

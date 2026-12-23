@@ -67,6 +67,8 @@ const COMMANDS: &[&str] = &[
     "cue_add_split_cmd",
     // P3-1 標籤編輯：ReplayGain
     "replaygain_calc_cmd",
+    // P3-2 批次轉檔
+    "convert_info_cmd", "set_external_encoders_cmd", "convert_start_cmd", "convert_cancel_cmd", "shutdown_now_cmd",
 ];
 
 fn main() {

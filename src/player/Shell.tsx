@@ -31,8 +31,9 @@ import { filterAcross } from './playlistTools';
 import {
   buildRows, cloneView, parseViewConfig, rowKey, sortSongs, viewKey, DEFAULT_VIEW, type ColumnKey, type ViewConfig,
 } from './listView';
-import { ConvertView, EqPanel, RadioView, SettingsView, TagView } from './Tools';
+import { EqPanel, RadioView, SettingsView, TagView } from './Tools';
 import { BatchTagTools } from './BatchTagTools';
+import { BatchConvert } from './BatchConvert';
 import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
 import { FX_DEFAULT, parseAuto, pickAutoPreset, sceneFx, type AutoEq, type Fx, type Scene } from './fx';
@@ -147,6 +148,7 @@ export default function Shell() {
   const actionRef = useRef<(action: string) => void>(() => {});
   // 智慧歌單編輯器（P2-5）：playlistId 為 null 表示新增。
   const [batchTools, setBatchTools] = useState<Song[] | null>(null);
+  const [convertTargets, setConvertTargets] = useState<Song[]>([]);
   const [smartEdit, setSmartEdit] = useState<{ playlistId: number | null; name: string; spec: SmartSpec } | null>(null);
   // 在所有開著的歌單裡找（P2-2 預審 #6）。
   const [searchAll, setSearchAll] = useState(false);
@@ -1782,7 +1784,7 @@ export default function Shell() {
           }}>匯入 m3u</button>
           <div className="mt-4 mb-1 px-3 text-[11px] tracking-widest text-[#8a847a]">工具</div>
           {(['radio', 'tags', 'convert', 'settings'] as View[]).map((id) => (
-            <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => setView(id)}>
+            <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => { if (id === 'convert') { const picked = new Set(selected); setConvertTargets(ordered.filter((row) => picked.has(rowKey(row)) && row.id > 0)); } setView(id); }}>
               {id === 'radio' ? '電台' : id === 'tags' ? '標籤' : id === 'convert' ? '轉檔' : '資料夾設定'}
             </button>
           ))}
@@ -1955,7 +1957,7 @@ export default function Shell() {
           {view === 'stats' && <StatsView onError={(text) => setEngineError(text)} />}
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} onCoverChanged={(id) => { coverPending.current.delete(id); setCovers((cur) => { const next = { ...cur }; delete next[id]; return next; }); }} />}
-          {view === 'convert' && <ConvertView song={active} />}
+          {view === 'convert' && <BatchConvert songs={convertTargets.length ? convertTargets : active && active.id > 0 ? [active] : []} />}
           {view === 'settings' && (
             <div className="flex-1 overflow-y-auto">
               <SettingsView audio={audio} onScanned={() => loadAll(true)} />
@@ -2180,6 +2182,7 @@ export default function Shell() {
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { revealInExplorer(menu.song.path).catch((e) => setEngineError(String(e))); setMenu(null); }}>在檔案總管顯示</button>
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setActiveId(menu.song.id); setView('tags'); setMenu(null); }}>編輯標籤</button>
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setBatchTools(targets.filter((s) => s.id > 0)); setMenu(null); }}>批次標籤工具{many}…</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setConvertTargets(targets.filter((s) => s.id > 0)); setView('convert'); setMenu(null); }}>轉檔{many}…</button>
         </div>
         );
       })()}

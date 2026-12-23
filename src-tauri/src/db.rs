@@ -1220,6 +1220,8 @@ pub(crate) fn save_audio_output_pref(conn: &rusqlite::Connection, pref: &crate::
 
 pub(crate) fn check_public_config_key(key: &str) -> Result<(), String> {
     if key.trim() == crate::output_control::PREF_KEY { return Err("reserved_config_key".into()); }
+    // P3-2：外部編碼器會被執行，只能從專用的 command 設定（會檢查路徑與參數），不能用通用設定改。
+    if key.trim() == crate::convert::EXTERNAL_KEY { return Err("reserved_config_key".into()); }
     Ok(())
 }
 

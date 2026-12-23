@@ -67,6 +67,11 @@ flowchart LR
 | `detect_bpm_cmd` | 只讀（解碼一段音訊） |
 | `cue_add_split_cmd` | 在歌的資料夾寫 .cue；改既有 .cue 前先備份成 .cue.bak |
 | `replaygain_calc_cmd` | write=false 只讀；write=true 寫 ReplayGain 標籤與資料庫四個欄位，CUE 分軌不寫 |
+| `convert_info_cmd` | 只讀 |
+| `set_external_encoders_cmd` | 存外部編碼器（完整路徑 .exe＋含 %input%／%output% 的參數）；通用設定不能改這個 key |
+| `convert_start_cmd` | 執行 ffmpeg（只允許 file、pipe）與使用者設定的外部編碼器；只寫到選的輸出資料夾、不覆蓋 |
+| `convert_cancel_cmd` | 停掉自己啟動的轉檔程序、刪掉沒做完的輸出檔 |
+| `shutdown_now_cmd` | `shutdown /s /t 0`；前端倒數 60 秒可取消後才呼叫，預設不勾 |
 | `export_cover_cmd` | 寫到使用者選的路徑，不覆蓋既有檔案 |
 | `pick_image_cmd`、`pick_save_image_cmd` | 開 Windows 檔案對話框，只回路徑 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
