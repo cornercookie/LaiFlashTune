@@ -4,11 +4,11 @@ import {
   type EqPreset, type PresetBind,
 } from './eq.ts';
 import { FX_DEFAULT, SCENES, fxActive, sceneFx, suggestForGenre, type AutoEq, type Fx, type Scene } from './fx.ts';
-import type { Song, TagEdit } from '../types';
+import type { RecordOptions, RecordStatus, Song, TagEdit } from '../types';
 import {
   addMusicFolder, browseFolder, convertAudio, ffmpegAvailable, listMusicFolders, readTags,
   removeMusicFolder, scanFolders, writeTags, playerPlayUrl, playerSetCrossfade,
-  setCover, removeCover, exportCover, pickImage, pickSaveImage, detectBpm,
+  setCover, removeCover, exportCover, pickImage, pickSaveImage, detectBpm, radioResolve, radioRecordStart, radioRecordStop, radioRecordStatus,
   eqResponse,
   listRadio, saveRadio, renameRadio, deleteRadio,
 } from '../lib/api';
@@ -727,17 +727,80 @@ export function RadioView({ onPlay }: { onPlay: (url: string) => void }) {
           <li key={s.id} className="flex items-center gap-2 border-b border-[#2a2723] py-2">
             <span className="truncate">{s.name}</span>
             <span className="text-xs text-[#6f6a63] truncate flex-1">{s.url}</span>
-            <button className="round w-6 h-6 px-0" onClick={() => { onPlay(s.url); clear(); }} title="播放">▶</button>
+            <button className="round w-6 h-6 px-0" onClick={async () => {
+              // P3-3：播放清單網址先解析；之前這顆按鈕只改了畫面上的名稱，沒有真的播（一併修正）
+              clear();
+              try {
+                const stream = await radioResolve(s.url);
+                await playerPlayUrl(stream);
+                onPlay(s.name);
+                if (stream !== s.url) setMsg(`播放清單解析成 ${stream}`);
+              } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+            }} title="播放">▶</button>
             <button className="round w-6 h-6 px-0" onClick={() => { setEditing(s); setName(s.name); setUrl(s.url); }} title="改名">✎</button>
             <button className="round w-6 h-6 px-0 text-[#e23b2f]" onClick={() => { deleteStation(s); }} title="刪除">×</button>
           </li>
         ))}
         {stations.length === 0 && <li className="text-xs text-[#8a847a]">還沒有電台。貼上你自己的串流網址。</li>}
       </ul>
-      <div className="mt-4 text-sm text-[#8a847a]">貼上 http / https 串流網址，存進來後就能在這裡播放。</div>
+      <div className="mt-4 text-sm text-[#8a847a]">貼上 http / https 串流網址，存進來後就能在這裡播放。.pls、.m3u、.asx 播放清單會先解析出串流網址；HLS（m3u8 分段串流）還不支援。</div>
+      <RadioRecorder />
       {err && <p className="text-sm text-[#e23b2f] mt-3">{err}</p>}
       {msg && <p className="text-sm text-[#e23b2f] mt-3">{msg}</p>}
     </div>
+  );
+}
+
+/** 電台錄音（P3-3）：錄目前播放的電台，原樣保存或錄完再轉；可以依曲目標題或時間分檔。 */
+function RadioRecorder() {
+  const [opts, setOpts] = useState<RecordOptions>({ outputDir: '', split: 'none', minutes: 60, format: 'raw' });
+  const [st, setSt] = useState<RecordStatus | null>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let alive = true;
+    const tick = () => radioRecordStatus().then((s) => { if (alive) setSt(s); }).catch(() => {});
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+  const mmss = (ms: number) => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+  return (
+    <section className="mt-6 border-t border-[#2a2723] pt-4 space-y-2 text-sm">
+      <h3 className="text-lg font-bold">錄音</h3>
+      {st?.title && <p className="text-[#8a847a]">目前曲目：{st.title}</p>}
+      <fieldset disabled={!!st?.recording} className="space-y-2">
+        <div className="flex gap-2 items-center">
+          <input className="field" placeholder="錄音資料夾" value={opts.outputDir} onChange={(e) => setOpts({ ...opts, outputDir: e.target.value })} />
+          <button type="button" className="round w-auto px-3 text-xs" onClick={async () => { const d = await browseFolder().catch(() => null); if (d) setOpts({ ...opts, outputDir: d }); }}>選擇…</button>
+        </div>
+        <div className="flex flex-wrap gap-3 items-center">
+          <select className="field w-auto" aria-label="錄音格式" value={opts.format} onChange={(e) => setOpts({ ...opts, format: e.target.value as RecordOptions['format'] })}>
+            <option value="raw">原樣保存（不重新編碼）</option>
+            <option value="flac">錄完轉 FLAC</option>
+            <option value="ogg">錄完轉 Ogg</option>
+            <option value="mp3">錄完轉 MP3</option>
+            <option value="wav">錄完轉 WAV</option>
+            <option value="wavpack">錄完轉 WavPack</option>
+          </select>
+          <select className="field w-auto" aria-label="分檔" value={opts.split} onChange={(e) => setOpts({ ...opts, split: e.target.value as RecordOptions['split'] })}>
+            <option value="none">不分檔</option>
+            <option value="title">曲目標題換了就切新檔</option>
+            <option value="minutes">每隔幾分鐘切一個檔</option>
+          </select>
+          {opts.split === 'minutes' && <input className="field w-20 num" value={opts.minutes ?? ''} onChange={(e) => setOpts({ ...opts, minutes: e.target.value ? Number(e.target.value) : null })} />}
+        </div>
+      </fieldset>
+      <div className="flex gap-2">
+        {!st?.recording
+          ? <button type="button" className="round w-auto px-4" onClick={() => { setErr(''); radioRecordStart(opts).catch((e) => setErr(e instanceof Error ? e.message : String(e))); }}>開始錄音</button>
+          : <button type="button" className="round w-auto px-4 text-[#e23b2f] border-[#e23b2f]" onClick={() => { radioRecordStop().then(setSt).catch((e) => setErr(String(e))); }}>停止錄音</button>}
+      </div>
+      {st?.recording && <p>錄音中 {mmss(st.elapsedMs)}　{st.file?.split(/[\\/]/).pop()}</p>}
+      {!st?.recording && st?.message && <p className="text-[#8a847a]">{st.message}</p>}
+      {!st?.recording && st && st.files.length > 0 && <ul className="text-xs text-[#8a847a] break-all">{st.files.slice(-10).map((f) => <li key={f}>{f}</li>)}</ul>}
+      <p className="text-xs text-[#8a847a]">停止播放、換台、關掉程式時錄音會自動收尾。依標題分檔要電台有送曲目標題（ICY）；沒有的話就照時間分。</p>
+      {err && <p className="text-[#e23b2f]">{err}</p>}
+    </section>
   );
 }
 

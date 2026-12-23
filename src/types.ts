@@ -372,3 +372,7 @@ export interface ConvertProgress {
   percent: number; message: string | null; output: string | null;
 }
 export interface ConvertSummary { batch: number; total: number; done: number; failed: string[]; cancelled: boolean }
+
+/** 電台錄音（P3-3）。 */
+export interface RecordOptions { outputDir: string; split: 'none' | 'title' | 'minutes'; minutes?: number | null; format: 'raw' | 'flac' | 'ogg' | 'mp3' | 'wav' | 'wavpack' }
+export interface RecordStatus { recording: boolean; file: string | null; elapsedMs: number; bytes: number; title: string | null; files: string[]; message: string | null }

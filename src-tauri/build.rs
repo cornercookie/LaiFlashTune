@@ -69,6 +69,8 @@ const COMMANDS: &[&str] = &[
     "replaygain_calc_cmd",
     // P3-2 批次轉檔
     "convert_info_cmd", "set_external_encoders_cmd", "convert_start_cmd", "convert_cancel_cmd", "shutdown_now_cmd",
+    // P3-3 電台錄音
+    "radio_resolve_cmd", "radio_record_start_cmd", "radio_record_stop_cmd", "radio_record_status_cmd",
 ];
 
 fn main() {

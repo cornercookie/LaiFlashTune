@@ -566,6 +566,30 @@ pub fn shutdown_now_cmd() -> Result<(), String> {
     Ok(())
 }
 
+/// 電台網址若是播放清單（.pls、.m3u、.m3u8、.asx）就下載解析，回傳真正的串流網址（P3-3）。
+#[tauri::command(async)]
+pub fn radio_resolve_cmd(url: String) -> Result<String, String> {
+    crate::radiorec::resolve(&url)
+}
+
+/// 開始錄目前播放的電台（P3-3）。
+#[tauri::command]
+pub fn radio_record_start_cmd(options: crate::radiorec::RecordOptions) -> Result<(), String> {
+    crate::radiorec::start_recording(options)
+}
+
+/// 停止錄音（P3-3），檔案收好；要轉格式時在背景轉。
+#[tauri::command]
+pub fn radio_record_stop_cmd() -> Result<crate::radiorec::RecordStatus, String> {
+    Ok(crate::radiorec::stop_recording())
+}
+
+/// 錄音狀態與目前的 ICY 標題（P3-3）。
+#[tauri::command]
+pub fn radio_record_status_cmd() -> Result<crate::radiorec::RecordStatus, String> {
+    Ok(crate::radiorec::status())
+}
+
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
 #[tauri::command]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {

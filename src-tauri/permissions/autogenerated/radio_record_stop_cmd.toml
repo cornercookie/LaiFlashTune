@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-radio-record-stop-cmd"
+description = "Enables the radio_record_stop_cmd command without any pre-configured scope."
+commands.allow = ["radio_record_stop_cmd"]
+
+[[permission]]
+identifier = "deny-radio-record-stop-cmd"
+description = "Denies the radio_record_stop_cmd command without any pre-configured scope."
+commands.deny = ["radio_record_stop_cmd"]

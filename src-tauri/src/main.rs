@@ -29,6 +29,7 @@ mod analysis;
 mod cueedit;
 mod rgcalc;
 mod convert;
+mod radiorec;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -235,6 +236,10 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::radio_record_status_cmd,
+                    commands::radio_record_stop_cmd,
+                    commands::radio_record_start_cmd,
+                    commands::radio_resolve_cmd,
                     commands::shutdown_now_cmd,
                     commands::convert_cancel_cmd,
                     commands::convert_start_cmd,

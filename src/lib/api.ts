@@ -185,6 +185,10 @@ export const onConvertProgress = (cb: (p: import('../types').ConvertProgress) =>
   listen<import('../types').ConvertProgress>('convert-progress', (event) => cb(event.payload));
 export const onConvertDone = (cb: (s: import('../types').ConvertSummary) => void) =>
   listen<import('../types').ConvertSummary>('convert-done', (event) => cb(event.payload));
+export const radioResolve = (url: string) => invokeCmd<string>('radio_resolve_cmd', { url });
+export const radioRecordStart = (options: import('../types').RecordOptions) => invokeCmd('radio_record_start_cmd', { options });
+export const radioRecordStop = () => invokeCmd<import('../types').RecordStatus>('radio_record_stop_cmd');
+export const radioRecordStatus = () => invokeCmd<import('../types').RecordStatus>('radio_record_status_cmd');
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

@@ -197,6 +197,12 @@ fn spawn_radio(
             "=http,https",
             "--proto-redir",
             "=http,https",
+            // P3-3：要 ICY 標題，並把回應標頭一起輸出；radiorec::relay 讀掉標頭與標題再交給 ffmpeg
+            "--include",
+            // SHOUTcast v1 回「ICY 200 OK」，curl 8 不加這個會當成錯誤（curl 7.64 以後才有這個參數）
+            "--http0.9",
+            "--header",
+            "Icy-MetaData: 1",
             "--url",
             &req.url,
         ])
@@ -228,11 +234,21 @@ fn spawn_radio(
             "44100",
             "pipe:1",
         ])
-        .stdin(out)
+        .stdin(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .spawn()?;
     let mut ffmpeg = OwnedChild(ffmpeg);
+    let to_decoder = ffmpeg
+        .0
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "ffmpeg stdin"))?;
+    let station = tauri::Url::parse(&req.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    // curl 被停掉時讀到結尾、ffmpeg 被停掉時寫入失敗，這條執行緒都會自己結束並把錄音檔收好
+    std::thread::Builder::new()
+        .name("radio-relay".into())
+        .spawn(move || { let _ = crate::radiorec::relay(out, to_decoder, station); })?;
     let decoder = ffmpeg
         .0
         .stdout
