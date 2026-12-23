@@ -31,6 +31,11 @@ export interface Song {
   end_ms: number;
   /** 只在歌單檢視裡有：這一列的 playlist_items.id。同一首可以在歌單裡出現多次。 */
   item_id?: number;
+  /** 手動評分 0–5；null = 沒評過（P2-4）。 */
+  rating?: number | null;
+  /** 自動評分 1–5（P2-4）。 */
+  auto_rating?: number | null;
+  skip_count?: number;
 }
 
 export interface Playlist {

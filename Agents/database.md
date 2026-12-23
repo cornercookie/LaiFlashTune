@@ -45,6 +45,10 @@ erDiagram
     int start_ms "虛擬曲目在實體檔內的起始毫秒；實體曲目為 0"
     int end_ms "虛擬曲目在實體檔內的結束毫秒；0 表示檔尾；實體曲目為 0"
     text file_path "虛擬曲目對應的實體檔絕對路徑（不含 #曲號）；實體曲目同 path"
+    int rating "手動評分 0–5，NULL = 沒評過（P2-4）"
+    int auto_rating "自動評分 1–5（P2-4，ratings.rs 公式）"
+    int skip_count "播不到 30% 就手動換歌的次數"
+    int complete_count "自然播完的次數"
   }
   playlists {
     int id PK
@@ -143,6 +147,8 @@ erDiagram
 | `volume_curve` | `"log"`（預設）或 `"linear"` | `player_set_volume_curve` command 呼叫時，由 `save_config_kv` 寫入 |
 | `audio_output` | `{"version":1,"mode":"wasapi_shared","deviceRef":null}`，最多 4096 位元組 | `db::load_audio_output_pref`／`save_audio_output_pref` 專用，切換接受後更新。`AppConfig` 不含此值，通用指令拒絕保留鍵及前後空白變體 |
 | `loudness_compensation` | `"true"` 或 `"false"`（預設 `"false"`） | `player_set_loudness_compensation` command 呼叫時，由 `save_config_kv` 寫入 |
+| `auto_rating` | `"true"`／`"false"`，沒有時視為 true（P2-4） | 設定頁切換時 |
+| `rating_write_tags` | `"true"`／`"false"`，預設 false（P2-4） | 設定頁切換時；`set_rating_cmd` 讀取 |
 | `playlist_view:<歌單 id>`、`playlist_view:default` | JSON `{ group, template, twoLine, columns, widths }`（P2-1，`src/player/listView.ts` 的 `parseViewConfig` 讀取，壞資料退回預設） | 在「顯示」面板改設定時；拖欄寬停 500ms 後 |
 
 `session.eq` 與預設由 `eq.ts` 的 `migrateBands` 在讀取時換算成 20 段。10 段依對數頻率內插。18 段保留原中心點增益，43 Hz 依 31 與 63 Hz 內插，22 kHz 沿用 16 kHz。寫回 20 段後，本任務前的 18 段版本無法解讀該向量。

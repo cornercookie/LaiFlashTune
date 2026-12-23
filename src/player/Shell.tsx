@@ -11,7 +11,7 @@ import {
   playerSetDefaultPlayer,
   writeTagsBatch, coverThumb, listRadio, saveRadio, renameRadio, deleteRadio,
   classifyDrop,
-  addBookmark, addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
+  addBookmark, recordListen, setRating, addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
   playerSetReplayGainMode, playerSetVolumeNormalization, playerSetRgPreampHas, playerSetRgPreampNone, playerSetAlbumContext,
   playerSetVolumeCurve, playerSetLoudnessCompensation,
   playerSetFadeSettings, playerSetGapMs, playerSetSilenceRemoval,
@@ -21,6 +21,8 @@ import { ViewSettings } from './ViewSettings';
 import { PlaylistTools } from './PlaylistTools';
 import { SmartEditor } from './SmartEditor';
 import { BookmarksView } from './Bookmarks';
+import { Stars } from './Stars';
+import { onManualSwitch, onSnapshot, type Listen } from './listen';
 import { emptySpec } from './smartSpec';
 import { filterAcross } from './playlistTools';
 import {
@@ -127,6 +129,12 @@ export default function Shell() {
   const [viewOpen, setViewOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [bookmarkNonce, setBookmarkNonce] = useState(0);
+  // 評分（P2-4）：自動評分預設開；寫回檔案標籤預設關。
+  const [autoRatingOn, setAutoRatingOn] = useState(true);
+  const [ratingWriteTags, setRatingWriteTags] = useState(false);
+  // 目前這一次播放（以 play_seq 區分）；closed = 已經記過略過或聽完。
+  const listenRef = useRef<Listen>(null);
+  const durationRef = useRef(0);
   // 智慧歌單編輯器（P2-5）：playlistId 為 null 表示新增。
   const [smartEdit, setSmartEdit] = useState<{ playlistId: number | null; name: string; spec: SmartSpec } | null>(null);
   // 在所有開著的歌單裡找（P2-2 預審 #6）。
@@ -472,6 +480,8 @@ export default function Shell() {
       try {
         const pls = await listPlaylists();
         setPlaylists(pls);
+        setAutoRatingOn((await getConfig('auto_rating').catch(() => null)) !== 'false');
+        setRatingWriteTags((await getConfig('rating_write_tags').catch(() => null)) === 'true');
         const savedDefault = parseViewConfig(await getConfig(viewKey(null)).catch(() => null));
         defaultViewRef.current = savedDefault;
         setDefaultView(savedDefault);
@@ -682,7 +692,36 @@ export default function Shell() {
     return ++reqTokenRef.current;
   }
 
+  /** 手動換歌：這一首播不到 30% 就算略過（P2-4）。自然換曲不經過這裡。 */
+  function closeListenManual() {
+    const { next, skip } = onManualSwitch(listenRef.current, positionRef.current, durationRef.current);
+    listenRef.current = next;
+    if (skip) recordListen(skip, 'skip').then((auto) => patchSong(skip, { auto_rating: auto })).catch(() => {});
+  }
+
+  /** 把某首歌的欄位改動套到畫面上的各個清單（曲庫、佇列、播放順序）。 */
+  function patchSong(id: number, patch: Partial<Song>) {
+    const apply = (list: Song[]) => list.some((row) => row.id === id) ? list.map((row) => row.id === id ? { ...row, ...patch } : row) : list;
+    setSongs(apply);
+    setQueue((cur) => { const next = apply(cur); queueRef.current = next; return next; });
+    setOrder((cur) => { const next = apply(cur); orderRef.current = next; return next; });
+  }
+
+  const rate = async (targets: Song[], stars: number | null) => {
+    const ids = targets.map((row) => row.id).filter((id) => id > 0);
+    if (!ids.length) return;
+    try {
+      const result = await setRating(ids, stars);
+      for (const id of ids) patchSong(id, { rating: stars });
+      if (result.failed.length) setEngineError(`評分已存，但這些檔案沒寫進標籤：${result.failed.join('；')}`);
+      else setEngineError('');
+    } catch (e) {
+      setEngineError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   async function manualLoad(path: string, id: number) {
+    closeListenManual();
     const intent = resumeToken.current;
     nextRequestedRef.current = null;
     nextAcceptedRef.current = null;
@@ -697,6 +736,7 @@ export default function Shell() {
 
   // 從指定位置開始播（書籤）：先 prepare 到那個位置再 play，不會先從頭漏出聲音（business-logic：player_load 會立刻開始播）。
   async function manualPrepareAndPlay(path: string, id: number, positionMs: number) {
+    closeListenManual();
     const intent = resumeToken.current;
     nextRequestedRef.current = null;
     nextAcceptedRef.current = null;
@@ -1007,7 +1047,14 @@ export default function Shell() {
               if (s.kind !== 'radio') {
                 positionRef.current = s.positionMs;
                 setDuration(s.durationMs);
+                durationRef.current = s.durationMs;
               }
+        // 聽完／略過（P2-4）：新的 play_seq 出現而上一首沒有被手動換掉，就是自然播完（listen.ts）。
+        {
+          const { next, complete } = onSnapshot(listenRef.current, { kind: s.kind, playSeq: s.playSeq, songId: s.songId, ended: s.ended });
+          listenRef.current = next;
+          if (complete) recordListen(complete, 'complete').then((auto) => patchSong(complete, { auto_rating: auto })).catch(() => {});
+        }
               setPlaying(s.isPlaying);
               setGain(s.appliedGain);
               const nextEqRate = s.eqSampleRateHz ?? null;
@@ -1557,6 +1604,9 @@ export default function Shell() {
             </div>
             <div className="text-[12px] text-[#8a847a] truncate" title={active?.artist || ''}>
               {radioTitle || [active?.artist, active?.album].filter(Boolean).join(' · ') || '尚未播放'}
+              {!radioTitle && active && active.id > 0 && (
+                <span className="ml-3 align-middle"><Stars manual={active.rating} auto={active.auto_rating} showAuto={autoRatingOn} onRate={(n) => { void rate([active], n); }} /></span>
+              )}
             </div>
           </div>
           <div className="text-right shrink-0">
@@ -1785,6 +1835,7 @@ export default function Shell() {
                   return { ...cur, [listViewKey]: list.includes(key) ? list.filter((k) => k !== key) : [...list, key] };
                 })}
                 onResize={(key, px) => changeListView({ ...listView, widths: { ...listView.widths, [key]: px } }, false)}
+                renderCell={(key, song) => key === 'rating' ? <Stars manual={song.rating} auto={song.auto_rating} showAuto={autoRatingOn} onRate={song.id > 0 ? (n) => { void rate(actedSongs(song), n); } : undefined} /> : undefined}
                 cover={(id) => covers[id]}
                 onNeedCover={(id) => {
                   if (coverPending.current.has(id)) return;
@@ -1810,7 +1861,22 @@ export default function Shell() {
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} />}
           {view === 'convert' && <ConvertView song={active} />}
-          {view === 'settings' && <SettingsView audio={audio} onScanned={() => loadAll(true)} />}
+          {view === 'settings' && (
+            <div className="flex-1 overflow-y-auto">
+              <SettingsView audio={audio} onScanned={() => loadAll(true)} />
+              <div className="px-6 pb-6 max-w-xl space-y-2">
+                <h2 className="text-[20px] font-bold">評分</h2>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={autoRatingOn} onChange={(e) => { setAutoRatingOn(e.target.checked); saveConfig('auto_rating', e.target.checked ? 'true' : 'false').catch((err) => setEngineError(String(err))); }} />
+                  顯示自動評分（依聽完與略過次數；播不到 30% 就換歌算略過。手動評分永遠優先）
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={ratingWriteTags} onChange={(e) => { setRatingWriteTags(e.target.checked); saveConfig('rating_write_tags', e.target.checked ? 'true' : 'false').catch((err) => setEngineError(String(err))); }} />
+                  手動評分時同時寫進檔案標籤（MP3／WAV 寫 POPM，FLAC／Ogg 寫 RATING；其他格式與 CUE 分軌不寫，失敗的逐一列出）
+                </label>
+              </div>
+            </div>
+          )}
         </main>
         {lyricsOpen && (
         <aside className="w-[260px] shrink-0 border-l border-[#2a2723] overflow-y-auto overflow-x-hidden">

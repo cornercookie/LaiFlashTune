@@ -51,6 +51,8 @@ const COMMANDS: &[&str] = &[
     "get_smart_spec_cmd", "save_smart_spec_cmd",
     // 書籤（P2-3）
     "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd",
+    // 評分（P2-4）
+    "set_rating_cmd", "record_listen_cmd",
 ];
 
 fn main() {

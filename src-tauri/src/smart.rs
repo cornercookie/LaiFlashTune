@@ -31,6 +31,9 @@ pub const FIELDS: &[(&str, FieldType)] = &[
     ("sample_rate", FieldType::Number),
     ("channels", FieldType::Number),
     ("track_number", FieldType::Number),
+    ("rating", FieldType::Number),
+    ("auto_rating", FieldType::Number),
+    ("skip_count", FieldType::Number),
     ("added_at", FieldType::Date),
     ("last_played_at", FieldType::Date),
 ];
@@ -281,7 +284,7 @@ pub(crate) const SONG_COLUMNS: &str = "id, path, title, artist, album, album_art
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
          replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
-         file_path, cue_path, start_ms, end_ms";
+         file_path, cue_path, start_ms, end_ms, rating, auto_rating, skip_count";
 
 /// 依規格查歌。limit／offset 是分頁；規格的上限另外套用在分頁之前。
 pub fn query(conn: &rusqlite::Connection, spec: &SmartSpec, page_limit: i64, offset: i64) -> rusqlite::Result<Vec<Song>> {

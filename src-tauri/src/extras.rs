@@ -15,7 +15,7 @@ const SONG_COLS: &str = "id, path, title, artist, album, album_artist, genre, ye
     file_mtime, file_size, cover_path, title_pinyin, artist_pinyin, title_pinyin_initial, \
     artist_pinyin_initial, added_at, play_count, last_played_at, track_number, disc_number, \
     format, bitrate, sample_rate, channels, missing, replaygain_track_gain, replaygain_track_peak, \
-    replaygain_album_gain, replaygain_album_peak, file_path, cue_path, start_ms, end_ms";
+    replaygain_album_gain, replaygain_album_peak, file_path, cue_path, start_ms, end_ms, rating, auto_rating, skip_count";
 
 fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
     Ok(Song {
@@ -53,6 +53,9 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
         cue_path: row.get(31)?,
         start_ms: row.get(32)?,
         end_ms: row.get(33)?,
+        rating: row.get(34)?,
+        auto_rating: row.get(35)?,
+        skip_count: row.get::<_, Option<i64>>(36)?.unwrap_or(0),
     })
 }
 

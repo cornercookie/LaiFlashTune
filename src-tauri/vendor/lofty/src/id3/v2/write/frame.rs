@@ -30,6 +30,8 @@ fn verify_frame(frame: &FrameRef<'_>) -> Result<()> {
 		| ("COMM", FrameValue::Comment(_))
 		| ("TXXX", FrameValue::UserText(_))
 		| ("WXXX", FrameValue::UserURL(_))
+		// SonicLedger 修改（P2-4）：0.9.0 讀得到 POPM 卻在寫入時拒絕，補上這一條才能寫評分。
+		| ("POPM", FrameValue::Popularimeter(_))
 		| (_, FrameValue::Binary(_))
 		| ("WFED" | "GRP1" | "MVNM" | "MVIN", FrameValue::Text { .. }) => Ok(()),
 		(id, FrameValue::Text { .. }) if id.starts_with('T') => Ok(()),

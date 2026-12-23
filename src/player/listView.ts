@@ -4,7 +4,7 @@ import type { Song } from '../types';
 /** 可以顯示的欄位。`no` 是列號，永遠顯示，不在可選清單裡。 */
 export type ColumnKey =
   | 'track' | 'title' | 'artist' | 'album' | 'album_artist' | 'genre' | 'year'
-  | 'duration' | 'format' | 'bitrate' | 'sample_rate' | 'play_count'
+  | 'duration' | 'format' | 'bitrate' | 'sample_rate' | 'play_count' | 'rating'
   | 'last_played' | 'file_mtime' | 'filename';
 
 export type GroupMode = 'none' | 'album' | 'artist_album' | 'folder' | 'year' | 'genre' | 'custom';
@@ -45,6 +45,7 @@ export const COLUMNS: ColumnDef[] = [
   { key: 'bitrate', label: '位元率', flex: false, width: 64, align: 'right', priority: 9, sort: 'bitrate' },
   { key: 'sample_rate', label: '取樣率', flex: false, width: 68, align: 'right', priority: 8, sort: 'sample_rate' },
   { key: 'play_count', label: '次數', flex: false, width: 48, align: 'right', priority: 5, sort: 'play_count' },
+  { key: 'rating', label: '評分', flex: false, width: 84, align: 'left', priority: 6, sort: 'rating' },
   { key: 'last_played', label: '最後播放', flex: false, width: 104, align: 'right', priority: 2, sort: 'last_played_at' },
   { key: 'file_mtime', label: '日期', flex: false, width: 104, align: 'right', priority: 1, sort: 'file_mtime' },
   { key: 'filename', label: '檔名', flex: true, width: 100, align: 'left', priority: 25, sort: 'path' },
@@ -310,6 +311,7 @@ export function cellText(key: ColumnKey, song: Song): string {
     case 'bitrate': return song.bitrate && song.bitrate > 0 ? `${song.bitrate}k` : '—';
     case 'sample_rate': return song.sample_rate && song.sample_rate > 0 ? `${(song.sample_rate / 1000).toFixed(1)}k` : '—';
     case 'play_count': return String(song.play_count ?? 0);
+    case 'rating': return song.rating != null ? '★'.repeat(song.rating) : '';
     case 'last_played': return song.last_played_at ? fmtDay(new Date(song.last_played_at)) : '—';
     case 'file_mtime': return song.file_mtime ? fmtDay(new Date(song.file_mtime)) : '—';
     case 'filename': return fileName(song.path);

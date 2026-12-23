@@ -75,6 +75,11 @@ export const removeFromPlaylist = (itemId: number) => invokeCmd('remove_from_pla
 export const updatePlaylistOrder = (playlistId: number, itemIds: number[]) =>
   invokeCmd('update_playlist_order_cmd', { update: { playlist_id: playlistId, item_ids: itemIds } satisfies PlaylistOrderUpdate });
 
+/* ---------- 評分（P2-4） ---------- */
+export const setRating = (songIds: number[], rating: number | null) =>
+  invokeCmd<{ updated: number; failed: string[] }>('set_rating_cmd', { songIds, rating });
+export const recordListen = (songId: number, kind: 'skip' | 'complete') => invokeCmd<number | null>('record_listen_cmd', { songId, kind });
+
 /* ---------- 書籤（P2-3） ---------- */
 export const addBookmark = (songId: number, positionMs: number, label?: string) =>
   invokeCmd<number>('add_bookmark_cmd', { songId, positionMs, label: label ?? null });

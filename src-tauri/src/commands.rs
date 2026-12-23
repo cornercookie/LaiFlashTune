@@ -453,6 +453,39 @@ pub fn delete_bookmark_cmd(state: State<'_, DbState>, id: i64) -> Result<(), Str
     crate::db::delete_bookmark(&conn, id).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// 手動評分（P2-4）：rating 0–5，null 清除。設定 `rating_write_tags` 是 "true" 時，同時寫進檔案標籤；
+/// 寫檔失敗的逐一列在 failed，資料庫的評分照樣改（使用者在畫面上看得到哪些檔案沒寫進去）。
+#[tauri::command]
+pub fn set_rating_cmd(state: State<'_, DbState>, song_ids: Vec<i64>, rating: Option<i32>) -> Result<crate::ratings::RatingResult, String> {
+    if song_ids.is_empty() { return Err("沒有選到歌".into()); }
+    let conn = db_lock(&state);
+    let write_tags = crate::db::get_config_value(&conn, "rating_write_tags").ok().flatten().as_deref() == Some("true");
+    let mut updated = 0;
+    let mut failed = Vec::new();
+    for id in &song_ids {
+        crate::ratings::set_rating(&conn, *id, rating)?;
+        updated += 1;
+        if !write_tags { continue; }
+        let Some(song) = crate::db::get_song(&conn, *id).map_err(|e| e.to_string())? else { continue };
+        let name = song.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| song.path.clone());
+        if song.cue_path.is_some() {
+            failed.push(format!("{name}：CUE 分軌共用一個實體檔，不寫進檔案"));
+            continue;
+        }
+        if let Err(e) = crate::ratings::write_rating_tag(&song.path, rating) {
+            failed.push(format!("{name}：{e}"));
+        }
+    }
+    Ok(crate::ratings::RatingResult { updated, failed })
+}
+
+/// 記一次聽歌結果（P2-4）：kind 是 "skip"（播不到 30% 就手動換歌）或 "complete"（自然播完）。回傳新的自動評分。
+#[tauri::command]
+pub fn record_listen_cmd(state: State<'_, DbState>, song_id: i64, kind: crate::ratings::ListenKind) -> Result<Option<i32>, String> {
+    let mut conn = db_lock(&state);
+    crate::ratings::record_listen(&mut *conn, song_id, kind)
+}
+
 /// 鎖定或解鎖歌單（P2-2）。
 #[tauri::command]
 pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool) -> Result<(), String> {

@@ -44,6 +44,15 @@ pub struct Song {
     pub start_ms: i64,
     /// 虛擬曲目結束毫秒（0 表檔案結尾）
     pub end_ms: i64,
+    /// 手動評分 0–5；None = 沒評過（P2-4）。
+    #[serde(default)]
+    pub rating: Option<i32>,
+    /// 自動評分 1–5；None = 還沒有足夠資料（P2-4）。
+    #[serde(default)]
+    pub auto_rating: Option<i32>,
+    /// 播不到 30% 就換歌的次數（P2-4）。
+    #[serde(default)]
+    pub skip_count: i64,
 }
 
 /// 新增/更新歌曲的輸入（掃描時使用）

@@ -18,6 +18,9 @@ export const SMART_FIELDS: { key: string; label: string; type: FieldType }[] = [
   { key: 'sample_rate', label: '取樣率（Hz）', type: 'number' },
   { key: 'channels', label: '聲道', type: 'number' },
   { key: 'track_number', label: '音軌號', type: 'number' },
+  { key: 'rating', label: '評分（手動）', type: 'number' },
+  { key: 'auto_rating', label: '自動評分', type: 'number' },
+  { key: 'skip_count', label: '略過次數', type: 'number' },
   { key: 'added_at', label: '加入日期', type: 'date' },
   { key: 'last_played_at', label: '最後播放', type: 'date' },
 ];

@@ -21,7 +21,7 @@ flowchart LR
 |---|---|---|
 | 讀寫 `data/` | 一般使用者 | 位置是執行檔旁邊。放在唯讀的位置（例如 Program Files）會失敗，這是可攜式設計本來的限制 |
 | 讀音樂資料夾 | 一般使用者 | 只讀，不刪改音樂檔；標籤編輯除外 |
-| 寫標籤 | 一般使用者 | 只在使用者按下儲存時才寫，失敗的檔案逐一列出 |
+| 寫標籤 | 一般使用者 | 只在使用者按下儲存時才寫，失敗的檔案逐一列出。評分寫回檔案（P2-4）預設關，打開後只在手動評分時寫 |
 | 檔案關聯 | 一般使用者（HKCU） | 每次啟動都寫，不寫 HKLM，不需要系統管理員 |
 | 本機連接埠 47321 | 一般使用者 | 只綁 127.0.0.1，用來轉交右鍵開啟的路徑 |
 | 子程序 | 一般使用者 | 都用 `Command::new` 加參數陣列，不經過 shell 字串 |
@@ -58,6 +58,7 @@ flowchart LR
 | `set_playlist_locked_cmd`、`dedupe_playlist_cmd`、`similar_playlist_items_cmd`、`remove_missing_from_playlist_cmd` | 只動 `playlists`／`playlist_items`，參數是 id；改內容的先檢查鎖定 |
 | `get_smart_spec_cmd`、`save_smart_spec_cmd` | 規格經 `smart::validate` 驗證後才寫入；欄名只來自白名單 |
 | `add_bookmark_cmd`、`list_bookmarks_cmd`、`rename_bookmark_cmd`、`delete_bookmark_cmd` | 只動 `bookmarks`；標籤去空白、最多 200 字 |
+| `set_rating_cmd`、`record_listen_cmd` | 評分 0–5 或 null；`kind` 只接受 skip／complete；寫檔只在 `rating_write_tags` 開著時 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
 
 ## 不可信的輸入與現有防護

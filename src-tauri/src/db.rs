@@ -283,6 +283,11 @@ fn ensure_song_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         ("cue_path", "TEXT"),
         ("start_ms", "INTEGER DEFAULT 0"),
         ("end_ms", "INTEGER DEFAULT 0"),
+        // P2-4 評分與自動評分
+        ("rating", "INTEGER"),
+        ("auto_rating", "INTEGER"),
+        ("skip_count", "INTEGER DEFAULT 0"),
+        ("complete_count", "INTEGER DEFAULT 0"),
     ] {
         if !names.iter().any(|n| n == name) {
             conn.execute(&format!("ALTER TABLE songs ADD COLUMN {name} {decl}"), [])?;
@@ -510,7 +515,7 @@ pub fn list_songs(
     let order = if order_dir.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" };
     let col = match order_by {
         "title" | "artist" | "album" | "genre" | "year" | "duration_ms" | "play_count" | "path" | "file_mtime" | "added_at" | "last_played_at"
-        | "album_artist" | "format" | "bitrate" | "sample_rate" | "track_number" => order_by,
+        | "album_artist" | "format" | "bitrate" | "sample_rate" | "track_number" | "rating" => order_by,
         _ => "title",
     };
     let sql = format!(
@@ -519,7 +524,7 @@ pub fn list_songs(
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
          replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
-         file_path, cue_path, start_ms, end_ms
+         file_path, cue_path, start_ms, end_ms, rating, auto_rating, skip_count
          FROM songs
          WHERE path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)
          ORDER BY {} {} LIMIT ?1 OFFSET ?2",
@@ -586,7 +591,7 @@ pub fn search_songs(
          s.title_pinyin_initial, s.artist_pinyin_initial, s.added_at, s.play_count, s.last_played_at,
          s.track_number, s.disc_number, s.format, s.bitrate, s.sample_rate, s.channels, s.missing,
          s.replaygain_track_gain, s.replaygain_track_peak, s.replaygain_album_gain, s.replaygain_album_peak,
-         s.file_path, s.cue_path, s.start_ms, s.end_ms
+         s.file_path, s.cue_path, s.start_ms, s.end_ms, s.rating, s.auto_rating, s.skip_count
          FROM songs_fts_content f
          JOIN songs s ON s.id = f.rowid
          WHERE {where_sql} AND s.path NOT IN (SELECT DISTINCT file_path FROM songs WHERE file_path IS NOT NULL)
@@ -608,7 +613,7 @@ pub fn get_song(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
          replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
-         file_path, cue_path, start_ms, end_ms
+         file_path, cue_path, start_ms, end_ms, rating, auto_rating, skip_count
          FROM songs WHERE id = ?1",
     )?;
     let mut rows = stmt.query_map(rusqlite::params![id], |row| song_from_row(row))?;
@@ -684,6 +689,9 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
         cue_path: row.get(31)?,
         start_ms: row.get(32)?,
         end_ms: row.get(33)?,
+        rating: row.get(34)?,
+        auto_rating: row.get(35)?,
+        skip_count: row.get::<_, Option<i64>>(36)?.unwrap_or(0),
     })
 }
 
@@ -975,7 +983,7 @@ pub fn query_smart_playlist_songs(
          title_pinyin_initial, artist_pinyin_initial, added_at, play_count, last_played_at,
          track_number, disc_number, format, bitrate, sample_rate, channels, missing,
          replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
-         file_path, cue_path, start_ms, end_ms
+         file_path, cue_path, start_ms, end_ms, rating, auto_rating, skip_count
          FROM songs {where_sql} ORDER BY {order} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     );
     let mut bound: Vec<rusqlite::types::Value> = params.into_iter().map(rusqlite::types::Value::Text).collect();

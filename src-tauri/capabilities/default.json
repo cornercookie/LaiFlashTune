@@ -66,7 +66,8 @@
     "allow-cover-thumb-cmd",
     "allow-set-playlist-locked-cmd", "allow-dedupe-playlist-cmd", "allow-similar-playlist-items-cmd", "allow-remove-missing-from-playlist-cmd",
     "allow-get-smart-spec-cmd", "allow-save-smart-spec-cmd",
-    "allow-add-bookmark-cmd", "allow-list-bookmarks-cmd", "allow-rename-bookmark-cmd", "allow-delete-bookmark-cmd"
+    "allow-add-bookmark-cmd", "allow-list-bookmarks-cmd", "allow-rename-bookmark-cmd", "allow-delete-bookmark-cmd",
+    "allow-set-rating-cmd", "allow-record-listen-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -98,6 +99,7 @@
     "cover_thumb_cmd",
     "set_playlist_locked_cmd", "dedupe_playlist_cmd", "similar_playlist_items_cmd", "remove_missing_from_playlist_cmd",
     "get_smart_spec_cmd", "save_smart_spec_cmd",
-    "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd"
+    "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd",
+    "set_rating_cmd", "record_listen_cmd"
   ]
 }

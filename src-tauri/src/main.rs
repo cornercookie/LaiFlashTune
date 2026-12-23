@@ -20,6 +20,7 @@ mod transport;
 mod tools;
 mod next_track;
 mod smart;
+mod ratings;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -224,6 +225,8 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::record_listen_cmd,
+                    commands::set_rating_cmd,
                     commands::delete_bookmark_cmd,
                     commands::rename_bookmark_cmd,
                     commands::list_bookmarks_cmd,
