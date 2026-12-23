@@ -57,6 +57,8 @@ const COMMANDS: &[&str] = &[
     "set_global_hotkeys_cmd",
     // 曲庫統計（P2-7）
     "library_stats_cmd",
+    // P3-1 標籤編輯：封面
+    "set_cover_cmd", "remove_cover_cmd", "export_cover_cmd", "pick_image_cmd", "pick_save_image_cmd",
 ];
 
 fn main() {

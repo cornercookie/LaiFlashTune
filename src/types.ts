@@ -242,6 +242,18 @@ export interface TagEdit {
   year?: number | null;
   track_number?: number | null;
   disc_number?: number | null;
+  album_artist?: string;
+  composer?: string;
+  comment?: string;
+  track_total?: number | null;
+  disc_total?: number | null;
+  lyrics?: string;
+  bpm?: number | null;
+  /** 只在讀取時有：主要標籤的格式（ID3v2、Vorbis、MP4…）。 */
+  tag_format?: string | null;
+  /** 只在讀取時有：不能寫入的原因（CUE 分軌、WMA、讀不到檔案）。 */
+  read_only_reason?: string | null;
+  has_cover?: boolean;
 }
 
 export interface TagBatch {

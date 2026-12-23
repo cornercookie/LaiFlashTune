@@ -23,6 +23,7 @@ mod smart;
 mod ratings;
 mod hotkeys;
 mod stats;
+mod tagedit;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -229,6 +230,11 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::pick_save_image_cmd,
+                    commands::pick_image_cmd,
+                    commands::export_cover_cmd,
+                    commands::remove_cover_cmd,
+                    commands::set_cover_cmd,
                     commands::library_stats_cmd,
                     commands::set_global_hotkeys_cmd,
                     commands::record_listen_cmd,

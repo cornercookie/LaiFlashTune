@@ -492,6 +492,50 @@ pub fn set_global_hotkeys_cmd(bindings: Vec<crate::hotkeys::Binding>) -> Result<
     crate::hotkeys::set_global(&bindings)
 }
 
+/// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
+#[tauri::command]
+pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {
+    crate::extras::set_cover(&state, song_id, &image_path)
+}
+
+/// 移除嵌入封面（P3-1）。回傳之後的 cover_path（同資料夾的 cover.jpg 或空）。
+#[tauri::command]
+pub fn remove_cover_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<String>, String> {
+    crate::extras::remove_cover(&state, song_id)
+}
+
+/// 匯出嵌入封面（P3-1）。不覆蓋既有檔案。
+#[tauri::command]
+pub fn export_cover_cmd(state: State<'_, DbState>, song_id: i64, out_path: String) -> Result<String, String> {
+    crate::extras::export_cover(&state, song_id, &out_path)
+}
+
+/// 選一個圖檔（P3-1 換封面用）。按取消回 None。
+#[tauri::command]
+pub fn pick_image_cmd() -> Result<Option<String>, String> {
+    powershell_dialog("$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = '圖片 (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp)|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }")
+}
+
+/// 選匯出封面的位置（P3-1）。按取消回 None。
+#[tauri::command]
+pub fn pick_save_image_cmd() -> Result<Option<String>, String> {
+    powershell_dialog("$d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = 'cover'; $d.Filter = '圖片|*.jpg;*.png'; $d.OverwritePrompt = $false; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }")
+}
+
+fn powershell_dialog(script: &str) -> Result<Option<String>, String> {
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command"])
+        .arg(format!("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; {script}"))
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("無法開啟檔案選擇器: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("檔案選擇器失敗: {}", sanitize_log(&String::from_utf8_lossy(&out.stderr))));
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if path.is_empty() { None } else { Some(path) })
+}
+
 /// 曲庫統計（P2-7），只讀。
 #[tauri::command]
 pub fn library_stats_cmd(state: State<'_, DbState>) -> Result<crate::stats::LibraryStats, String> {

@@ -166,6 +166,15 @@ export default function Shell() {
   const [sortKey, setSortKey] = useState<SortKey>('title');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [activeId, setActiveId] = useState<number | null>(null);
+  // 正在播放區的封面（P3-1）：換封面後清掉快取，這裡會重抓。
+  useEffect(() => {
+    if (!activeId || activeId <= 0 || covers[activeId] !== undefined || coverPending.current.has(activeId)) return;
+    const id = activeId;
+    coverPending.current.add(id);
+    coverThumb(id)
+      .then((url) => setCovers((cur) => ({ ...cur, [id]: url })))
+      .catch(() => setCovers((cur) => ({ ...cur, [id]: null })));
+  }, [activeId, covers]);
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -1943,7 +1952,7 @@ export default function Shell() {
           )}
           {view === 'stats' && <StatsView onError={(text) => setEngineError(text)} />}
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
-          {view === 'tags' && <TagView song={active} />}
+          {view === 'tags' && <TagView song={active} onCoverChanged={(id) => { coverPending.current.delete(id); setCovers((cur) => { const next = { ...cur }; delete next[id]; return next; }); }} />}
           {view === 'convert' && <ConvertView song={active} />}
           {view === 'settings' && (
             <div className="flex-1 overflow-y-auto">
@@ -2021,6 +2030,7 @@ export default function Shell() {
       </div>
       <footer className="shrink-0 border-t border-[#2a2723] px-4 py-2">
         <div className="flex items-center gap-3 min-w-0">
+          {activeId && activeId > 0 && !radioTitle && covers[activeId] ? <img src={covers[activeId] ?? undefined} alt="" className="w-9 h-9 object-cover shrink-0" /> : null}
           <button className="round" aria-label="上一首" onClick={() => step(-1)}><SkipBack size={16} /></button>
           <button className="round" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); void flushNowRef.current().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
           <button className="round" aria-label="下一首" onClick={() => step(1)}><SkipForward size={16} /></button>

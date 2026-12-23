@@ -69,7 +69,8 @@
     "allow-add-bookmark-cmd", "allow-list-bookmarks-cmd", "allow-rename-bookmark-cmd", "allow-delete-bookmark-cmd",
     "allow-set-rating-cmd", "allow-record-listen-cmd",
     "allow-set-global-hotkeys-cmd",
-    "allow-library-stats-cmd"
+    "allow-library-stats-cmd",
+    "allow-set-cover-cmd", "allow-remove-cover-cmd", "allow-export-cover-cmd", "allow-pick-image-cmd", "allow-pick-save-image-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -104,6 +105,7 @@
     "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd",
     "set_rating_cmd", "record_listen_cmd",
     "set_global_hotkeys_cmd",
-    "library_stats_cmd"
+    "library_stats_cmd",
+    "set_cover_cmd", "remove_cover_cmd", "export_cover_cmd", "pick_image_cmd", "pick_save_image_cmd"
   ]
 }

@@ -6,7 +6,6 @@ use crate::open_with::sanitize_log;
 use crate::open_with::validate_local_path;
 use crate::scanner::compute_pinyin;
 use crate::tools::{locate, ffmpeg_available as tools_ffmpeg_available};
-use lofty::ItemKey;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -204,59 +203,97 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// 讀取檔案上的標籤，不改資料庫。
+/// 讀取檔案上的標籤，不改資料庫。讀不到檔案或唯讀格式時用資料庫的欄位，並寫明原因（P3-1）。
 pub fn read_tags(state: &DbState, song_id: i64) -> Result<TagEdit, String> {
-    let conn = db_lock(state);
-    let song = get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?;
-    Ok(TagEdit {
-        song_id,
-        title: song.title.unwrap_or_default(),
-        artist: song.artist.unwrap_or_default(),
-        album: song.album.unwrap_or_default(),
-        genre: song.genre.unwrap_or_default(),
-        year: song.year,
-        track_number: positive(song.track_number),
-        disc_number: positive(song.disc_number),
-    })
+    let song = {
+        let conn = db_lock(state);
+        get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?
+    };
+    Ok(crate::tagedit::read(&song))
 }
 
 /// 寫入標籤到檔案，並更新資料庫（搜尋索引由觸發器跟著更新）。失敗就不假裝已存。
 pub fn write_tags(state: &DbState, edit: &TagEdit) -> Result<(), String> {
     let conn = db_lock(state);
     let song = get_song(&conn, edit.song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?;
-    let path = song.path.clone();
-    let mut tagged = lofty::read_from_path(&path).map_err(|e| format!("讀取標籤失敗: {e}"))?;
-    let tag = tagged.primary_tag_mut().ok_or("這個檔案沒有可寫入的標籤")?;
-    tag.insert_text(ItemKey::TrackTitle, edit.title.clone());
-    tag.insert_text(ItemKey::TrackArtist, edit.artist.clone());
-    tag.insert_text(ItemKey::AlbumTitle, edit.album.clone());
-    tag.insert_text(ItemKey::Genre, edit.genre.clone());
-    if let Some(year) = edit.year {
-        tag.insert_text(ItemKey::Year, year.to_string());
+    if let Some(reason) = crate::tagedit::read_only_reason(&song) {
+        return Err(reason);
     }
-    if let Some(n) = positive(edit.track_number) {
-        tag.insert_text(ItemKey::TrackNumber, n.to_string());
-    }
-    if let Some(n) = positive(edit.disc_number) {
-        tag.insert_text(ItemKey::DiscNumber, n.to_string());
-    }
-    tagged.save_to_path(&path).map_err(|e| format!("寫入標籤失敗: {e}"))?;
+    crate::tagedit::write(&song.path, edit)?;
 
-    let (title_py, title_init) = compute_pinyin(&edit.title);
-    let (artist_py, artist_init) = compute_pinyin(&edit.artist);
+    let (title_py, title_init) = compute_pinyin(edit.title.trim());
+    let (artist_py, artist_init) = compute_pinyin(edit.artist.trim());
+    let opt = |v: &str| { let v = v.trim(); if v.is_empty() { None } else { Some(v.to_string()) } };
     conn.execute(
         "UPDATE songs SET title=?1, artist=?2, album=?3, genre=?4, year=?5, \
          title_pinyin=?6, artist_pinyin=?7, title_pinyin_initial=?8, artist_pinyin_initial=?9, \
-         track_number=?11, disc_number=?12 \
+         track_number=?11, disc_number=?12, album_artist=?13 \
          WHERE id=?10",
         rusqlite::params![
-            edit.title, edit.artist, edit.album, edit.genre, edit.year,
+            edit.title.trim(), edit.artist.trim(), edit.album.trim(), edit.genre.trim(), positive(edit.year),
             title_py, artist_py, title_init, artist_init, edit.song_id,
-            positive(edit.track_number), positive(edit.disc_number)
+            positive(edit.track_number), positive(edit.disc_number), opt(&edit.album_artist)
         ],
     ).map_err(|e| e.to_string())?;
     // 搜尋索引由 songs 上的觸發器同步（db.rs ensure_search_index），這裡不另外寫。
     Ok(())
+}
+
+/// 換封面（P3-1）：寫進檔案，重做 data/covers 的縮圖並更新 cover_path。回傳新的 cover_path。
+pub fn set_cover(state: &DbState, song_id: i64, image_path: &str) -> Result<Option<String>, String> {
+    let conn = db_lock(state);
+    let song = get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?;
+    if let Some(reason) = crate::tagedit::read_only_reason(&song) {
+        return Err(reason);
+    }
+    let image = PathBuf::from(image_path.trim());
+    validate_local_path(&image)?;
+    let (mime, data) = crate::tagedit::load_cover_image(&image)?;
+    crate::tagedit::set_cover(&song.path, mime, data.clone())?;
+    let thumb = crate::tagedit::thumbnail_into(&crate::db::covers_dir(), &data, &song.path);
+    if let Some(t) = &thumb {
+        conn.execute("UPDATE songs SET cover_path = ?1 WHERE id = ?2", rusqlite::params![t, song_id]).map_err(|e| e.to_string())?;
+    }
+    Ok(thumb.or(song.cover_path))
+}
+
+/// 移除嵌入封面（P3-1）。cover_path 若是我們產生的縮圖就刪掉，改回同資料夾的 cover.jpg（沒有就清空）。
+pub fn remove_cover(state: &DbState, song_id: i64) -> Result<Option<String>, String> {
+    let conn = db_lock(state);
+    let song = get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?;
+    if let Some(reason) = crate::tagedit::read_only_reason(&song) {
+        return Err(reason);
+    }
+    crate::tagedit::remove_cover(&song.path)?;
+    let covers = crate::db::covers_dir();
+    let mut cover = song.cover_path.clone();
+    if let Some(c) = &song.cover_path {
+        let cp = PathBuf::from(c);
+        if cp.parent().map(|p| p == covers.as_path()).unwrap_or(false) {
+            let _ = std::fs::remove_file(&cp);
+            cover = crate::scanner::sidecar_cover_path(Path::new(&song.path));
+            conn.execute("UPDATE songs SET cover_path = ?1 WHERE id = ?2", rusqlite::params![cover, song_id]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(cover)
+}
+
+/// 匯出嵌入封面到使用者選的路徑（P3-1）。不覆蓋既有檔案。
+pub fn export_cover(state: &DbState, song_id: i64, out_path: &str) -> Result<String, String> {
+    let song = {
+        let conn = db_lock(state);
+        get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?
+    };
+    if song.cue_path.is_some() || song.file_path.is_some() {
+        return Err("CUE 分軌沒有自己的封面".into());
+    }
+    let out = PathBuf::from(out_path.trim());
+    validate_local_path(&out)?;
+    let parent = out.parent().ok_or("路徑不正確")?;
+    if !parent.is_dir() {
+        return Err("輸出資料夾不存在".into());
+    }
+    crate::tagedit::export_cover(&song.path, &out).map(|p| p.to_string_lossy().into_owned())
 }
 
 /// 用本機 ffmpeg 轉檔。沒有 ffmpeg 或沒有輸出檔就回錯誤，不回假路徑。
@@ -451,7 +488,7 @@ pub fn write_tags_batch(state: &DbState, batch: &crate::models::TagBatch) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lofty::Tag;
+    use lofty::{ItemKey, Tag};
 
     /// 產生 0.1 秒的靜音 WAV，並先放一個空標籤（write_tags 只改既有的主要標籤）。
     fn tagged_wav(dir: &std::path::Path) -> String {
@@ -527,6 +564,7 @@ mod tests {
         let edit = TagEdit {
             song_id: id, title: "新歌名測試".into(), artist: "新歌手".into(), album: "專輯".into(),
             genre: "Rock".into(), year: Some(2020), track_number: Some(3), disc_number: None,
+            ..Default::default()
         };
         write_tags(&state, &edit).expect("tag write must report success after the file and row are updated");
         let conn = state.conn.lock().unwrap();

@@ -965,7 +965,7 @@ fn apply_physical_metadata(tracks: &mut Vec<NewSong>) -> (Vec<ScanError>, HashSe
 
 /// 封面取整軌所在資料夾的側載圖，所有虛擬曲目共用同一路徑。
 /// SE7 仍不載入嵌入封面，因此這裡只處理資料夾內的獨立封面檔。
-fn sidecar_cover_path(physical_path: &Path) -> Option<String> {
+pub(crate) fn sidecar_cover_path(physical_path: &Path) -> Option<String> {
     let dir = physical_path.parent()?;
     for name in [
         "cover.jpg",
@@ -1872,10 +1872,16 @@ fn path_under_folders(path: &str, folders: &[String]) -> bool {
 }
 
 /// 從嵌入封面圖片產生 200x200 JPG 縮圖，儲存於 data/covers/，回傳縮圖路徑。
+#[allow(dead_code)]
 fn generate_cover_thumbnail(image_data: &[u8], source_path: &Path) -> Option<String> {
+    cover_thumbnail_into(&covers_dir(), image_data, source_path)
+}
+
+/// 同上，但可以指定資料夾（測試與標籤編輯用）。
+pub(crate) fn cover_thumbnail_into(cover_dir: &Path, image_data: &[u8], source_path: &Path) -> Option<String> {
     let img = image::load_from_memory(image_data).ok()?;
-    let img = img.resize(COVER_SIZE, COVER_SIZE, image::imageops::FilterType::Triangle);
-    let cover_dir = covers_dir();
+    // JPEG 不能存透明通道，先轉成 RGB。
+    let img = image::DynamicImage::ImageRgb8(img.resize(COVER_SIZE, COVER_SIZE, image::imageops::FilterType::Triangle).to_rgb8());
     let hash = path_hash(source_path);
     let out_path = cover_dir.join(format!("{}.jpg", hash));
     img.save_with_format(&out_path, image::ImageFormat::Jpeg).ok()?;

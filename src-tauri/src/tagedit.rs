@@ -1,0 +1,447 @@
+//! 標籤編輯補齊（P3-1 第 1–3 步）：多的欄位、封面、各標籤格式的讀寫限制。
+//!
+//! - 讀：直接讀檔案上的主要標籤，不只是資料庫裡掃描時存的欄位。
+//! - 寫：只寫主要標籤；檔案原本沒有標籤時，建一個該格式的主要標籤。
+//! - 不能寫的情況一律回錯誤並說明原因，不假裝已存：CUE 分軌（多首共用一個實體檔）、WMA（lofty 不支援 ASF）、
+//!   超過 50 MB 的檔案加封面（掃描時含封面的大檔會被安全預檢拒絕入庫，見 P0-SE7）。
+
+use std::path::{Path, PathBuf};
+
+use lofty::{ItemKey, MimeType, Picture, PictureType, Tag};
+
+use crate::models::{Song, TagEdit};
+
+/// 一般文字欄位的上限。跟掃描器的單欄上限（4 KB）一致，超過的欄位掃描時會被略過。
+pub const FIELD_MAX: usize = 4 * 1024;
+/// 內嵌歌詞的上限。掃描器不讀歌詞，所以可以比一般欄位長。
+pub const LYRICS_MAX: usize = 64 * 1024;
+/// 封面圖檔的上限。
+pub const COVER_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// 超過這個大小的檔案掃描時走安全預檢，含封面會被拒絕入庫（scanner.rs `LOFTY_MAX_FILE_SIZE`）。
+pub const COVER_FILE_LIMIT: u64 = 50 * 1024 * 1024;
+
+/// 這首歌的檔案能不能寫標籤；不能寫時回傳原因（給使用者看）。
+pub fn read_only_reason(song: &Song) -> Option<String> {
+    if song.cue_path.is_some() || song.file_path.is_some() {
+        return Some("CUE 分軌：好幾首共用一個實體檔，標籤要改 .cue 檔，這裡不寫進音檔".into());
+    }
+    let ext = Path::new(&song.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "wma" | "asf" | "wmv") {
+        return Some("WMA（ASF 容器）：使用的標籤程式庫不支援寫入，先做成唯讀".into());
+    }
+    None
+}
+
+fn tag_type_name(t: lofty::TagType) -> &'static str {
+    match t {
+        lofty::TagType::APE => "APE",
+        lofty::TagType::ID3v1 => "ID3v1",
+        lofty::TagType::ID3v2 => "ID3v2",
+        lofty::TagType::MP4ilst => "MP4",
+        lofty::TagType::VorbisComments => "Vorbis",
+        lofty::TagType::RIFFInfo => "RIFF INFO",
+        lofty::TagType::AIFFText => "AIFF",
+        _ => "其他",
+    }
+}
+
+fn text(tag: Option<&Tag>, key: &ItemKey) -> String {
+    tag.and_then(|t| t.get_string(key)).unwrap_or("").to_string()
+}
+
+fn number(tag: Option<&Tag>, key: &ItemKey) -> Option<i32> {
+    // 有些格式把「3/12」存在同一欄；只取斜線前面。
+    let raw = tag.and_then(|t| t.get_string(key))?;
+    raw.split('/').next()?.trim().parse::<i32>().ok().filter(|n| *n > 0)
+}
+
+fn bpm(tag: Option<&Tag>) -> Option<i32> {
+    let raw = tag.and_then(|t| t.get_string(&ItemKey::BPM))?;
+    raw.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| n.round() as i32)
+}
+
+/// 讀檔案上的標籤。讀不了檔案（或唯讀格式）時，用資料庫裡的欄位，並在 `read_only_reason` 說明。
+pub fn read(song: &Song) -> TagEdit {
+    let mut edit = TagEdit {
+        song_id: song.id,
+        title: song.title.clone().unwrap_or_default(),
+        artist: song.artist.clone().unwrap_or_default(),
+        album: song.album.clone().unwrap_or_default(),
+        genre: song.genre.clone().unwrap_or_default(),
+        year: song.year,
+        track_number: song.track_number.filter(|n| *n > 0),
+        disc_number: song.disc_number.filter(|n| *n > 0),
+        album_artist: song.album_artist.clone().unwrap_or_default(),
+        read_only_reason: read_only_reason(song),
+        ..Default::default()
+    };
+    if edit.read_only_reason.is_some() {
+        return edit;
+    }
+    let tagged = match lofty::read_from_path(&song.path) {
+        Ok(t) => t,
+        Err(e) => {
+            edit.read_only_reason = Some(format!("讀不到檔案的標籤：{e}"));
+            return edit;
+        }
+    };
+    edit.tag_format = Some(tag_type_name(tagged.primary_tag_type()).into());
+    let tag = tagged.primary_tag();
+    if let Some(t) = tag {
+        edit.title = text(tag, &ItemKey::TrackTitle);
+        edit.artist = text(tag, &ItemKey::TrackArtist);
+        edit.album = text(tag, &ItemKey::AlbumTitle);
+        edit.genre = text(tag, &ItemKey::Genre);
+        edit.year = number(tag, &ItemKey::Year).or(song.year);
+        edit.track_number = number(tag, &ItemKey::TrackNumber);
+        edit.disc_number = number(tag, &ItemKey::DiscNumber);
+        edit.has_cover = t.pictures().iter().any(|p| p.pic_type() == PictureType::CoverFront) || !t.pictures().is_empty();
+    }
+    edit.album_artist = text(tag, &ItemKey::AlbumArtist);
+    edit.composer = text(tag, &ItemKey::Composer);
+    edit.comment = text(tag, &ItemKey::Comment);
+    edit.lyrics = text(tag, &ItemKey::Lyrics);
+    edit.track_total = number(tag, &ItemKey::TrackTotal);
+    edit.disc_total = number(tag, &ItemKey::DiscTotal);
+    edit.bpm = bpm(tag);
+    edit
+}
+
+/// 檢查欄位長度與數字範圍。錯誤訊息給使用者看。
+pub fn validate(edit: &TagEdit) -> Result<(), String> {
+    for (name, v) in [
+        ("歌名", &edit.title), ("歌手", &edit.artist), ("專輯", &edit.album), ("曲風", &edit.genre),
+        ("專輯歌手", &edit.album_artist), ("作曲", &edit.composer), ("註解", &edit.comment),
+    ] {
+        if v.len() > FIELD_MAX {
+            return Err(format!("{name}太長（上限 {} KB）", FIELD_MAX / 1024));
+        }
+    }
+    if edit.lyrics.len() > LYRICS_MAX {
+        return Err(format!("歌詞太長（上限 {} KB）", LYRICS_MAX / 1024));
+    }
+    for (name, v, max) in [
+        ("年份", edit.year, 9999), ("音軌號", edit.track_number, 9999), ("總音軌數", edit.track_total, 9999),
+        ("碟號", edit.disc_number, 999), ("總碟數", edit.disc_total, 999), ("BPM", edit.bpm, 999),
+    ] {
+        if let Some(n) = v {
+            if n < 0 || n > max {
+                return Err(format!("{name}要在 0 到 {max} 之間"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_text(tag: &mut Tag, key: ItemKey, value: &str) {
+    let v = value.trim();
+    if v.is_empty() {
+        tag.remove_key(&key);
+    } else {
+        tag.insert_text(key, v.to_string());
+    }
+}
+
+fn set_number(tag: &mut Tag, key: ItemKey, value: Option<i32>) {
+    match value.filter(|n| *n > 0) {
+        Some(n) => { tag.insert_text(key, n.to_string()); }
+        None => tag.remove_key(&key),
+    }
+}
+
+fn set_pair(tag: &mut Tag, number_key: ItemKey, total_key: ItemKey, number: Option<i32>, total: Option<i32>) {
+    tag.remove_key(&total_key);
+    let (n, t) = (number.filter(|v| *v > 0), total.filter(|v| *v > 0));
+    match (n, t) {
+        (Some(n), Some(t)) => { tag.insert_text(number_key, format!("{n}/{t}")); }
+        (Some(n), None) => { tag.insert_text(number_key, n.to_string()); }
+        // 沒有號碼只有總數：寫成「0/12」是常見寫法，讀回來號碼是空的、總數 12。
+        (None, Some(t)) => { tag.insert_text(number_key, format!("0/{t}")); }
+        (None, None) => tag.remove_key(&number_key),
+    }
+}
+
+/// 把編輯內容寫進檔案的主要標籤。空字串＝移除那一欄。歌詞保留換行，不 trim 內文。
+pub fn write(path: &str, edit: &TagEdit) -> Result<(), String> {
+    validate(edit)?;
+    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
+    if tagged.primary_tag().is_none() {
+        let kind = tagged.primary_tag_type();
+        tagged.insert_tag(Tag::new(kind));
+    }
+    let tag = tagged.primary_tag_mut().ok_or("這個檔案沒有可寫入的標籤")?;
+    set_text(tag, ItemKey::TrackTitle, &edit.title);
+    set_text(tag, ItemKey::TrackArtist, &edit.artist);
+    set_text(tag, ItemKey::AlbumTitle, &edit.album);
+    set_text(tag, ItemKey::Genre, &edit.genre);
+    set_text(tag, ItemKey::AlbumArtist, &edit.album_artist);
+    set_text(tag, ItemKey::Composer, &edit.composer);
+    set_text(tag, ItemKey::Comment, &edit.comment);
+    if edit.lyrics.trim().is_empty() {
+        tag.remove_key(&ItemKey::Lyrics);
+    } else {
+        tag.insert_text(ItemKey::Lyrics, edit.lyrics.clone());
+    }
+    set_number(tag, ItemKey::Year, edit.year);
+    // ID3v2（TRCK／TPOS）與 APE（Track／Disc）把「第幾首／共幾首」存在同一欄，寫成「3/12」；
+    // lofty 0.9 轉換時不會自己合併，分開寫會讓總數蓋掉號碼。其他格式（Vorbis、MP4、RIFF INFO）分開存。
+    if matches!(tag.tag_type(), lofty::TagType::ID3v2 | lofty::TagType::APE) {
+        set_pair(tag, ItemKey::TrackNumber, ItemKey::TrackTotal, edit.track_number, edit.track_total);
+        set_pair(tag, ItemKey::DiscNumber, ItemKey::DiscTotal, edit.disc_number, edit.disc_total);
+    } else {
+        set_number(tag, ItemKey::TrackNumber, edit.track_number);
+        set_number(tag, ItemKey::TrackTotal, edit.track_total);
+        set_number(tag, ItemKey::DiscNumber, edit.disc_number);
+        set_number(tag, ItemKey::DiscTotal, edit.disc_total);
+    }
+    set_number(tag, ItemKey::BPM, edit.bpm);
+    tagged.save_to_path(path).map_err(|e| format!("寫入標籤失敗：{e}"))
+}
+
+/// 讀圖檔，確認是 JPEG 或 PNG 而且解得開。回傳 (MIME, 原始位元組)。其他格式先轉成 JPEG。
+pub fn load_cover_image(image_path: &Path) -> Result<(MimeType, Vec<u8>), String> {
+    let meta = std::fs::metadata(image_path).map_err(|e| format!("讀不到圖檔：{e}"))?;
+    if !meta.is_file() {
+        return Err("選的不是檔案".into());
+    }
+    if meta.len() > COVER_MAX_BYTES {
+        return Err(format!("圖檔太大（上限 {} MB）", COVER_MAX_BYTES / 1024 / 1024));
+    }
+    let bytes = std::fs::read(image_path).map_err(|e| format!("讀不到圖檔：{e}"))?;
+    let format = image::guess_format(&bytes).map_err(|_| "看不出這是什麼圖檔".to_string())?;
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("圖檔解不開：{e}"))?;
+    match format {
+        image::ImageFormat::Jpeg => Ok((MimeType::Jpeg, bytes)),
+        image::ImageFormat::Png => Ok((MimeType::Png, bytes)),
+        _ => {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img.to_rgb8())
+                .write_to(&mut out, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("轉成 JPEG 失敗：{e}"))?;
+            Ok((MimeType::Jpeg, out.into_inner()))
+        }
+    }
+}
+
+/// 換掉（或加上）正面封面。其他種類的圖片保留。
+pub fn set_cover(path: &str, mime: MimeType, data: Vec<u8>) -> Result<(), String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > COVER_FILE_LIMIT {
+        return Err("這個檔案超過 50 MB；掃描時含嵌入封面的大檔會被安全檢查拒絕入庫，所以不寫進去。可以改在同一個資料夾放 cover.jpg".into());
+    }
+    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
+    if tagged.primary_tag().is_none() {
+        let kind = tagged.primary_tag_type();
+        tagged.insert_tag(Tag::new(kind));
+    }
+    let tag = tagged.primary_tag_mut().ok_or("這個檔案沒有可寫入的標籤")?;
+    tag.remove_picture_type(PictureType::CoverFront);
+    tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, mime, None, data));
+    tagged.save_to_path(path).map_err(|e| format!("寫入封面失敗：{e}"))
+}
+
+/// 移除所有嵌入圖片。回傳移除了幾張。
+pub fn remove_cover(path: &str) -> Result<usize, String> {
+    let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
+    let mut removed = 0;
+    let types: Vec<lofty::TagType> = tagged.tags().iter().map(|t| t.tag_type()).collect();
+    for tt in types {
+        let Some(tag) = tagged.tag_mut(tt) else { continue };
+        removed += tag.pictures().len();
+        let kinds: Vec<PictureType> = tag.pictures().iter().map(|p| p.pic_type()).collect();
+        for k in kinds {
+            tag.remove_picture_type(k);
+        }
+    }
+    if removed > 0 {
+        tagged.save_to_path(path).map_err(|e| format!("寫入失敗：{e}"))?;
+    }
+    Ok(removed)
+}
+
+/// 取出嵌入封面（正面優先，沒有就第一張）。回傳 (副檔名, 位元組)。
+pub fn embedded_cover(path: &str) -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    let tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
+    let mut pics: Vec<&Picture> = tagged.tags().iter().flat_map(|t| t.pictures().iter()).collect();
+    pics.sort_by_key(|p| if p.pic_type() == PictureType::CoverFront { 0 } else { 1 });
+    let Some(p) = pics.first() else { return Ok(None) };
+    let ext = match p.mime_type() {
+        MimeType::Png => "png",
+        MimeType::Jpeg => "jpg",
+        MimeType::Gif => "gif",
+        MimeType::Bmp => "bmp",
+        MimeType::Tiff => "tiff",
+        _ => "bin",
+    };
+    Ok(Some((ext, p.data().to_vec())))
+}
+
+/// 匯出封面到指定的路徑；路徑已經有檔案就不覆蓋。
+pub fn export_cover(path: &str, out: &Path) -> Result<PathBuf, String> {
+    let (ext, data) = embedded_cover(path)?.ok_or("這首歌沒有嵌入封面")?;
+    let out = if out.extension().is_none() { out.with_extension(ext) } else { out.to_path_buf() };
+    if out.exists() {
+        return Err(format!("{} 已經有檔案，不覆蓋", out.display()));
+    }
+    std::fs::write(&out, data).map_err(|e| format!("寫不進去：{e}"))?;
+    Ok(out)
+}
+
+/// 用圖片位元組在 `dir` 產生縮圖（跟掃描用同一個大小與檔名規則），回傳路徑。
+pub fn thumbnail_into(dir: &Path, image: &[u8], source_path: &str) -> Option<String> {
+    crate::scanner::cover_thumbnail_into(dir, image, Path::new(source_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav_with_tag(dir: &Path, name: &str) -> String {
+        let path = dir.join(name);
+        let (rate, n) = (8000u32, 800u32);
+        let data_len = n * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.extend(std::iter::repeat(0u8).take(data_len as usize));
+        std::fs::write(&path, b).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("formats").join(name)
+    }
+
+    fn song(path: &str) -> Song {
+        Song { id: 1, path: path.into(), ..Default::default() }
+    }
+
+    fn full_edit() -> TagEdit {
+        TagEdit {
+            song_id: 1,
+            title: "標題".into(),
+            artist: "歌手".into(),
+            album: "專輯".into(),
+            genre: "流行".into(),
+            year: Some(2024),
+            track_number: Some(3),
+            disc_number: Some(1),
+            album_artist: "合輯歌手".into(),
+            composer: "作曲者".into(),
+            comment: "註解".into(),
+            track_total: Some(12),
+            disc_total: Some(2),
+            lyrics: "第一行\n第二行".into(),
+            bpm: Some(128),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn extended_fields_round_trip_on_mp3_flac_and_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = vec![wav_with_tag(dir.path(), "a.wav")];
+        for f in ["sample_44100_stereo.mp3", "sample_44100_stereo.flac"] {
+            let src = fixture(f);
+            if !src.exists() { continue; }
+            let dst = dir.path().join(f);
+            std::fs::copy(&src, &dst).unwrap();
+            paths.push(dst.to_string_lossy().into_owned());
+        }
+        assert!(paths.len() >= 2, "至少要有一個壓縮格式的測試檔");
+        for p in &paths {
+            write(p, &full_edit()).unwrap_or_else(|e| panic!("{p}: {e}"));
+            let got = read(&song(p));
+            assert!(got.read_only_reason.is_none(), "{p}: {:?}", got.read_only_reason);
+            let want = full_edit();
+            assert_eq!(got.title, want.title, "{p}");
+            assert_eq!(got.album_artist, want.album_artist, "{p}");
+            assert_eq!(got.composer, want.composer, "{p}");
+            assert_eq!(got.comment, want.comment, "{p}");
+            assert_eq!(got.track_number, want.track_number, "{p}");
+            assert_eq!(got.track_total, want.track_total, "{p}");
+            assert_eq!(got.disc_number, want.disc_number, "{p}");
+            assert_eq!(got.disc_total, want.disc_total, "{p}");
+            assert_eq!(got.bpm, want.bpm, "{p}");
+            assert_eq!(got.lyrics.replace("\r\n", "\n"), want.lyrics, "{p}");
+            // 清空一欄就移除
+            let mut cleared = full_edit();
+            cleared.composer.clear();
+            cleared.bpm = None;
+            write(p, &cleared).unwrap();
+            let got = read(&song(p));
+            assert_eq!(got.composer, "", "{p}");
+            assert_eq!(got.bpm, None, "{p}");
+            assert_eq!(got.album_artist, "合輯歌手", "{p}：沒動的欄位要留著");
+        }
+    }
+
+    #[test]
+    fn write_creates_primary_tag_when_file_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = wav_with_tag(dir.path(), "bare.wav");
+        assert!(lofty::read_from_path(&p).unwrap().primary_tag().is_none());
+        write(&p, &full_edit()).unwrap();
+        assert_eq!(read(&song(&p)).title, "標題");
+    }
+
+    #[test]
+    fn read_only_for_cue_tracks_and_wma_and_limits_are_checked() {
+        let mut s = song(r"C:\m\disc.flac#2");
+        s.cue_path = Some(r"C:\m\disc.cue".into());
+        assert!(read(&s).read_only_reason.unwrap().contains("CUE"));
+        assert!(read(&song(r"C:\m\a.wma")).read_only_reason.unwrap().contains("WMA"));
+        let mut e = full_edit();
+        e.lyrics = "字".repeat(LYRICS_MAX);
+        assert!(validate(&e).is_err());
+        let mut e = full_edit();
+        e.bpm = Some(5000);
+        assert!(validate(&e).is_err());
+    }
+
+    #[test]
+    fn cover_set_export_remove_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = fixture("sample_44100_stereo.mp3");
+        let p = dir.path().join("c.mp3");
+        std::fs::copy(&src, &p).unwrap();
+        let p = p.to_string_lossy().into_owned();
+        // 做一張 8x8 的 PNG
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 10, 10]));
+        let png = dir.path().join("cover.png");
+        img.save(&png).unwrap();
+        let (mime, data) = load_cover_image(&png).unwrap();
+        assert_eq!(mime, MimeType::Png);
+        set_cover(&p, mime, data.clone()).unwrap();
+        assert!(read(&song(&p)).has_cover);
+        // 再換一次，正面封面只會有一張
+        set_cover(&p, MimeType::Png, data.clone()).unwrap();
+        let tagged = lofty::read_from_path(&p).unwrap();
+        let fronts = tagged.primary_tag().unwrap().pictures().iter().filter(|x| x.pic_type() == PictureType::CoverFront).count();
+        assert_eq!(fronts, 1);
+        let out = export_cover(&p, &dir.path().join("out")).unwrap();
+        assert_eq!(out.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+        assert!(export_cover(&p, &out).is_err(), "已有檔案不覆蓋");
+        let thumb_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        let thumb = thumbnail_into(&thumb_dir, &data, &p).expect("縮圖");
+        assert!(Path::new(&thumb).is_file());
+        assert_eq!(remove_cover(&p).unwrap(), 1);
+        assert!(!read(&song(&p)).has_cover);
+        // 不是圖的檔案要拒絕
+        let junk = dir.path().join("x.png");
+        std::fs::write(&junk, b"not an image").unwrap();
+        assert!(load_cover_image(&junk).is_err());
+    }
+}

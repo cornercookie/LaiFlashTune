@@ -8,6 +8,7 @@ import type { Song, TagEdit } from '../types';
 import {
   addMusicFolder, browseFolder, convertAudio, ffmpegAvailable, listMusicFolders, readTags,
   removeMusicFolder, scanFolders, writeTags, playerPlayUrl, playerSetCrossfade,
+  setCover, removeCover, exportCover, pickImage, pickSaveImage,
   eqResponse,
   listRadio, saveRadio, renameRadio, deleteRadio,
 } from '../lib/api';
@@ -740,39 +741,102 @@ export function RadioView({ onPlay }: { onPlay: (url: string) => void }) {
   );
 }
 
-export function TagView({ song }: { song: Song | null }) {
+const TAG_TEXT: { key: 'title' | 'artist' | 'album' | 'album_artist' | 'genre' | 'composer' | 'comment'; label: string }[] = [
+  { key: 'title', label: '歌名' },
+  { key: 'artist', label: '歌手' },
+  { key: 'album', label: '專輯' },
+  { key: 'album_artist', label: '專輯歌手' },
+  { key: 'genre', label: '曲風' },
+  { key: 'composer', label: '作曲' },
+  { key: 'comment', label: '註解' },
+];
+const TAG_NUM: { key: 'year' | 'track_number' | 'track_total' | 'disc_number' | 'disc_total' | 'bpm'; label: string }[] = [
+  { key: 'year', label: '年份' },
+  { key: 'track_number', label: '音軌號' },
+  { key: 'track_total', label: '總音軌數' },
+  { key: 'disc_number', label: '碟號' },
+  { key: 'disc_total', label: '總碟數' },
+  { key: 'bpm', label: 'BPM' },
+];
+
+/** 標籤編輯（P3-1）：讀檔案上的主要標籤；改完寫回檔案與資料庫。封面另外一組按鈕，改完通知清單重抓縮圖。 */
+export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverChanged?: (songId: number) => void }) {
   const [form, setForm] = useState<TagEdit | null>(null);
   const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const reload = (id: number) => readTags(id).then(setForm).catch((e) => setMsg(String(e)));
   useEffect(() => {
+    setMsg('');
     if (!song) { setForm(null); return; }
-    readTags(song.id).then(setForm).catch((e) => setMsg(String(e)));
+    void reload(song.id);
   }, [song?.id]);
-  if (!song || !form) return <div className="p-6 text-sm text-[#8a847a]">先在清單選一首歌，再改標籤。</div>;
-  const set = (k: keyof TagEdit, v: string) => setForm({ ...form, [k]: (k === 'year' || k === 'track_number' || k === 'disc_number') ? (v ? Number(v) : null) : v });
+  if (!song || !form) return <div className="p-6 text-sm text-[#8a847a]">先在清單選一首歌，再改標籤。{msg && <span className="block mt-2 text-[#e23b2f]">{msg}</span>}</div>;
+  const readOnly = !!form.read_only_reason;
+  const setText = (k: (typeof TAG_TEXT)[number]['key'] | 'lyrics', v: string) => setForm({ ...form, [k]: v });
+  const setNum = (k: (typeof TAG_NUM)[number]['key'], v: string) => {
+    const n = v.trim() === '' ? null : Number(v);
+    setForm({ ...form, [k]: n !== null && Number.isFinite(n) ? Math.trunc(n) : null });
+  };
+  const run = async (label: string, fn: () => Promise<string>) => {
+    setBusy(true); setMsg('');
+    try { setMsg(await fn()); }
+    catch (err) { setMsg(`${label}失敗：${err instanceof Error ? err.message : String(err)}`); }
+    finally { setBusy(false); }
+  };
   return (
-    <form className="p-6 max-w-xl space-y-3" onSubmit={async (e) => {
+    <form className="p-6 max-w-2xl space-y-3" onSubmit={(e) => {
       e.preventDefault();
-      setMsg('');
-      try { await writeTags(form); setMsg('已寫入檔案與資料庫'); }
-      catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+      void run('寫入', async () => { await writeTags(form); await reload(song.id); return '已寫入檔案與資料庫'; });
     }}>
       <h2 className="text-[26px] font-bold">標籤</h2>
-      <p className="text-sm text-[#8a847a]">{song.path}</p>
-      {(['title', 'artist', 'album', 'genre'] as const).map((k) => (
-        <label key={k} className="block text-sm">{k === 'title' ? '歌名' : k === 'artist' ? '歌手' : k === 'album' ? '專輯' : '曲風'}
-          <input className="field mt-1" value={String(form[k] ?? '')} onChange={(e) => set(k, e.target.value)} />
+      <p className="text-sm text-[#8a847a] break-all">{song.path}</p>
+      <p className="text-xs text-[#8a847a]">{form.tag_format ? `標籤格式：${form.tag_format}` : ''}</p>
+      {readOnly && <p className="text-sm text-[#e23b2f]">唯讀：{form.read_only_reason}</p>}
+      <fieldset disabled={readOnly || busy} className="space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          {TAG_TEXT.map(({ key, label }) => (
+            <label key={key} className={`block text-sm ${key === 'comment' ? 'col-span-2' : ''}`}>{label}
+              <input className="field mt-1" value={String(form[key] ?? '')} onChange={(e) => setText(key, e.target.value)} />
+            </label>
+          ))}
+        </div>
+        <div className="grid grid-cols-6 gap-3">
+          {TAG_NUM.map(({ key, label }) => (
+            <label key={key} className="block text-sm">{label}
+              <input className="field mt-1 num" inputMode="numeric" value={form[key] ?? ''} onChange={(e) => setNum(key, e.target.value)} />
+            </label>
+          ))}
+        </div>
+        <label className="block text-sm">內嵌歌詞
+          <textarea className="field mt-1 h-32 font-mono text-xs" value={form.lyrics ?? ''} onChange={(e) => setText('lyrics', e.target.value)} />
         </label>
-      ))}
-      <label className="block text-sm">年份
-        <input className="field mt-1" value={form.year ?? ''} onChange={(e) => set('year', e.target.value)} />
-      </label>
-      <label className="block text-sm">音軌號
-        <input className="field mt-1" value={form.track_number ?? ''} onChange={(e) => set('track_number', e.target.value)} />
-      </label>
-      <label className="block text-sm">碟號
-        <input className="field mt-1" value={form.disc_number ?? ''} onChange={(e) => set('disc_number', e.target.value)} />
-      </label>
-      <button className="round w-auto px-4 text-sm" type="submit">寫入標籤</button>
+        <button className="round w-auto px-4 text-sm" type="submit">寫入標籤</button>
+      </fieldset>
+      <div className="border-t border-[#2a2723] pt-3 space-y-2">
+        <div className="text-sm">封面：{form.has_cover ? '檔案裡有嵌入封面' : '檔案裡沒有嵌入封面'}</div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="round w-auto px-3 text-sm" disabled={readOnly || busy} onClick={() => void run('換封面', async () => {
+            const img = await pickImage();
+            if (!img) return '';
+            await setCover(song.id, img);
+            await reload(song.id);
+            onCoverChanged?.(song.id);
+            return '封面已寫進檔案';
+          })}>{form.has_cover ? '換封面' : '加封面'}</button>
+          <button type="button" className="round w-auto px-3 text-sm" disabled={readOnly || busy || !form.has_cover} onClick={() => void run('移除封面', async () => {
+            await removeCover(song.id);
+            await reload(song.id);
+            onCoverChanged?.(song.id);
+            return '已移除嵌入封面';
+          })}>移除封面</button>
+          <button type="button" className="round w-auto px-3 text-sm" disabled={busy || !form.has_cover} onClick={() => void run('匯出封面', async () => {
+            const out = await pickSaveImage();
+            if (!out) return '';
+            return `已匯出到 ${await exportCover(song.id, out)}`;
+          })}>匯出封面</button>
+        </div>
+        <p className="text-xs text-[#8a847a]">JPEG、PNG 直接寫入；其他圖檔轉成 JPEG。超過 50 MB 的音檔不寫封面（掃描的安全檢查會拒絕含封面的大檔），可以改在同資料夾放 cover.jpg。</p>
+      </div>
       {msg && <p className="text-sm text-[#e23b2f]">{msg}</p>}
     </form>
   );

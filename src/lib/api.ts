@@ -161,6 +161,11 @@ export const songsByField = (field: string, value: string, limit: number, offset
 export const listRecent = (limit: number) => invokeCmd<Song[]>('list_recent_cmd', { limit });
 export const readTags = (songId: number) => invokeCmd<import('../types').TagEdit>('read_tags_cmd', { songId });
 export const writeTags = (edit: import('../types').TagEdit) => invokeCmd('write_tags_cmd', { edit });
+export const setCover = (songId: number, imagePath: string) => invokeCmd<string | null>('set_cover_cmd', { songId, imagePath });
+export const removeCover = (songId: number) => invokeCmd<string | null>('remove_cover_cmd', { songId });
+export const exportCover = (songId: number, outPath: string) => invokeCmd<string>('export_cover_cmd', { songId, outPath });
+export const pickImage = () => invokeCmd<string | null>('pick_image_cmd');
+export const pickSaveImage = () => invokeCmd<string | null>('pick_save_image_cmd');
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

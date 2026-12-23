@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// 音樂歌曲主表（對應資料庫 songs 表）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Song {
     pub id: i64,
     pub path: String,
@@ -875,8 +875,8 @@ pub struct LibraryFacet {
     pub count: i64,
 }
 
-/// 標籤寫入
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 標籤讀寫。P3-1 加了專輯歌手以後的欄位；`tag_format`、`read_only_reason`、`has_cover` 只在讀取時有意義，寫入時忽略。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TagEdit {
     pub song_id: i64,
     pub title: String,
@@ -888,6 +888,27 @@ pub struct TagEdit {
     pub track_number: Option<i32>,
     #[serde(default)]
     pub disc_number: Option<i32>,
+    #[serde(default)]
+    pub album_artist: String,
+    #[serde(default)]
+    pub composer: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub track_total: Option<i32>,
+    #[serde(default)]
+    pub disc_total: Option<i32>,
+    /// 內嵌歌詞（ID3 USLT、Vorbis LYRICS、MP4 ©lyr）。
+    #[serde(default)]
+    pub lyrics: String,
+    #[serde(default)]
+    pub bpm: Option<i32>,
+    #[serde(default)]
+    pub tag_format: Option<String>,
+    #[serde(default)]
+    pub read_only_reason: Option<String>,
+    #[serde(default)]
+    pub has_cover: bool,
 }
 
 /// 同一批只改歌手、專輯、曲風、年份。歌名與音軌號不在這裡。
