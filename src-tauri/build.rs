@@ -49,6 +49,8 @@ const COMMANDS: &[&str] = &[
     "set_playlist_locked_cmd", "dedupe_playlist_cmd", "similar_playlist_items_cmd", "remove_missing_from_playlist_cmd",
     // 智慧歌單規格（P2-5）
     "get_smart_spec_cmd", "save_smart_spec_cmd",
+    // 書籤（P2-3）
+    "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd",
 ];
 
 fn main() {

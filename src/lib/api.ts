@@ -75,6 +75,13 @@ export const removeFromPlaylist = (itemId: number) => invokeCmd('remove_from_pla
 export const updatePlaylistOrder = (playlistId: number, itemIds: number[]) =>
   invokeCmd('update_playlist_order_cmd', { update: { playlist_id: playlistId, item_ids: itemIds } satisfies PlaylistOrderUpdate });
 
+/* ---------- 書籤（P2-3） ---------- */
+export const addBookmark = (songId: number, positionMs: number, label?: string) =>
+  invokeCmd<number>('add_bookmark_cmd', { songId, positionMs, label: label ?? null });
+export const listBookmarks = () => invokeCmd<import('../types').Bookmark[]>('list_bookmarks_cmd');
+export const renameBookmark = (id: number, label: string) => invokeCmd('rename_bookmark_cmd', { id, label });
+export const deleteBookmark = (id: number) => invokeCmd('delete_bookmark_cmd', { id });
+
 /* ---------- 歌單工具（P2-2） ---------- */
 export const setPlaylistLocked = (id: number, locked: boolean) => invokeCmd('set_playlist_locked_cmd', { id, locked });
 export const dedupePlaylist = (playlistId: number) => invokeCmd<number>('dedupe_playlist_cmd', { playlistId });

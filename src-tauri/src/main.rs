@@ -224,6 +224,10 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::delete_bookmark_cmd,
+                    commands::rename_bookmark_cmd,
+                    commands::list_bookmarks_cmd,
+                    commands::add_bookmark_cmd,
                     commands::save_smart_spec_cmd,
                     commands::get_smart_spec_cmd,
                     commands::remove_missing_from_playlist_cmd,

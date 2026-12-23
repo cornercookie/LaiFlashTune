@@ -158,6 +158,16 @@ pub fn init_db(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            song_id INTEGER NOT NULL,
+            position_ms INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            created_at TEXT,
+            FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_bookmarks_song ON bookmarks(song_id);
+
         CREATE INDEX IF NOT EXISTS idx_songs_path ON songs(path);
         CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist);
         CREATE INDEX IF NOT EXISTS idx_songs_album ON songs(album);
@@ -454,6 +464,7 @@ pub fn delete_song(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<
         let _ = conn.execute("DELETE FROM lyrics WHERE song_id = ?1", [id]);
         let _ = conn.execute("DELETE FROM play_history WHERE song_id = ?1", [id]);
         let _ = conn.execute("DELETE FROM playlist_items WHERE song_id = ?1", [id]);
+        let _ = conn.execute("DELETE FROM bookmarks WHERE song_id = ?1", [id]);
     }
     conn.execute("DELETE FROM songs WHERE path = ?1", [path])?;
     Ok(())
@@ -715,6 +726,58 @@ pub fn delete_playlist(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result
     // 歌單的顯示設定（P2-1）跟著刪，不留孤兒設定。
     conn.execute("DELETE FROM app_config WHERE key = ?1", [format!("playlist_view:{id}")])?;
     Ok(())
+}
+
+// ---------------- 書籤（P2-3） ----------------
+
+pub const BOOKMARK_LABEL_MAX: usize = 200;
+
+/// 新增書籤。位置夾在 0 以上；標籤空白時用「曲名 mm:ss」。歌曲不存在就拒絕。
+pub fn add_bookmark(conn: &rusqlite::Connection, song_id: i64, position_ms: i64, label: Option<&str>) -> Result<i64, String> {
+    let song = get_song(conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?;
+    let position_ms = position_ms.max(0);
+    let label = match label.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) => l.chars().take(BOOKMARK_LABEL_MAX).collect::<String>(),
+        None => format!("{} {}", song.title.as_deref().filter(|t| !t.is_empty()).unwrap_or("未命名"), clock(position_ms)),
+    };
+    conn.execute(
+        "INSERT INTO bookmarks (song_id, position_ms, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![song_id, position_ms, label, Utc::now().to_rfc3339()],
+    ).map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// mm:ss，一小時以上 h:mm:ss。
+pub fn clock(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m}:{sec:02}") }
+}
+
+pub fn list_bookmarks(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<crate::models::Bookmark>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.id, b.song_id, b.position_ms, b.label, b.created_at, s.title, s.artist, s.path, coalesce(s.missing, 0), s.duration_ms
+         FROM bookmarks b JOIN songs s ON s.id = b.song_id
+         ORDER BY b.created_at DESC, b.id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| Ok(crate::models::Bookmark {
+        id: r.get(0)?, song_id: r.get(1)?, position_ms: r.get(2)?, label: r.get(3)?, created_at: r.get(4)?,
+        title: r.get(5)?, artist: r.get(6)?, path: r.get(7)?, missing: r.get(8)?, duration_ms: r.get(9)?,
+    }))?;
+    rows.collect()
+}
+
+pub fn rename_bookmark(conn: &rusqlite::Connection, id: i64, label: &str) -> Result<(), String> {
+    let label = label.trim();
+    if label.is_empty() { return Err("書籤名稱不能是空的".into()); }
+    let label: String = label.chars().take(BOOKMARK_LABEL_MAX).collect();
+    let n = conn.execute("UPDATE bookmarks SET label = ?1 WHERE id = ?2", rusqlite::params![label, id]).map_err(|e| e.to_string())?;
+    if n == 0 { return Err("找不到書籤".into()); }
+    Ok(())
+}
+
+pub fn delete_bookmark(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id])
 }
 
 // ---------------- 歌單工具（P2-2） ----------------
@@ -1542,5 +1605,47 @@ mod tests {
         save_config_kv(&conn, &format!("playlist_view:{pl}"), "{}").unwrap();
         delete_playlist(&conn, pl).unwrap();
         assert_eq!(get_config_value(&conn, &format!("playlist_view:{pl}")).unwrap(), None);
+    }
+
+    #[test]
+    fn p23_bookmark_lifecycle_missing_keeps_delete_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("b.db");
+        let id;
+        let bm;
+        {
+            let conn = open_connection(&db).unwrap();
+            init_db(&conn).unwrap();
+            id = plain_song(&conn, "C:/rec.flac", "兩小時錄音", "x", 7_200_000);
+            bm = add_bookmark(&conn, id, 5_025_000, None).unwrap();
+            assert!(add_bookmark(&conn, 9999, 0, None).is_err(), "沒有這首歌就拒絕");
+            let other = add_bookmark(&conn, id, -50, Some("  開頭  ")).unwrap();
+            let list = list_bookmarks(&conn).unwrap();
+            let b = list.iter().find(|b| b.id == bm).unwrap();
+            assert_eq!(b.label, "兩小時錄音 1:23:45", "預設標籤是曲名加位置");
+            assert_eq!(b.position_ms, 5_025_000);
+            let o = list.iter().find(|b| b.id == other).unwrap();
+            assert_eq!((o.position_ms, o.label.as_str()), (0, "開頭"));
+            rename_bookmark(&conn, bm, "副歌").unwrap();
+            assert!(rename_bookmark(&conn, bm, "   ").is_err());
+            delete_bookmark(&conn, other).unwrap();
+        }
+        // 關掉重開：書籤還在，位置不變
+        let conn = open_connection(&db).unwrap();
+        init_db(&conn).unwrap();
+        let list = list_bookmarks(&conn).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].label.as_str(), list[0].position_ms), ("副歌", 5_025_000));
+        // 缺檔時保留
+        mark_missing_songs(&conn, &["C:/rec.flac".to_string()]).unwrap();
+        let list = list_bookmarks(&conn).unwrap();
+        assert_eq!((list.len(), list[0].missing), (1, 1));
+        // 歌曲真的刪除時一起刪掉
+        delete_song(&conn, "C:/rec.flac").unwrap();
+        assert!(list_bookmarks(&conn).unwrap().is_empty());
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(clock(59_999), "0:59");
+        let _ = id;
     }
 }

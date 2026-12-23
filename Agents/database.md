@@ -11,6 +11,7 @@ erDiagram
   playlists ||--o{ smart_playlist_rules : "playlist_id"
   songs ||--o| lyrics : "song_id"
   songs ||--o{ play_history : "song_id"
+  songs ||--o{ bookmarks : "song_id"
   songs ||--|| songs_fts_content : "rowid = id（觸發器同步）"
 
   songs {
@@ -79,6 +80,13 @@ erDiagram
     int song_id FK
     text played_at
   }
+  bookmarks {
+    int id PK
+    int song_id FK
+    int position_ms
+    text label "預設「曲名 位置」，最多 200 字"
+    text created_at
+  }
   music_folders {
     int id PK
     text path UK
@@ -113,11 +121,12 @@ erDiagram
 - **songs_fts**：舊版留下來的空表，沒有程式使用。
 - **playlists / playlist_items**：「全部歌曲」「最近播放」是檢視，不是歌單。智慧歌單（`is_smart=1`）沒有項目，開啟時依規則重算。
 - **play_history**：最近播放依 `played_at` 排序，不套用曲庫的排序鍵。
+- **bookmarks**（P2-3）：歌曲標成缺檔時保留；歌曲刪除時一起刪（`delete_song` 與 `ON DELETE CASCADE`）。
 - **radio_stations**：電台書籤，不放進 `session`。
 
 ## 索引
 
-`idx_songs_path`、`idx_songs_artist`、`idx_songs_album`、`idx_songs_added_at`、`idx_playlist_items_playlist`、`idx_playlist_items_position (playlist_id, position)`、`idx_play_history_song`。
+`idx_songs_path`、`idx_songs_artist`、`idx_songs_album`、`idx_songs_added_at`、`idx_playlist_items_playlist`、`idx_playlist_items_position (playlist_id, position)`、`idx_play_history_song`、`idx_bookmarks_song`。
 
 ## `app_config` 的 key
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
+import { BookmarkPlus, Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec } from '../types';
 import {
   addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
@@ -11,7 +11,7 @@ import {
   playerSetDefaultPlayer,
   writeTagsBatch, coverThumb, listRadio, saveRadio, renameRadio, deleteRadio,
   classifyDrop,
-  addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
+  addBookmark, addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
   playerSetReplayGainMode, playerSetVolumeNormalization, playerSetRgPreampHas, playerSetRgPreampNone, playerSetAlbumContext,
   playerSetVolumeCurve, playerSetLoudnessCompensation,
   playerSetFadeSettings, playerSetGapMs, playerSetSilenceRemoval,
@@ -20,6 +20,7 @@ import { TrackTable, type SortKey } from './TrackTable';
 import { ViewSettings } from './ViewSettings';
 import { PlaylistTools } from './PlaylistTools';
 import { SmartEditor } from './SmartEditor';
+import { BookmarksView } from './Bookmarks';
 import { emptySpec } from './smartSpec';
 import { filterAcross } from './playlistTools';
 import {
@@ -33,7 +34,7 @@ import { sessionRestoreActions } from './openWithRestore';
 import { emptySession, parseSession, type Session } from './session';
 import { decideNext, nextRequestAction, type DecideNextInput } from './nextTrack';
 
-type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'radio' | 'tags' | 'convert' | 'settings';
+type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'bookmarks' | 'radio' | 'tags' | 'convert' | 'settings';
 
 type OpenTab = { key: string; kind: 'all' | 'recent' | 'queue' | 'playlist'; playlistId?: number; name: string };
 
@@ -125,6 +126,7 @@ export default function Shell() {
   const [listViewKey, setListViewKey] = useState(viewKey(null));
   const [viewOpen, setViewOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [bookmarkNonce, setBookmarkNonce] = useState(0);
   // 智慧歌單編輯器（P2-5）：playlistId 為 null 表示新增。
   const [smartEdit, setSmartEdit] = useState<{ playlistId: number | null; name: string; spec: SmartSpec } | null>(null);
   // 在所有開著的歌單裡找（P2-2 預審 #6）。
@@ -692,6 +694,69 @@ export default function Shell() {
     try { await playerLoad(path,id,token); }
     catch(e) { if (pendingManualRef.current?.token === token) pendingManualRef.current = null; throw e; }
   }
+
+  // 從指定位置開始播（書籤）：先 prepare 到那個位置再 play，不會先從頭漏出聲音（business-logic：player_load 會立刻開始播）。
+  async function manualPrepareAndPlay(path: string, id: number, positionMs: number) {
+    const intent = resumeToken.current;
+    nextRequestedRef.current = null;
+    nextAcceptedRef.current = null;
+    nextPlanRef.current = null;
+    pendingManualRef.current = null;
+    const token = await nextRequestToken();
+    if (intent !== resumeToken.current) return;
+    pendingManualRef.current = { token };
+    try {
+      await playerPrepare(path, id, positionMs, token);
+      await playerPlay();
+    } catch (e) { if (pendingManualRef.current?.token === token) pendingManualRef.current = null; throw e; }
+  }
+
+  const playAt = async (song: Song, positionMs: number) => {
+    if (song.missing) {
+      setEngineError(`缺檔，無法播放：${song.path}`);
+      return;
+    }
+    const intent = ++resumeToken.current;
+    setOrder([song]);
+    orderRef.current = [song];
+    activeRef.current = song.id;
+    setActiveId(song.id);
+    setPlaying(true);
+    setEngineError('');
+    setRadioTitle('');
+    setPosition(positionMs);
+    positionRef.current = positionMs;
+    setDuration(song.duration_ms || 0);
+    try {
+      await manualPrepareAndPlay(song.path, song.id, positionMs);
+      if (intent !== resumeToken.current) return;
+      await playerSetVolume(mutedRef.current ? 0 : volRef.current);
+      void flushNowRef.current();
+    } catch (e) {
+      if (intent !== resumeToken.current) return;
+      setEngineError(e instanceof Error ? e.message : String(e));
+      setPlaying(false);
+    }
+  };
+
+  /** 在目前播放位置加書籤（快捷鍵、右鍵選單、頁尾按鈕共用）。 */
+  const addBookmarkHere = async () => {
+    const id = activeRef.current;
+    if (!id || id <= 0 || radioTitle) {
+      setEngineError('要先播放曲庫裡的歌才能加書籤');
+      return;
+    }
+    try {
+      await addBookmark(id, Math.round(positionRef.current));
+      setBookmarkNonce((n) => n + 1);
+      setEngineError('');
+      setScan(`已在 ${fmt(positionRef.current)} 加書籤`);
+    } catch (e) {
+      setEngineError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const addBookmarkRef = useRef(addBookmarkHere);
+  addBookmarkRef.current = addBookmarkHere;
 
   const playSong = async (song: Song, list = shown) => {
     if (song.missing) {
@@ -1407,7 +1472,7 @@ export default function Shell() {
     return idx;
   })();
 
-  const tool = view === 'radio' || view === 'tags' || view === 'convert' || view === 'settings';
+  const tool = view === 'radio' || view === 'tags' || view === 'convert' || view === 'settings' || view === 'bookmarks';
   const facetField = view === 'artists' ? 'artist' : view === 'albums' ? 'album' : view === 'genres' ? 'genre' : view === 'folders' ? 'folder' : null;
 
   useEffect(() => {
@@ -1522,7 +1587,7 @@ export default function Shell() {
         <nav className="w-[208px] shrink-0 border-r border-[#2a2723] py-3 px-2 text-sm overflow-y-auto overflow-x-hidden">
           {([
             ['all', '全部歌曲'], ['artists', '演出者'], ['albums', '專輯'], ['genres', '曲風'], ['folders', '資料夾'],
-            ['queue', '播放佇列'], ['recent', '最近播放'],
+            ['queue', '播放佇列'], ['recent', '最近播放'], ['bookmarks', '書籤'],
           ] as [View, string][]).map(([id, label]) => (
             <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id && !facet ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => {
               setQuery('');
@@ -1731,6 +1796,17 @@ export default function Shell() {
               />
             </>
           )}
+          {view === 'bookmarks' && (
+            <BookmarksView
+              nonce={bookmarkNonce}
+              onError={(text) => setEngineError(text)}
+              onPlay={async (b) => {
+                const song = await getSong(b.song_id).catch(() => null);
+                if (!song) { setEngineError('這首歌已經不在曲庫'); return; }
+                await playAt(song, b.position_ms);
+              }}
+            />
+          )}
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} />}
           {view === 'convert' && <ConvertView song={active} />}
@@ -1797,6 +1873,7 @@ export default function Shell() {
           <button className="round" aria-label="上一首" onClick={() => step(-1)}><SkipBack size={16} /></button>
           <button className="round" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); void flushNowRef.current().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
           <button className="round" aria-label="下一首" onClick={() => step(1)}><SkipForward size={16} /></button>
+          <button className="round" aria-label="在目前位置加書籤" title="在目前位置加書籤" disabled={!activeId || activeId <= 0 || !!radioTitle} onClick={() => { void addBookmarkHere(); }}><BookmarkPlus size={16} /></button>
           <div className="flex-1 flex items-center gap-3 min-w-0">
             <span className="num text-xs text-[#8a847a] w-12 shrink-0">{radioTitle ? '直播' : fmt(position)}</span>
             <input aria-label="播放位置" type="range" min={0} max={Math.max(duration, 1)} value={Math.min(position, duration || 1)} disabled={!!radioTitle} style={{ ['--pct' as string]: `${duration > 0 ? Math.min(100, (position / duration) * 100) : 0}%` }} onChange={(e) => { const ms = Number(e.target.value); setPosition(ms); positionRef.current = ms; playerSeek(ms); }} className="line flex-1 min-w-0 w-0" />
@@ -1926,6 +2003,9 @@ export default function Shell() {
               }
               setMenu(null);
             }}>從歌單移除{many}</button>
+          )}
+          {targets.length === 1 && menu.song.id === activeId && menu.song.id > 0 && !radioTitle && (
+            <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { void addBookmarkHere(); setMenu(null); }}>在目前位置（{fmt(position)}）加書籤</button>
           )}
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { revealInExplorer(menu.song.path).catch((e) => setEngineError(String(e))); setMenu(null); }}>在檔案總管顯示</button>
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setActiveId(menu.song.id); setView('tags'); setMenu(null); }}>編輯標籤</button>

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-bookmarks-cmd"
+description = "Enables the list_bookmarks_cmd command without any pre-configured scope."
+commands.allow = ["list_bookmarks_cmd"]
+
+[[permission]]
+identifier = "deny-list-bookmarks-cmd"
+description = "Denies the list_bookmarks_cmd command without any pre-configured scope."
+commands.deny = ["list_bookmarks_cmd"]

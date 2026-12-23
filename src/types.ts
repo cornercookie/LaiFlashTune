@@ -269,3 +269,17 @@ export interface SmartSpec {
   sort?: { field: string; dir: 'asc' | 'desc' } | null;
   limit?: number | null;
 }
+
+/** 書籤（P2-3）。 */
+export interface Bookmark {
+  id: number;
+  song_id: number;
+  position_ms: number;
+  label: string;
+  created_at?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  path: string;
+  missing: number;
+  duration_ms: number;
+}

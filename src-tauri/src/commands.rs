@@ -428,6 +428,31 @@ pub fn update_playlist_order_cmd(
     update_playlist_order(&mut *conn, &update).map_err(|e| e.to_string())
 }
 
+/// 在指定位置加書籤（P2-3）。label 空白時用「曲名 mm:ss」。
+#[tauri::command]
+pub fn add_bookmark_cmd(state: State<'_, DbState>, song_id: i64, position_ms: i64, label: Option<String>) -> Result<i64, String> {
+    let conn = db_lock(&state);
+    crate::db::add_bookmark(&conn, song_id, position_ms, label.as_deref())
+}
+
+#[tauri::command]
+pub fn list_bookmarks_cmd(state: State<'_, DbState>) -> Result<Vec<crate::models::Bookmark>, String> {
+    let conn = db_lock(&state);
+    crate::db::list_bookmarks(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_bookmark_cmd(state: State<'_, DbState>, id: i64, label: String) -> Result<(), String> {
+    let conn = db_lock(&state);
+    crate::db::rename_bookmark(&conn, id, &label)
+}
+
+#[tauri::command]
+pub fn delete_bookmark_cmd(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = db_lock(&state);
+    crate::db::delete_bookmark(&conn, id).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// 鎖定或解鎖歌單（P2-2）。
 #[tauri::command]
 pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool) -> Result<(), String> {

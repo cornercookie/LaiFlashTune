@@ -840,6 +840,21 @@ pub struct SmartPlaylistRule {
     pub value: String,
 }
 
+/// 書籤（P2-3），附上歌曲的顯示資料。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: i64,
+    pub song_id: i64,
+    pub position_ms: i64,
+    pub label: String,
+    pub created_at: Option<String>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub path: String,
+    pub missing: i32,
+    pub duration_ms: i64,
+}
+
 /// 右鍵開啟時暫存的音檔路徑，前端取走後就清空。
 #[derive(Debug, Default)]
 pub struct OpenedFile {
