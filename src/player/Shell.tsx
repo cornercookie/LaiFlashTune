@@ -23,6 +23,7 @@ import { SmartEditor } from './SmartEditor';
 import { BookmarksView } from './Bookmarks';
 import { Stars } from './Stars';
 import { HotkeySettings } from './HotkeySettings';
+import { StatsView } from './Stats';
 import { ACTIONS, DEFAULT_HOTKEYS, actionFor, comboFromEvent, globalBindings, parseHotkeys, type Hotkeys } from './hotkeys';
 import { onManualSwitch, onSnapshot, type Listen } from './listen';
 import { emptySpec } from './smartSpec';
@@ -38,7 +39,7 @@ import { sessionRestoreActions } from './openWithRestore';
 import { emptySession, parseSession, type Session } from './session';
 import { decideNext, nextRequestAction, type DecideNextInput } from './nextTrack';
 
-type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'bookmarks' | 'radio' | 'tags' | 'convert' | 'settings';
+type View = 'all' | 'artists' | 'albums' | 'genres' | 'folders' | 'playlist' | 'queue' | 'recent' | 'bookmarks' | 'stats' | 'radio' | 'tags' | 'convert' | 'settings';
 
 type OpenTab = { key: string; kind: 'all' | 'recent' | 'queue' | 'playlist'; playlistId?: number; name: string };
 
@@ -1560,7 +1561,7 @@ export default function Shell() {
     return idx;
   })();
 
-  const tool = view === 'radio' || view === 'tags' || view === 'convert' || view === 'settings' || view === 'bookmarks';
+  const tool = view === 'radio' || view === 'tags' || view === 'convert' || view === 'settings' || view === 'bookmarks' || view === 'stats';
   const facetField = view === 'artists' ? 'artist' : view === 'albums' ? 'album' : view === 'genres' ? 'genre' : view === 'folders' ? 'folder' : null;
 
   useEffect(() => {
@@ -1719,7 +1720,7 @@ export default function Shell() {
         <nav className="w-[208px] shrink-0 border-r border-[#2a2723] py-3 px-2 text-sm overflow-y-auto overflow-x-hidden">
           {([
             ['all', '全部歌曲'], ['artists', '演出者'], ['albums', '專輯'], ['genres', '曲風'], ['folders', '資料夾'],
-            ['queue', '播放佇列'], ['recent', '最近播放'], ['bookmarks', '書籤'],
+            ['queue', '播放佇列'], ['recent', '最近播放'], ['bookmarks', '書籤'], ['stats', '統計'],
           ] as [View, string][]).map(([id, label]) => (
             <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id && !facet ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => {
               setQuery('');
@@ -1940,6 +1941,7 @@ export default function Shell() {
               }}
             />
           )}
+          {view === 'stats' && <StatsView onError={(text) => setEngineError(text)} />}
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} />}
           {view === 'convert' && <ConvertView song={active} />}

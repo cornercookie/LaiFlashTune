@@ -75,6 +75,8 @@ export const removeFromPlaylist = (itemId: number) => invokeCmd('remove_from_pla
 export const updatePlaylistOrder = (playlistId: number, itemIds: number[]) =>
   invokeCmd('update_playlist_order_cmd', { update: { playlist_id: playlistId, item_ids: itemIds } satisfies PlaylistOrderUpdate });
 
+export const libraryStats = () => invokeCmd<import('../types').LibraryStats>('library_stats_cmd');
+
 /* ---------- 快捷鍵（P2-6） ---------- */
 export const setGlobalHotkeys = (bindings: { action: string; combo: string }[]) =>
   invokeCmd<{ registered: string[]; failed: string[] }>('set_global_hotkeys_cmd', { bindings });

@@ -492,6 +492,13 @@ pub fn set_global_hotkeys_cmd(bindings: Vec<crate::hotkeys::Binding>) -> Result<
     crate::hotkeys::set_global(&bindings)
 }
 
+/// 曲庫統計（P2-7），只讀。
+#[tauri::command]
+pub fn library_stats_cmd(state: State<'_, DbState>) -> Result<crate::stats::LibraryStats, String> {
+    let conn = db_lock(&state);
+    crate::stats::library_stats(&conn, 10, 24).map_err(|e| e.to_string())
+}
+
 /// 鎖定或解鎖歌單（P2-2）。
 #[tauri::command]
 pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool) -> Result<(), String> {

@@ -22,6 +22,7 @@ mod next_track;
 mod smart;
 mod ratings;
 mod hotkeys;
+mod stats;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -228,6 +229,7 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::library_stats_cmd,
                     commands::set_global_hotkeys_cmd,
                     commands::record_listen_cmd,
                     commands::set_rating_cmd,

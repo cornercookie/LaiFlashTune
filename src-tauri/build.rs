@@ -55,6 +55,8 @@ const COMMANDS: &[&str] = &[
     "set_rating_cmd", "record_listen_cmd",
     // 快捷鍵（P2-6）
     "set_global_hotkeys_cmd",
+    // 曲庫統計（P2-7）
+    "library_stats_cmd",
 ];
 
 fn main() {

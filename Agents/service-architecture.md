@@ -19,6 +19,7 @@ flowchart TB
     Dec["audio_decode.rs<br/>symphonia"]
     Db["db.rs<br/>SQLite、搜尋索引"]
     Smart["smart.rs<br/>智慧歌單規格與查詢"]
+    More["ratings.rs · stats.rs · hotkeys.rs<br/>評分、統計、全域快捷鍵（P2）"]
     Scanner["scanner.rs<br/>掃描、標籤、封面"]
     Extras["extras.rs<br/>曲庫檢視、標籤寫入、轉檔、電台書籤"]
     OW["open_with.rs<br/>檔案關聯、單一實例"]
@@ -33,6 +34,7 @@ flowchart TB
   Player --> Dec
   Cmd --> Db
   Cmd --> Smart --> Db
+  Cmd --> More
   Cmd --> Scanner --> Db
   Cmd --> Extras --> Db
   OW -. open-file .-> Shell

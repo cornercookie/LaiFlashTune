@@ -288,3 +288,17 @@ export interface Bookmark {
   missing: number;
   duration_ms: number;
 }
+
+/** 曲庫統計（P2-7）。 */
+export interface StatCount { key: string; songs: number; plays: number }
+export interface LibraryStats {
+  songs: number;
+  missing: number;
+  total_ms: number;
+  total_bytes: number;
+  total_plays: number;
+  formats: StatCount[];
+  top_artists: StatCount[];
+  top_albums: StatCount[];
+  monthly: { month: string; plays: number }[];
+}

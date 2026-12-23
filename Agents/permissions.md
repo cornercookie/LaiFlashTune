@@ -60,6 +60,7 @@ flowchart LR
 | `add_bookmark_cmd`、`list_bookmarks_cmd`、`rename_bookmark_cmd`、`delete_bookmark_cmd` | 只動 `bookmarks`；標籤去空白、最多 200 字 |
 | `set_rating_cmd`、`record_listen_cmd` | 評分 0–5 或 null；`kind` 只接受 skip／complete；寫檔只在 `rating_write_tags` 開著時 |
 | `set_global_hotkeys_cmd` | 動作白名單；按鍵解析後才交給 `RegisterHotKey`；不接受媒體鍵與沒有 Ctrl／Alt／Win 的一般按鍵（避免攔截其他程式的打字）。不需要系統管理員權限 |
+| `library_stats_cmd` | 只讀 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
 
 ## 不可信的輸入與現有防護

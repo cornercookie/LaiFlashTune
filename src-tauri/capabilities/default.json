@@ -68,7 +68,8 @@
     "allow-get-smart-spec-cmd", "allow-save-smart-spec-cmd",
     "allow-add-bookmark-cmd", "allow-list-bookmarks-cmd", "allow-rename-bookmark-cmd", "allow-delete-bookmark-cmd",
     "allow-set-rating-cmd", "allow-record-listen-cmd",
-    "allow-set-global-hotkeys-cmd"
+    "allow-set-global-hotkeys-cmd",
+    "allow-library-stats-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -102,6 +103,7 @@
     "get_smart_spec_cmd", "save_smart_spec_cmd",
     "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd",
     "set_rating_cmd", "record_listen_cmd",
-    "set_global_hotkeys_cmd"
+    "set_global_hotkeys_cmd",
+    "library_stats_cmd"
   ]
 }
