@@ -27,6 +27,7 @@ mod tagedit;
 mod batchtag;
 mod analysis;
 mod cueedit;
+mod rgcalc;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -233,6 +234,7 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::replaygain_calc_cmd,
                     commands::cue_add_split_cmd,
                     commands::detect_bpm_cmd,
                     commands::batch_tag_apply_cmd,

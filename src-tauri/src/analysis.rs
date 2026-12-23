@@ -83,6 +83,85 @@ fn decode_ffmpeg(path: &str, start_ms: i64, max_ms: i64) -> Result<Mono, String>
     Ok(Mono { samples, rate: RATE })
 }
 
+/// 依序把解出來的樣本（交錯排列）交給 `sink(樣本, 聲道數, 取樣率)`，一次最多 4096 格。
+/// 先 symphonia；不行就用 ffmpeg 解成立體聲 48 kHz（多聲道會先被降成立體聲）。`len_ms` 是 0 表示到檔尾。
+pub fn for_each_chunk(path: &str, start_ms: i64, len_ms: i64, mut sink: impl FnMut(&[f32], usize, u32)) -> Result<(), String> {
+    let sym = (|| -> Result<(), String> {
+        let mut file = std::fs::File::open(path).map_err(|e| format!("開檔失敗：{e}"))?;
+        crate::audio_decode::precheck_packet_budget(&mut file)?;
+        let mut stream = crate::audio_decode::SymStream::open(&mut file, Path::new(path), start_ms.max(0))?;
+        let rate = stream.sample_rate();
+        let ch = stream.channels().max(1) as usize;
+        if rate == 0 {
+            return Err("取樣率是 0".into());
+        }
+        let limit = if len_ms > 0 { (rate as i64 * len_ms / 1000) as usize * ch } else { usize::MAX };
+        let mut buf = Vec::with_capacity(4096 * ch);
+        let mut taken = 0usize;
+        for s in stream.by_ref() {
+            buf.push(s);
+            taken += 1;
+            if buf.len() == 4096 * ch {
+                sink(&buf, ch, rate);
+                buf.clear();
+            }
+            if taken >= limit {
+                break;
+            }
+        }
+        let whole = buf.len() / ch * ch;
+        if whole > 0 {
+            sink(&buf[..whole], ch, rate);
+        }
+        if taken == 0 {
+            return Err("沒有解出樣本".into());
+        }
+        Ok(())
+    })();
+    if sym.is_ok() {
+        return sym;
+    }
+    const RATE: u32 = 48000;
+    let ffmpeg = crate::tools::locate("ffmpeg.exe").map(|(p, _, _)| p).ok_or_else(|| format!("解碼失敗（symphonia：{}；找不到 ffmpeg）", sym.clone().unwrap_err()))?;
+    let mut cmd = std::process::Command::new(&ffmpeg);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe"]);
+    if start_ms > 0 {
+        cmd.arg("-ss").arg(format!("{:.3}", start_ms as f64 / 1000.0));
+    }
+    cmd.arg("-i").arg(path);
+    if len_ms > 0 {
+        cmd.arg("-t").arg(format!("{:.3}", len_ms as f64 / 1000.0));
+    }
+    cmd.args(["-vn", "-ac", "2", "-ar", &RATE.to_string(), "-f", "f32le", "pipe:1"]);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).stdin(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("ffmpeg 開不起來：{e}"))?;
+    let mut out = child.stdout.take().ok_or("沒有輸出")?;
+    let mut raw = vec![0u8; 4096 * 2 * 4];
+    let mut samples = Vec::with_capacity(4096 * 2);
+    let mut carry: Vec<u8> = Vec::new();
+    let mut any = false;
+    loop {
+        let n = out.read(&mut raw).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        carry.extend_from_slice(&raw[..n]);
+        let usable = carry.len() / 8 * 8;
+        samples.clear();
+        samples.extend(carry[..usable].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        carry.drain(..usable);
+        if !samples.is_empty() {
+            any = true;
+            sink(&samples, 2, RATE);
+        }
+    }
+    let _ = child.wait();
+    if !any {
+        return Err(format!("解碼失敗（symphonia：{}；ffmpeg 沒有輸出樣本）", sym.unwrap_err()));
+    }
+    Ok(())
+}
+
 pub const BPM_MIN: f64 = 60.0;
 pub const BPM_MAX: f64 = 200.0;
 /// 包絡的取樣率（每秒幾格）。200 格＝每格 5 ms。

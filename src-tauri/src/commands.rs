@@ -508,6 +508,12 @@ pub fn cue_add_split_cmd(state: State<'_, DbState>, song_id: i64, position_ms: i
     crate::extras::add_cue_split(&state, song_id, position_ms, title)
 }
 
+/// 計算 ReplayGain（P3-1 D）：EBU R128，參考 −18 LUFS。album 為 true 時同專輯一起算專輯值；write 為 false 只算不寫。
+#[tauri::command(async)]
+pub fn replaygain_calc_cmd(state: State<'_, DbState>, song_ids: Vec<i64>, album: bool, write: bool) -> Result<Vec<crate::rgcalc::RgRow>, String> {
+    crate::extras::replaygain(&state, &song_ids, album, write)
+}
+
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
 #[tauri::command]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {

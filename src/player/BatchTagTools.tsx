@@ -1,14 +1,15 @@
 import { useState } from 'react';
-import type { BatchOp, BatchPreviewRow, BatchResult, Song } from '../types';
-import { batchTagApply, batchTagPreview, browseFolder } from '../lib/api';
+import type { BatchOp, BatchPreviewRow, BatchResult, RgRow, Song } from '../types';
+import { batchTagApply, batchTagPreview, browseFolder, replaygainCalc } from '../lib/api';
 
-type Kind = BatchOp['kind'];
+type Kind = BatchOp['kind'] | 'replaygain';
 const KINDS: { kind: Kind; label: string }[] = [
   { kind: 'rename', label: '依範本改檔名' },
   { kind: 'number', label: '自動編號' },
   { kind: 'fromFilename', label: '從檔名填標籤' },
   { kind: 'case', label: '大小寫' },
   { kind: 'bpm', label: '偵測 BPM' },
+  { kind: 'replaygain', label: 'ReplayGain' },
 ];
 const STATUS: Record<string, string> = { change: '會改', same: '不用改', skip: '不改' };
 
@@ -24,6 +25,9 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
   const [result, setResult] = useState<BatchResult | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [rgAlbum, setRgAlbum] = useState(true);
+  const [rgRows, setRgRows] = useState<RgRow[] | null>(null);
+  const [rgDone, setRgDone] = useState(false);
 
   const op = (): BatchOp => {
     switch (kind) {
@@ -31,18 +35,30 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
       case 'number': return { kind };
       case 'fromFilename': return { kind, pattern };
       case 'bpm': return { kind };
+      case 'replaygain': return { kind: 'number' }; // 不會用到：ReplayGain 走自己的 command
       default: return { kind: 'case', fields, mode };
     }
   };
   const req = () => ({ songIds: songs.map((s) => s.id), op: op() });
-  const reset = () => { setRows(null); setResult(null); setError(''); };
+  const reset = () => { setRows(null); setResult(null); setError(''); setRgRows(null); setRgDone(false); };
+  const runRg = async (write: boolean) => {
+    setBusy(true); setError('');
+    try {
+      const r = await replaygainCalc(songs.map((x) => x.id), rgAlbum, write);
+      setRgRows(r); setRgDone(write);
+      if (write) onDone(songs.map((x) => x.id));
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
   const preview = async () => {
+    if (kind === 'replaygain') return runRg(false);
     setBusy(true); setError(''); setResult(null);
     try { setRows(await batchTagPreview(req())); }
     catch (e) { setRows(null); setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
   const apply = async () => {
+    if (kind === 'replaygain') return runRg(true);
     setBusy(true); setError('');
     try {
       const r = await batchTagApply(req());
@@ -52,7 +68,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
-  const changes = rows?.filter((r) => r.status === 'change').length ?? 0;
+  const changes = kind === 'replaygain' ? (rgRows && !rgDone ? rgRows.filter((r) => r.track && !r.error).length : 0) : rows?.filter((r) => r.status === 'change').length ?? 0;
 
   return (
     <div className="fixed inset-0 z-40 bg-black/50 flex items-start justify-center pt-12" onClick={onClose}>
@@ -77,6 +93,12 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
           </div>
         )}
         {kind === 'bpm' && <p className="text-xs text-[#8a847a]">每首解碼約 60 秒（跳過開頭）算出 60–200 BPM，寫進 BPM 欄。預覽跟執行都會各算一次，歌多會比較久。偵測不到穩定節奏的歌會列出來不改。</p>}
+        {kind === 'replaygain' && (
+          <div className="space-y-1 text-xs text-[#8a847a]">
+            <label className="flex items-center gap-1 text-sm text-inherit"><input type="checkbox" checked={rgAlbum} onChange={(e) => { setRgAlbum(e.target.checked); reset(); }} />同一張專輯的歌一起算專輯值（依專輯歌手或歌手＋專輯名稱分組）</label>
+            <p>EBU R128 響度，參考 −18 LUFS（ReplayGain 2.0），峰值是取樣峰值。寫入的就是播放時讀的那組標籤；不勾專輯時會清掉舊的專輯值。每首都要整首解碼，預覽跟執行各算一次。CUE 分軌只算不寫。</p>
+          </div>
+        )}
         {kind === 'number' && <p className="text-xs text-[#8a847a]">照清單目前的順序把音軌號填成 1 到 {songs.length}，總音軌數填 {songs.length}。</p>}
         {kind === 'fromFilename' && (
           <div className="space-y-2">
@@ -109,6 +131,22 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
             <p>改好 {result.changed} 首，不用改 {result.unchanged} 首，失敗或沒改 {result.failed.length} 首。</p>
             {result.failed.length > 0 && <ul className="text-xs text-[#e23b2f] list-disc pl-5">{result.failed.map((f, i) => <li key={i}>{f}</li>)}</ul>}
           </div>
+        )}
+        {rgRows && (
+          <table className="w-full text-xs">
+            <thead><tr className="text-left text-[#8a847a]"><th className="py-1 pr-2">歌</th><th className="pr-2">響度</th><th className="pr-2">曲目增益／峰值</th><th className="pr-2">專輯增益／峰值</th><th>狀態</th></tr></thead>
+            <tbody>
+              {rgRows.map((r) => (
+                <tr key={r.songId} className="border-t border-[#2a2723] align-top">
+                  <td className="py-1 pr-2 max-w-[200px] truncate">{r.name}</td>
+                  <td className="pr-2 num">{r.track ? `${r.track.loudness.toFixed(1)} LUFS` : ''}</td>
+                  <td className="pr-2 num">{r.track ? `${r.track.gainDb >= 0 ? '+' : ''}${r.track.gainDb.toFixed(2)} dB／${r.track.peak.toFixed(3)}` : ''}</td>
+                  <td className="pr-2 num">{r.album ? `${r.album.gainDb >= 0 ? '+' : ''}${r.album.gainDb.toFixed(2)} dB／${r.album.peak.toFixed(3)}` : ''}</td>
+                  <td className={r.error ? 'text-[#e23b2f]' : ''}>{r.error ?? (r.written ? '已寫入' : rgDone ? '' : '會寫入')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
         {rows && (
           <table className="w-full text-xs">

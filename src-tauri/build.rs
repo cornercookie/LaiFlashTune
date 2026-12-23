@@ -65,6 +65,8 @@ const COMMANDS: &[&str] = &[
     "detect_bpm_cmd",
     // P3-1 標籤編輯：CUE 分軌點
     "cue_add_split_cmd",
+    // P3-1 標籤編輯：ReplayGain
+    "replaygain_calc_cmd",
 ];
 
 fn main() {

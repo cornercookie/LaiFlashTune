@@ -173,6 +173,8 @@ export const batchTagApply = (req: { songIds: number[]; op: import('../types').B
 export const detectBpm = (songId: number) => invokeCmd<number | null>('detect_bpm_cmd', { songId });
 export const cueAddSplit = (songId: number, positionMs: number, title?: string) =>
   invokeCmd<string>('cue_add_split_cmd', { songId, positionMs: Math.round(positionMs), title: title ?? null });
+export const replaygainCalc = (songIds: number[], album: boolean, write: boolean) =>
+  invokeCmd<import('../types').RgRow[]>('replaygain_calc_cmd', { songIds, album, write });
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

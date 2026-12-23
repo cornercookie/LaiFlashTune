@@ -365,6 +365,51 @@ pub fn add_cue_split(state: &DbState, song_id: i64, position_ms: i64, title: Opt
     Ok(msg)
 }
 
+/// ReplayGain 計算（P3-1 D）。`write` 為 false 只算不寫。寫入時同時更新資料庫的四個 ReplayGain 欄位，播放馬上用新值。
+/// CUE 分軌會算，但不寫（好幾首共用一個實體檔）。
+pub fn replaygain(state: &DbState, song_ids: &[i64], with_album: bool, write: bool) -> Result<Vec<crate::rgcalc::RgRow>, String> {
+    if song_ids.is_empty() {
+        return Err("沒有選到歌".into());
+    }
+    if song_ids.len() > crate::batchtag::MAX_SONGS {
+        return Err(format!("一次最多 {} 首", crate::batchtag::MAX_SONGS));
+    }
+    let songs: Vec<Song> = {
+        let conn = db_lock(state);
+        let mut v = Vec::new();
+        for id in song_ids {
+            if let Some(s) = get_song(&conn, *id).map_err(|e| e.to_string())? { v.push(s); }
+        }
+        v
+    };
+    let computed = crate::rgcalc::compute(&songs, with_album);
+    let mut rows = Vec::with_capacity(computed.len());
+    for (song, mut row, _) in computed {
+        if write {
+            if let (Some(track), None) = (row.track, &row.error) {
+                if let Some(reason) = crate::tagedit::read_only_reason(&song) {
+                    row.error = Some(reason);
+                } else {
+                    match crate::rgcalc::write_tags(&song.path, &track, row.album.as_ref()) {
+                        Ok(()) => {
+                            row.written = true;
+                            let conn = db_lock(state);
+                            let a = row.album;
+                            conn.execute(
+                                "UPDATE songs SET replaygain_track_gain=?1, replaygain_track_peak=?2, replaygain_album_gain=?3, replaygain_album_peak=?4 WHERE id=?5",
+                                rusqlite::params![track.gain_db as f32, track.peak as f32, a.map(|g| g.gain_db as f32), a.map(|g| g.peak as f32), song.id],
+                            ).map_err(|e| e.to_string())?;
+                        }
+                        Err(e) => row.error = Some(e),
+                    }
+                }
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// 批次工具預覽（P3-1 B）。
 pub fn batch_preview(state: &DbState, req: &crate::batchtag::BatchRequest) -> Result<Vec<crate::batchtag::PreviewRow>, String> {
     let (songs, tags, roots) = batch_ctx_parts(state, &req.song_ids)?;

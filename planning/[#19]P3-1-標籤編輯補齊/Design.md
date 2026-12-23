@@ -68,9 +68,20 @@ flowchart LR
 3. 標籤畫面「偵測 BPM」填進表單（按寫入才存）；批次工具多一個「偵測 BPM」。批次預覽與執行的 command 改成不在主執行緒跑。
 4. `cueedit.rs`（新）：右鍵正在播放的歌「在目前位置加 CUE 分軌點」。一般檔案在同資料夾建 `<檔名>.cue`（第 1 軌是整個檔案，再切開）；已經有同名 .cue 就改那一份；CUE 分軌就改它的 .cue。分軌點離開頭、結尾、其他分軌點至少 1 秒；最多 99 軌。改既有的 .cue 先備份成 `.cue.bak`（已有備份不蓋），先寫暫存檔再改名。寫出 UTF-8 加 BOM；只保留 TITLE、PERFORMER、REM GENRE、REM DATE、INDEX 01，INDEX 00 不保留。.cue 指向別的檔案或有讀不懂的軌就不改。存完要重新掃描才會出現分軌。
 
-## 5.2 做法：D（待做）
+## 5.2 做法：D ReplayGain 計算（已實作）
 
-- ReplayGain：EBU R128 響度，參考 −18 LUFS，取樣峰值，寫 P1-1 讀的那組標籤；簡繁轉換要詞彙級對照。兩者都需要新的套件或詞庫，要先問使用者。
+1. `rgcalc.rs`（新）：自己實作 ITU-R BS.1770-4／EBU R128，不用規劃寫的 `ebur128` crate，因為加新套件要使用者同意；完成條件（跟通用工具相差 0.1 dB）用 ffmpeg 的 `ebur128` 濾波器驗證。
+   - K 加權：高架濾波＋RLB 高通，係數依取樣率計算（libebur128 的公式），所以 44.1 kHz 等非 48 kHz 也對。
+   - 400 ms 區塊、每 100 ms 一塊（75% 重疊）；−70 LUFS 絕對門檻、−10 LU 相對門檻。5.1 的 LFE 不算、環繞聲道權重 1.41。
+   - 參考響度 −18 LUFS（ReplayGain 2.0），增益＝−18 − 響度；峰值是取樣峰值（不是真峰值）。
+   - 專輯：同一張專輯（專輯歌手或歌手＋專輯名稱，不分大小寫）所有區塊合起來算門檻，峰值取最大。沒有專輯名稱的歌不算專輯值。
+2. 解碼：`analysis::for_each_chunk`，先 symphonia，不行用 ffmpeg 解成 48 kHz 立體聲（多聲道會被降成立體聲，這種檔案的數值會有差）。CUE 分軌只量自己那一段。
+3. 寫入：REPLAYGAIN_TRACK_GAIN／PEAK、REPLAYGAIN_ALBUM_GAIN／PEAK（格式「-6.25 dB」、「0.987654」）。ID3v2 寫成 TXXX（lofty 0.9 從通用標籤轉換會失敗，所以直接組 ID3v2 標籤）；MP4 寫 `----:com.apple.iTunes:` freeform；Opus 另外寫 R128_TRACK_GAIN／R128_ALBUM_GAIN（Q7.8，對 −23 LUFS）。只算單首時清掉舊的專輯值。寫入成功同時更新資料庫的四個欄位，播放馬上用新值。CUE 分軌只算不寫。
+4. 批次工具多一個「ReplayGain」：預覽只算、執行才寫，各算一次。command `replaygain_calc_cmd`，不在主執行緒跑。
+
+## 5.3 做法：E 簡繁轉換（待決定）
+
+需要詞彙級對照（預審 #16），要加詞庫套件或詞庫資料，先問使用者。
 
 ## 6. 資料變更
 
@@ -90,7 +101,9 @@ flowchart LR
 | AC8 | 自動編號、大小寫、從檔名填標籤 | `tag_plans_number_case_and_from_filename`、`filename_pattern_parsing` |
 | AC9 | BPM：8 個速度（62–174）× 兩種取樣率的節拍音軌都在 ±1 BPM 內；長音與太短的音訊回「偵測不到」 | `analysis::tests::bpm_within_one_on_generated_click_tracks`、`bpm_none_for_steady_tone_and_short_audio` |
 | AC10 | 新建與修改 .cue 後，P1-4 的解析器讀回來的分軌點、曲名、專輯一致；改既有檔先備份；指向別的檔案就不改 | `cueedit::tests::*` |
-| AC11 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
+| AC11 | ReplayGain 響度跟 ffmpeg 6.1.1 `ebur128` 相差 0.1 以內（48 kHz、44.1 kHz 立體聲、48 kHz 單聲道、兩段接起來的專輯） | `rgcalc::tests::loudness_matches_ffmpeg_ebur128_within_0_1`；參考值與產生方式在 `src-tauri/tests/fixtures/rg/` |
+| AC12 | ReplayGain 標籤寫進 MP3（TXXX）與 FLAC，P1-1 讀的鍵讀得回來；只算單首時清掉專輯值；專輯分組 | `tags_round_trip_through_p1_1_scanner_keys`、`album_grouping_and_compute_on_fixtures` |
+| AC13 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
 
 ## 8. 風險
 

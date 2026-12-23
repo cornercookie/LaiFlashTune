@@ -337,3 +337,7 @@ export interface BatchResult {
   unchanged: number;
   failed: string[];
 }
+
+/** ReplayGain 計算結果（P3-1 D）。gainDb 對 −18 LUFS。 */
+export interface RgGain { loudness: number; gainDb: number; peak: number }
+export interface RgRow { songId: number; name: string; track: RgGain | null; album: RgGain | null; error: string | null; written: boolean }
