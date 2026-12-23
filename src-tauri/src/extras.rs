@@ -153,6 +153,54 @@ pub fn list_recent(state: &DbState, limit: i64) -> Result<Vec<Song>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// 組標題的封面縮圖上限：原圖超過這個大小就不讀，避免一張超大圖拖慢清單。
+const COVER_THUMB_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const COVER_THUMB_SIZE: u32 = 64;
+
+/// 讀 `songs.cover_path` 指向的圖檔，縮成 64px JPEG，回傳 data URL（P2-1 組標題用）。
+/// 路徑只來自資料庫（掃描時寫入），仍再驗證一次是本機檔案；讀不到、太大、不是圖檔都回傳 None，不報錯。
+pub fn cover_thumb(state: &DbState, song_id: i64) -> Result<Option<String>, String> {
+    let cover: Option<String> = {
+        let conn = db_lock(state);
+        conn.query_row("SELECT cover_path FROM songs WHERE id = ?1", [song_id], |r| r.get(0))
+            .unwrap_or(None)
+    };
+    let Some(cover) = cover else { return Ok(None) };
+    let path = PathBuf::from(&cover);
+    if validate_local_path(&path).is_err() || !path.is_file() {
+        return Ok(None);
+    }
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() <= COVER_THUMB_MAX_BYTES => {}
+        _ => return Ok(None),
+    }
+    let Ok(bytes) = std::fs::read(&path) else { return Ok(None) };
+    Ok(cover_thumb_from_bytes(&bytes))
+}
+
+pub(crate) fn cover_thumb_from_bytes(bytes: &[u8]) -> Option<String> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(COVER_THUMB_SIZE, COVER_THUMB_SIZE).to_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(thumb).write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
+    Some(format!("data:image/jpeg;base64,{}", base64_encode(out.get_ref())))
+}
+
+/// 標準 base64（含 = 補位）。只用在小圖，不另外加套件。
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 /// 讀取檔案上的標籤，不改資料庫。
 pub fn read_tags(state: &DbState, song_id: i64) -> Result<TagEdit, String> {
     let conn = db_lock(state);
@@ -488,5 +536,36 @@ mod tests {
         assert_eq!((r.updated, r.failed.len()), (1, 0), "batch must not list a written song as failed: {:?}", r.failed);
         let conn = state.conn.lock().unwrap();
         assert_eq!(crate::db::search_songs(&conn, "批次歌手", 10).unwrap().total, 1);
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (input, want) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64_encode(input.as_bytes()), want);
+        }
+    }
+
+    #[test]
+    fn cover_thumb_reads_db_path_and_shrinks_to_64px() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("cover.png");
+        image::RgbImage::from_pixel(400, 300, image::Rgb([200, 10, 10])).save(&png).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        conn.execute("INSERT INTO songs (path, duration_ms, file_mtime, cover_path) VALUES ('C:/a.flac', 1, 1, ?1)", [png.to_string_lossy().to_string()]).unwrap();
+        let with = conn.last_insert_rowid();
+        conn.execute("INSERT INTO songs (path, duration_ms, file_mtime) VALUES ('C:/b.flac', 1, 1)", []).unwrap();
+        let without = conn.last_insert_rowid();
+        conn.execute("INSERT INTO songs (path, duration_ms, file_mtime, cover_path) VALUES ('C:/c.flac', 1, 1, ?1)", [dir.path().join("nope.jpg").to_string_lossy().to_string()]).unwrap();
+        let broken = conn.last_insert_rowid();
+        let state = DbState { conn: std::sync::Mutex::new(conn) };
+        let url = cover_thumb(&state, with).unwrap().expect("有封面就要回傳縮圖");
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        let raw = url.trim_start_matches("data:image/jpeg;base64,");
+        assert!(raw.len() < 8000, "縮圖應該很小：{} 字元", raw.len());
+        assert_eq!(cover_thumb(&state, without).unwrap(), None);
+        assert_eq!(cover_thumb(&state, broken).unwrap(), None, "檔案不見了回傳 None，不報錯");
+        assert_eq!(cover_thumb(&state, 9999).unwrap(), None);
+        assert_eq!(cover_thumb_from_bytes(b"not an image"), None);
     }
 }

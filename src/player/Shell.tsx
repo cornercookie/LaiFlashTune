@@ -9,7 +9,7 @@ import {
   listMusicFolders, browseFolder, addMusicFolder, takeOpenedFile, songByPath, onOpenFile,
   pickM3u, pickM3uSave, importM3u, exportM3u, smtcUpdate,
   playerSetDefaultPlayer,
-  writeTagsBatch,  listRadio, saveRadio, renameRadio, deleteRadio,
+  writeTagsBatch, coverThumb, listRadio, saveRadio, renameRadio, deleteRadio,
   classifyDrop,
   addSmartRule, listSmartRules, smartPlaylistSongs,
   playerSetReplayGainMode, playerSetVolumeNormalization, playerSetRgPreampHas, playerSetRgPreampNone, playerSetAlbumContext,
@@ -17,6 +17,10 @@ import {
   playerSetFadeSettings, playerSetGapMs, playerSetSilenceRemoval,
 } from '../lib/api';
 import { TrackTable, type SortKey } from './TrackTable';
+import { ViewSettings } from './ViewSettings';
+import {
+  buildRows, cloneView, parseViewConfig, rowKey, sortSongs, viewKey, DEFAULT_VIEW, type ColumnKey, type ViewConfig,
+} from './listView';
 import { ConvertView, EqPanel, RadioView, SettingsView, TagView } from './Tools';
 import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
@@ -111,8 +115,18 @@ export default function Shell() {
   const [facet, setFacet] = useState<string | null>(null);
   const [facets, setFacets] = useState<{ key: string; count: number }[]>([]);
   const [songs, setSongs] = useState<Song[]>([]);
-  const [itemIds, setItemIds] = useState<Record<number, number>>({});
-  const [itemOrder, setItemOrder] = useState<number[]>([]);
+  // 顯示設定（P2-1）：目前清單用的設定、全域預設、收合中的組、封面縮圖快取。
+  const [listView, setListView] = useState<ViewConfig>(DEFAULT_VIEW);
+  const [defaultView, setDefaultView] = useState<ViewConfig>(DEFAULT_VIEW);
+  const [listViewKey, setListViewKey] = useState(viewKey(null));
+  const [viewOpen, setViewOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState<Record<string, string[]>>({});
+  const [covers, setCovers] = useState<Record<number, string | null>>({});
+  const coverPending = useRef(new Set<number>());
+  const defaultViewRef = useRef<ViewConfig>(DEFAULT_VIEW);
+  defaultViewRef.current = defaultView;
+  // 啟動讀到預設之後重新套一次目前清單的設定。
+  const [viewEpoch, setViewEpoch] = useState(0);
   const [scrollNonce, setScrollNonce] = useState(0);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -228,7 +242,6 @@ export default function Shell() {
   const miniRef = useRef(false);
   const selectedRef = useRef<number[]>([]);
   const playlistIdRef = useRef<number | null>(null);
-  const itemIdsRef = useRef<Record<number, number>>({});
   const shownRef = useRef<Song[]>([]);
   const playSongRef = useRef<(song: Song, list?: Song[]) => Promise<void>>(async () => {});
   const openPlaylistRef = useRef<(id: number, name?: string) => Promise<void>>(async () => {});
@@ -273,15 +286,12 @@ export default function Shell() {
     const q = query.trim().toLowerCase();
     const filtered = q && view !== 'all' ? list.filter((s) => `${s.title} ${s.artist} ${s.album} ${s.path}`.toLowerCase().includes(q)) : list;
     if (view === 'recent' || view === 'queue' || view === 'playlist' || (view === 'albums' && facet)) return filtered;
-    const dir = sortDir === 'asc' ? 1 : -1;
-    return [...filtered].sort((a, b) => {
-      const numeric = sortKey === 'duration_ms' || sortKey === 'play_count' || sortKey === 'file_mtime';
-      const av = numeric ? (a[sortKey] || 0) : (a[sortKey] || '');
-      const bv = numeric ? (b[sortKey] || 0) : (b[sortKey] || '');
-      return av < bv ? -dir : av > bv ? dir : 0;
-    });
-  }, [songs, queue, view, query, sortKey, sortDir]);
-  const totalMs = shown.reduce((n, s) => n + (s.duration_ms || 0), 0);
+    return sortSongs(filtered, sortKey, sortDir);
+  }, [songs, queue, view, query, sortKey, sortDir, facet]);
+  // 分組後攤平的列；`ordered` 是依分組排好、全部展開的曲目順序，播放、選取範圍、拖曳都用它。
+  const collapsedSet = useMemo(() => new Set(collapsed[listViewKey] ?? []), [collapsed, listViewKey]);
+  const { rows: tableRows, ordered } = useMemo(() => buildRows(shown, listView, collapsedSet), [shown, listView, collapsedSet]);
+  const totalMs = ordered.reduce((n, s) => n + (s.duration_ms || 0), 0);
 
   const loadAll = useCallback(async (reset = true) => {
     const off = reset ? 0 : offset;
@@ -332,35 +342,50 @@ export default function Shell() {
     const rules = await listSmartRules(id).catch(() => []);
     if (rules.length) {
       setSmartList(true);
-      setItemIds({});
-      setItemOrder([]);
       setSongs(await smartPlaylistSongs(id, 500, 0));
       setHasMore(false);
       return;
     }
     setSmartList(false);
     const items = await listPlaylistItems(id);
-    const map: Record<number, number> = {};
-    const ids: number[] = [];
+    // 每一列帶著自己的 playlist_items.id；同一首出現兩次也分得開（P2 預審 #3）。
     const list = items.flatMap((i) => {
-      if (i.song) {
-        map[i.song.id] = i.id;
-        ids.push(i.id);
-        return [i.song];
-      }
+      if (i.song) return [{ ...i.song, item_id: i.id }];
       const flat = i as unknown as Song & { song_id?: number };
       if (!flat.path) return [];
-      const song = { ...flat, id: flat.song_id || i.song_id || flat.id };
-      map[song.id] = i.id;
-      ids.push(i.id);
-      return [song];
+      return [{ ...flat, id: flat.song_id || i.song_id || flat.id, item_id: i.id }];
     });
-    setItemIds(map);
-    setItemOrder(ids);
     setSongs(list);
     setHasMore(false);
   };
   openPlaylistRef.current = openPlaylist;
+
+  // 顯示設定：歌單用自己的 playlist_view:<id>，沒有就用預設；其他清單一律用預設 playlist_view:default。
+  const viewSaveTimer = useRef<number | null>(null);
+  const changeListView = (next: ViewConfig, immediate = true) => {
+    setListView(next);
+    if (listViewKey === viewKey(null)) setDefaultView(next);
+    if (viewSaveTimer.current) window.clearTimeout(viewSaveTimer.current);
+    const key = listViewKey;
+    const save = () => { saveConfig(key, JSON.stringify(next)).catch((e) => setEngineError(String(e))); };
+    // 拖欄寬時每一格都會呼叫，等手停下來再寫，不要密集寫隨身碟。
+    if (immediate) save(); else viewSaveTimer.current = window.setTimeout(save, 500);
+  };
+  useEffect(() => {
+    const key = view === 'playlist' && playlistId ? viewKey(playlistId) : viewKey(null);
+    let gone = false;
+    setSelected([]);
+    getConfig(key).then((raw) => {
+      if (gone) return;
+      setListViewKey(key);
+      setListView(parseViewConfig(raw, defaultViewRef.current));
+    }).catch(() => {
+      if (gone) return;
+      setListViewKey(key);
+      setListView(cloneView(defaultViewRef.current));
+    });
+    return () => { gone = true; };
+  }, [view, playlistId, viewEpoch]);
 
   const pinTab = (tab: OpenTab) => {
     setTabs((cur) => {
@@ -417,6 +442,10 @@ export default function Shell() {
       try {
         const pls = await listPlaylists();
         setPlaylists(pls);
+        const savedDefault = parseViewConfig(await getConfig(viewKey(null)).catch(() => null));
+        defaultViewRef.current = savedDefault;
+        setDefaultView(savedDefault);
+        setViewEpoch((n) => n + 1);
         try {
           const rawTabs = await getConfig('playlist_tabs');
           const ids = JSON.parse(rawTabs || '[]') as number[];
@@ -983,7 +1012,7 @@ export default function Shell() {
       }
       if (e.code === 'Enter' && tag !== 'BUTTON') {
         const id = selectedRef.current[0];
-        const song = shownRef.current.find((row) => row.id === id);
+        const song = shownRef.current.find((row) => rowKey(row) === id);
         if (song) {
           e.preventDefault();
           void playSongRef.current(song, shownRef.current);
@@ -992,12 +1021,12 @@ export default function Shell() {
       if (e.code === 'Delete' && viewRef.current === 'playlist' && playlistIdRef.current) {
         e.preventDefault();
         const pid = playlistIdRef.current;
-        const ids = selectedRef.current;
-        const map = itemIdsRef.current;
+        const ids = new Set(selectedRef.current);
+        const rows = shownRef.current.filter((row) => row.item_id && ids.has(rowKey(row)));
         void (async () => {
           let removed = 0;
-          for (const id of ids) {
-            const itemId = map[id];
+          for (const row of rows) {
+            const itemId = row.item_id;
             if (!itemId) continue;
             await removeFromPlaylist(itemId);
             removed += 1;
@@ -1165,10 +1194,10 @@ export default function Shell() {
   };
 
   const actedSongs = (song: Song) => {
-    if (!selected.includes(song.id)) return [song];
+    if (!selected.includes(rowKey(song))) return [song];
     const picked = new Set(selected);
-    const ordered = shown.filter((row) => picked.has(row.id));
-    return ordered.length ? ordered : [song];
+    const rows = ordered.filter((row) => picked.has(rowKey(row)));
+    return rows.length ? rows : [song];
   };
 
   const putQueue = (targets: Song[], where: 'next' | 'end') => {
@@ -1179,22 +1208,19 @@ export default function Shell() {
     setQueue(next);
   };
 
+  // from／to 是畫面上（依分組攤平後）的位置。依專輯分組時，寫回的順序就是畫面上的順序。
   const reorderPlaylist = async (from: number, to: number) => {
     if (view !== 'playlist' || playlistId == null || query.trim() || from === to) return;
-    if (itemOrder.length !== songs.length || from < 0 || to < 0 || from >= songs.length || to >= songs.length) {
+    if (ordered.some((row) => !row.item_id) || from < 0 || to < 0 || from >= ordered.length || to >= ordered.length) {
       setEngineError('歌單順序對不上，請重新打開這個歌單');
       return;
     }
-    const nextSongs = songs.slice();
-    const nextIds = itemOrder.slice();
-    const [movedSong] = nextSongs.splice(from, 1);
-    const [movedId] = nextIds.splice(from, 1);
-    nextSongs.splice(to, 0, movedSong);
-    nextIds.splice(to, 0, movedId);
-    setSongs(nextSongs);
-    setItemOrder(nextIds);
+    const next = ordered.slice();
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    setSongs(next);
     try {
-      await updatePlaylistOrder(playlistId, nextIds);
+      await updatePlaylistOrder(playlistId, next.map((row) => row.item_id as number));
     } catch (e) {
       setEngineError(e instanceof Error ? e.message : String(e));
       await openPlaylist(playlistId);
@@ -1373,8 +1399,7 @@ export default function Shell() {
   viewRef.current = view;
   selectedRef.current = selected;
   playlistIdRef.current = playlistId;
-  itemIdsRef.current = itemIds;
-  shownRef.current = shown;
+  shownRef.current = ordered;
   const activeTabKey = view === 'playlist' && playlistId ? `pl-${playlistId}` : view === 'recent' ? 'recent' : view === 'queue' ? 'queue' : view === 'all' && !facet ? 'all' : '';
 
   const toggleMini = async () => {
@@ -1424,7 +1449,7 @@ export default function Shell() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-[#12110f] text-[#f4f0e8]" onClick={() => { setMenu(null); setPlMenu(null); }} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
+    <div className="h-screen flex flex-col bg-[#12110f] text-[#f4f0e8]" onClick={() => { setMenu(null); setPlMenu(null); setViewOpen(false); }} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
       <header className="shrink-0 border-b border-[#2a2723] px-5 py-2">
         <div className="flex items-center gap-4 min-w-0">
           <div className="min-w-0 flex-1">
@@ -1602,6 +1627,7 @@ export default function Shell() {
                   }
                 }} />
                 <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={jumpToPlaying}>回到正在播放</button>
+                <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${viewOpen ? 'text-[#e23b2f]' : ''}`} aria-pressed={viewOpen} onClick={(e) => { e.stopPropagation(); setViewOpen((v) => !v); }}>顯示</button>
                 {view === 'queue' && (
                   <>
                     <input className="field shrink-0" style={{ width: 112 }} aria-label="佇列歌單名稱" placeholder="歌單名稱" value={queueName} onChange={(e) => setQueueName(e.target.value)} />
@@ -1639,10 +1665,10 @@ export default function Shell() {
                 }}>掃描資料夾</button>
               </div>
               <TrackTable
-                songs={shown} activeId={activeId} playing={playing} selected={selected} sortKey={sortKey} sortDir={sortDir}
+                rows={tableRows} view={listView} activeId={activeId} playing={playing} selected={selected} sortKey={sortKey} sortDir={sortDir}
                 onSort={(k) => {
                   const nextDir = sortKey !== k
-                    ? (k === 'file_mtime' || k === 'play_count' ? 'desc' : 'asc')
+                    ? (k === 'file_mtime' || k === 'play_count' || k === 'last_played_at' ? 'desc' : 'asc')
                     : (sortDir === 'asc' ? 'desc' : 'asc');
                   setSortKey(k);
                   setSortDir(nextDir);
@@ -1655,20 +1681,36 @@ export default function Shell() {
                   }
                 }}
                 onSelect={(song, e) => {
+                  const key = rowKey(song);
                   if (e.shiftKey && selected.length) {
-                    const ids = shown.map((s) => s.id);
-                    const a = ids.indexOf(selected[0]);
-                    const b = ids.indexOf(song.id);
+                    const keys = ordered.map(rowKey);
+                    const a = keys.indexOf(selected[0]);
+                    const b = keys.indexOf(key);
                     const [lo, hi] = a < b ? [a, b] : [b, a];
-                    setSelected(ids.slice(lo, hi + 1));
-                  } else if (e.ctrlKey) setSelected((cur) => cur.includes(song.id) ? cur.filter((id) => id !== song.id) : [...cur, song.id]);
-                  else setSelected([song.id]);
+                    setSelected(a < 0 ? [key] : keys.slice(lo, hi + 1));
+                  } else if (e.ctrlKey) setSelected((cur) => cur.includes(key) ? cur.filter((id) => id !== key) : [...cur, key]);
+                  else setSelected([key]);
                 }}
-                onPlay={(song) => playSong(song, shown)}
+                onPlay={(song) => playSong(song, ordered)}
                 onContext={(song, x, y) => setMenu({ song, x, y })}
                 onNearEnd={() => { if (view === 'all' && hasMore && !query) loadAll(false); }}
                 scrollNonce={scrollNonce}
-                onReorder={smartList ? undefined : view === 'playlist' && !query.trim() ? reorderPlaylist : view === 'queue' && !query.trim() ? reorderQueue : undefined}
+                onReorder={smartList || query.trim() ? undefined
+                  : view === 'playlist' && (listView.group === 'none' || listView.group === 'album') ? reorderPlaylist
+                  : view === 'queue' && listView.group === 'none' ? reorderQueue : undefined}
+                onToggleGroup={(key) => setCollapsed((cur) => {
+                  const list = cur[listViewKey] ?? [];
+                  return { ...cur, [listViewKey]: list.includes(key) ? list.filter((k) => k !== key) : [...list, key] };
+                })}
+                onResize={(key, px) => changeListView({ ...listView, widths: { ...listView.widths, [key]: px } }, false)}
+                cover={(id) => covers[id]}
+                onNeedCover={(id) => {
+                  if (coverPending.current.has(id)) return;
+                  coverPending.current.add(id);
+                  coverThumb(id)
+                    .then((url) => setCovers((cur) => ({ ...cur, [id]: url })))
+                    .catch(() => setCovers((cur) => ({ ...cur, [id]: null })));
+                }}
               />
             </>
           )}
@@ -1855,12 +1897,11 @@ export default function Shell() {
               setMenu(null);
             }}>加入「{pl.name}」{many}</button>
           ))}
-          {view === 'playlist' && targets.some((song) => itemIds[song.id]) && (
+          {view === 'playlist' && targets.some((song) => song.item_id) && (
             <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
               try {
                 for (const song of targets) {
-                  const itemId = itemIds[song.id];
-                  if (itemId) await removeFromPlaylist(itemId);
+                  if (song.item_id) await removeFromPlaylist(song.item_id);
                 }
                 if (playlistId) await openPlaylist(playlistId);
               } catch (e) {
@@ -1874,6 +1915,20 @@ export default function Shell() {
         </div>
         );
       })()}
+      {viewOpen && !tool && (
+        <ViewSettings
+          view={listView}
+          scopeLabel={listViewKey === viewKey(null) ? '所有清單（預設）' : '這個歌單'}
+          onChange={(next) => changeListView(next)}
+          onSaveDefault={listViewKey === viewKey(null) ? undefined : () => {
+            const next = cloneView(listView);
+            setDefaultView(next);
+            saveConfig(viewKey(null), JSON.stringify(next)).catch((e) => setEngineError(String(e)));
+          }}
+          onReset={() => changeListView(listViewKey === viewKey(null) ? cloneView(DEFAULT_VIEW) : cloneView(defaultView))}
+          onClose={() => setViewOpen(false)}
+        />
+      )}
       {plMenu && (
         <div className="fixed z-20 bg-[#1c1b18] border border-[#3a3632] text-sm min-w-[200px]" style={{ left: plMenu.x, top: plMenu.y }} onClick={(e) => e.stopPropagation()}>
           <form className="px-3 py-2 space-y-2" onSubmit={async (e) => {

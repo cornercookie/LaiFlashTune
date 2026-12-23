@@ -483,7 +483,8 @@ pub fn list_songs(
 ) -> rusqlite::Result<Vec<Song>> {
     let order = if order_dir.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" };
     let col = match order_by {
-        "title" | "artist" | "album" | "genre" | "year" | "duration_ms" | "play_count" | "path" | "file_mtime" | "added_at" | "last_played_at" => order_by,
+        "title" | "artist" | "album" | "genre" | "year" | "duration_ms" | "play_count" | "path" | "file_mtime" | "added_at" | "last_played_at"
+        | "album_artist" | "format" | "bitrate" | "sample_rate" | "track_number" => order_by,
         _ => "title",
     };
     let sql = format!(

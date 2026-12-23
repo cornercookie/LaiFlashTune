@@ -62,7 +62,8 @@
     "allow-take-opened-file-cmd", "allow-song-by-path-cmd",
     "allow-smtc-update-cmd", "allow-pick-m3u-cmd",
     "allow-pick-m3u-save-cmd", "allow-import-m3u-cmd",
-    "allow-export-m3u-cmd"
+    "allow-export-m3u-cmd",
+    "allow-cover-thumb-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -90,6 +91,7 @@
     "list_radio_cmd", "save_radio_cmd", "rename_radio_cmd", "delete_radio_cmd",
     "classify_drop_cmd", "reveal_in_explorer_cmd", "browse_folder_cmd", "take_opened_file_cmd",
     "song_by_path_cmd", "smtc_update_cmd", "pick_m3u_cmd", "pick_m3u_save_cmd",
-    "import_m3u_cmd", "export_m3u_cmd"
+    "import_m3u_cmd", "export_m3u_cmd",
+    "cover_thumb_cmd"
   ]
 }

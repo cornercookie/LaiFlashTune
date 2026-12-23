@@ -29,6 +29,8 @@ export interface Song {
   cue_path?: string | null;
   start_ms: number;
   end_ms: number;
+  /** 只在歌單檢視裡有：這一列的 playlist_items.id。同一首可以在歌單裡出現多次。 */
+  item_id?: number;
 }
 
 export interface Playlist {

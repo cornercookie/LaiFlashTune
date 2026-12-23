@@ -1093,6 +1093,12 @@ pub fn read_tags_cmd(state: State<'_, DbState>, song_id: i64) -> Result<crate::m
     crate::extras::read_tags(&state, song_id)
 }
 
+/// 組標題用的封面縮圖（data URL）；沒有封面回傳 null。
+#[tauri::command]
+pub fn cover_thumb_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<String>, String> {
+    crate::extras::cover_thumb(&state, song_id)
+}
+
 /// 寫入檔案標籤並更新資料庫。
 #[tauri::command]
 pub fn write_tags_cmd(state: State<'_, DbState>, edit: crate::models::TagEdit) -> Result<(), String> {

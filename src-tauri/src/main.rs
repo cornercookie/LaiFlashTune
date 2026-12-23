@@ -223,6 +223,7 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::cover_thumb_cmd,
                 ])
         .run(tauri::generate_context!())
         .expect("錯誤：無法啟動 Tauri 應用程式");

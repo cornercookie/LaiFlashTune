@@ -43,6 +43,8 @@ const COMMANDS: &[&str] = &[
     "classify_drop_cmd", "reveal_in_explorer_cmd", "browse_folder_cmd", "take_opened_file_cmd",
     "song_by_path_cmd", "smtc_update_cmd", "pick_m3u_cmd", "pick_m3u_save_cmd",
     "import_m3u_cmd", "export_m3u_cmd",
+    // 封面
+    "cover_thumb_cmd",
 ];
 
 fn main() {

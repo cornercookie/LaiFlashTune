@@ -6,7 +6,8 @@
 flowchart TB
   subgraph FE["前端 src/"]
     Shell["player/Shell.tsx<br/>主畫面、播放流程、模式判斷、工作階段"]
-    Table["player/TrackTable.tsx<br/>虛擬捲動清單"]
+    Table["player/TrackTable.tsx<br/>虛擬捲動清單（組標題列＋曲目列）"]
+    View["player/listView.ts · ViewSettings.tsx<br/>分組、欄位、顯示設定"]
     Tools["player/Tools.tsx<br/>音效面板、電台、標籤、轉檔、設定"]
     Logic["player/eq.ts · fx.ts · session.ts · openWithRestore.ts<br/>純函式（有 node 測試）"]
     API["lib/api.ts<br/>所有 invoke 的唯一出口"]
@@ -25,6 +26,7 @@ flowchart TB
   Shell --> API
   Tools --> API
   Shell --> Logic
+  Shell --> View
   API --> Cmd
   Cmd --> Player --> Dsp
   Player --> Dec
@@ -45,7 +47,7 @@ flowchart TB
 | 工作階段 | 組出 `session` JSON、決定寫入時機（暫停、切歌、關閉、每 5 秒一次位置） | `save_config_cmd` 存進 `app_config` |
 | 等化器與音效 | 面板、預設、情境、自動套用的比對（`fx.ts` `pickAutoPreset`）、曲風建議。用快照的 `eqSampleRateHz` 判定停用推桿並請求同率曲線 | `EqShared` 參數、濾波器設計（`design_gains`）、`DspSource`、`player_status` 發布等化器實際取樣率、`eq_response_cmd` 依指定取樣率算頻率響應 |
 | 曲庫 | 檢視切換、排序鍵、搜尋框、虛擬捲動 | 掃描、標籤與封面縮圖、缺檔標記、搜尋（FTS5）、facet 統計 |
-| 歌單 | 頁籤、拖曳排序、多選、右鍵選單 | CRUD、排序寫入（用 `playlist_items.id`）、智慧歌單規則與查詢、m3u 匯入匯出 |
+| 歌單 | 頁籤、拖曳排序、多選、右鍵選單、分組與顯示設定（`listView.ts`，每列以 `item_id` 區分） | CRUD、排序寫入（用 `playlist_items.id`）、智慧歌單規則與查詢、m3u 匯入匯出 |
 | 歌詞 | 目前句計算（加上偏移）、貼上 LRC | 讀資料庫、同資料夾的 `.lrc`、解析、偏移儲存 |
 | 標籤／轉檔 | 表單、批次欄位限制的畫面 | lofty 寫入、批次結果逐一回報、ffmpeg 轉檔 |
 | 電台 | 書籤畫面、貼上網址 | `radio_stations` CRUD、ffmpeg 串流、ICY 標題 |

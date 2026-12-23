@@ -51,6 +51,12 @@ flowchart LR
 
 兩個權限皆已加入 `capabilities/default.json` 的 `permissions` 陣列與 `commands` 清單中，並對應 `build.rs` 的 `COMMANDS` 常數宣告，符合 Tauri v2 capability 機制（宣告後必須在 capability 列出）。
 
+### P2 新增的 command
+
+| command | 備註 |
+|---|---|
+| `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
+
 ## 不可信的輸入與現有防護
 
 | 來源 | 風險 | 現有防護 | 尚未處理 |

@@ -57,6 +57,8 @@ export const getSongs = (limit: number, offset: number, orderBy: string, orderDi
   invokeCmd<Song[]>('get_songs', { limit, offset, orderBy, orderDir });
 export const searchSongs = (query: string, limit: number) =>
   invokeCmd<{ songs: Song[]; total: number }>('search_songs_cmd', { query, limit });
+/** 組標題用的封面縮圖（64px JPEG 的 data URL）；沒有封面回傳 null。 */
+export const coverThumb = (songId: number) => invokeCmd<string | null>('cover_thumb_cmd', { songId });
 export const getSong = (id: number) => invokeCmd<Song | null>('get_song_cmd', { id });
 export const songPlayed = (id: number) => invokeCmd('song_played', { id });
 export const recordHistory = (id: number) => invokeCmd('record_history', { id });
