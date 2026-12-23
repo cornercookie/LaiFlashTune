@@ -92,6 +92,9 @@ pub struct Playlist {
     pub sort_order: i32,
     pub created_at: Option<String>,
     pub is_smart: i32,
+    /// 1 = 鎖定，不能改內容（P2-2）。
+    #[serde(default)]
+    pub locked: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

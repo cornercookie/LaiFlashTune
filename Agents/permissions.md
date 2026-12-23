@@ -55,6 +55,7 @@ flowchart LR
 
 | command | 備註 |
 |---|---|
+| `set_playlist_locked_cmd`、`dedupe_playlist_cmd`、`similar_playlist_items_cmd`、`remove_missing_from_playlist_cmd` | 只動 `playlists`／`playlist_items`，參數是 id；改內容的先檢查鎖定 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
 
 ## 不可信的輸入與現有防護

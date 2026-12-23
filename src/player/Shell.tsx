@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
+import { Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot } from '../types';
 import {
   addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
@@ -18,6 +18,8 @@ import {
 } from '../lib/api';
 import { TrackTable, type SortKey } from './TrackTable';
 import { ViewSettings } from './ViewSettings';
+import { PlaylistTools } from './PlaylistTools';
+import { filterAcross } from './playlistTools';
 import {
   buildRows, cloneView, parseViewConfig, rowKey, sortSongs, viewKey, DEFAULT_VIEW, type ColumnKey, type ViewConfig,
 } from './listView';
@@ -120,6 +122,10 @@ export default function Shell() {
   const [defaultView, setDefaultView] = useState<ViewConfig>(DEFAULT_VIEW);
   const [listViewKey, setListViewKey] = useState(viewKey(null));
   const [viewOpen, setViewOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  // 在所有開著的歌單裡找（P2-2 預審 #6）。
+  const [searchAll, setSearchAll] = useState(false);
+  const [acrossRows, setAcrossRows] = useState<Song[]>([]);
   const [collapsed, setCollapsed] = useState<Record<string, string[]>>({});
   const [covers, setCovers] = useState<Record<number, string | null>>({});
   const coverPending = useRef(new Set<number>());
@@ -282,12 +288,13 @@ export default function Shell() {
   const fileName = active?.path?.split(/[/\\]/).pop() || '';
   const playingName = radioTitle || fileName || active?.title || '未選擇';
   const shown = useMemo(() => {
+    if (view === 'playlist' && searchAll && query.trim()) return acrossRows;
     const list = view === 'queue' ? queue : songs;
     const q = query.trim().toLowerCase();
     const filtered = q && view !== 'all' ? list.filter((s) => `${s.title} ${s.artist} ${s.album} ${s.path}`.toLowerCase().includes(q)) : list;
     if (view === 'recent' || view === 'queue' || view === 'playlist' || (view === 'albums' && facet)) return filtered;
     return sortSongs(filtered, sortKey, sortDir);
-  }, [songs, queue, view, query, sortKey, sortDir, facet]);
+  }, [songs, queue, view, query, sortKey, sortDir, facet, searchAll, acrossRows]);
   // 分組後攤平的列；`ordered` 是依分組排好、全部展開的曲目順序，播放、選取範圍、拖曳都用它。
   const collapsedSet = useMemo(() => new Set(collapsed[listViewKey] ?? []), [collapsed, listViewKey]);
   const { rows: tableRows, ordered } = useMemo(() => buildRows(shown, listView, collapsedSet), [shown, listView, collapsedSet]);
@@ -386,6 +393,22 @@ export default function Shell() {
     });
     return () => { gone = true; };
   }, [view, playlistId, viewEpoch]);
+
+  useEffect(() => {
+    if (!(view === 'playlist' && searchAll && query.trim())) return;
+    let gone = false;
+    const ids = tabs.filter((t) => t.kind === 'playlist' && t.playlistId).map((t) => t.playlistId as number)
+      .filter((id) => !playlists.find((pl) => pl.id === id)?.is_smart);
+    (async () => {
+      const lists = [];
+      for (const id of ids) {
+        const items = await listPlaylistItems(id).catch(() => []);
+        lists.push({ playlistId: id, rows: items.flatMap((i) => i.song ? [{ ...i.song, item_id: i.id }] : []) });
+      }
+      if (!gone) setAcrossRows(filterAcross(lists, query));
+    })();
+    return () => { gone = true; };
+  }, [view, searchAll, query, tabs, playlists]);
 
   const pinTab = (tab: OpenTab) => {
     setTabs((cur) => {
@@ -1335,6 +1358,8 @@ export default function Shell() {
     setScrollNonce((n) => n + 1);
   };
 
+  const currentPlaylist = view === 'playlist' && playlistId ? playlists.find((pl) => pl.id === playlistId) ?? null : null;
+  const plLocked = !!currentPlaylist?.locked;
   const userPlaylists = playlists.filter((pl) => pl.name !== '全部歌曲' && pl.name !== '最近播放');
 
   const pushVolume = (slider: number, mute: boolean) => {
@@ -1449,7 +1474,7 @@ export default function Shell() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-[#12110f] text-[#f4f0e8]" onClick={() => { setMenu(null); setPlMenu(null); setViewOpen(false); }} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
+    <div className="h-screen flex flex-col bg-[#12110f] text-[#f4f0e8]" onClick={() => { setMenu(null); setPlMenu(null); setViewOpen(false); setToolsOpen(false); }} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
       <header className="shrink-0 border-b border-[#2a2723] px-5 py-2">
         <div className="flex items-center gap-4 min-w-0">
           <div className="min-w-0 flex-1">
@@ -1589,7 +1614,7 @@ export default function Shell() {
                 const label = tab.kind === 'playlist' ? (playlists.find((row) => row.id === tab.playlistId)?.name || tab.name) : tab.name;
                 return (
                   <div key={tab.key} className="flex items-center shrink-0">
-                    <button type="button" className={`tab ${tab.key === activeTabKey ? 'is-on' : ''}`} onClick={() => { void openTab(tab); }}>{label}</button>
+                    <button type="button" className={`tab ${tab.key === activeTabKey ? 'is-on' : ''}`} onClick={() => { void openTab(tab); }}>{tab.kind === 'playlist' && playlists.find((row) => row.id === tab.playlistId)?.locked ? <Lock size={11} className="inline mr-1 -mt-0.5" aria-label="已鎖定" /> : null}{label}</button>
                     {tab.kind !== 'all' && <button type="button" className="tab-x" aria-label={`關閉${label}`} title="關閉頁籤，不刪歌單" onClick={() => closeTab(tab.key)}>×</button>}
                   </div>
                 );
@@ -1610,7 +1635,7 @@ export default function Shell() {
             <>
               <div className="px-5 py-3 border-b border-[#2a2723] flex flex-wrap gap-x-3 gap-y-2 items-center">
                 {view === 'recent' && <span className="shrink-0 text-xs text-[#e23b2f]">最近播放，新的在上</span>}
-                {view === 'playlist' && <span className="shrink-0 text-xs text-[#8a847a]">{smartList ? '智慧歌單，開頁籤時重算，不能拖曳' : query.trim() ? '篩選時不能排序' : '拖曳列可調整順序'}</span>}
+                {view === 'playlist' && <span className="shrink-0 text-xs text-[#8a847a]">{smartList ? '智慧歌單，開頁籤時重算，不能拖曳' : plLocked ? '已鎖定，不能改內容' : query.trim() ? '篩選時不能排序' : '拖曳列可調整順序'}</span>}
                 {view === 'queue' && <span className="shrink-0 text-xs text-[#8a847a]">拖曳列可調整佇列。下一首先播佇列</span>}
                 {view === 'all' && searchNote && <span className="shrink-0 text-xs text-[#e23b2f]">{searchNote}</span>}
                 <input id="filter" className="field flex-[1_1_180px] min-w-0" placeholder="篩選歌名、歌手、專輯，或搜尋曲庫" value={query} onChange={async (e) => {
@@ -1627,7 +1652,16 @@ export default function Shell() {
                   }
                 }} />
                 <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={jumpToPlaying}>回到正在播放</button>
-                <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${viewOpen ? 'text-[#e23b2f]' : ''}`} aria-pressed={viewOpen} onClick={(e) => { e.stopPropagation(); setViewOpen((v) => !v); }}>顯示</button>
+                {view === 'playlist' && !smartList && (
+                  <label className="shrink-0 flex items-center gap-1 text-xs text-[#8a847a]">
+                    <input type="checkbox" checked={searchAll} onChange={(e) => setSearchAll(e.target.checked)} />
+                    篩選所有開著的歌單
+                  </label>
+                )}
+                {view === 'playlist' && !smartList && currentPlaylist && (
+                  <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${toolsOpen ? 'text-[#e23b2f]' : ''}`} aria-pressed={toolsOpen} onClick={(e) => { e.stopPropagation(); setViewOpen(false); setToolsOpen((v) => !v); }}>歌單工具</button>
+                )}
+                <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${viewOpen ? 'text-[#e23b2f]' : ''}`} aria-pressed={viewOpen} onClick={(e) => { e.stopPropagation(); setToolsOpen(false); setViewOpen((v) => !v); }}>顯示</button>
                 {view === 'queue' && (
                   <>
                     <input className="field shrink-0" style={{ width: 112 }} aria-label="佇列歌單名稱" placeholder="歌單名稱" value={queueName} onChange={(e) => setQueueName(e.target.value)} />
@@ -1695,7 +1729,7 @@ export default function Shell() {
                 onContext={(song, x, y) => setMenu({ song, x, y })}
                 onNearEnd={() => { if (view === 'all' && hasMore && !query) loadAll(false); }}
                 scrollNonce={scrollNonce}
-                onReorder={smartList || query.trim() ? undefined
+                onReorder={smartList || query.trim() || plLocked ? undefined
                   : view === 'playlist' && (listView.group === 'none' || listView.group === 'album') ? reorderPlaylist
                   : view === 'queue' && listView.group === 'none' ? reorderQueue : undefined}
                 onToggleGroup={(key) => setCollapsed((cur) => {
@@ -1886,7 +1920,7 @@ export default function Shell() {
           )}
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { putQueue(targets, 'next'); setMenu(null); }}>下一首播放{many}</button>
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { putQueue(targets, 'end'); setMenu(null); }}>加入佇列{many}</button>
-          {userPlaylists.map((pl) => (
+          {userPlaylists.filter((pl) => !pl.locked).map((pl) => (
             <button key={pl.id} className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
               try {
                 for (const song of targets) await addSongToPlaylist({ playlist_id: pl.id, song_id: song.id, position: 0 });
@@ -1897,7 +1931,7 @@ export default function Shell() {
               setMenu(null);
             }}>加入「{pl.name}」{many}</button>
           ))}
-          {view === 'playlist' && targets.some((song) => song.item_id) && (
+          {view === 'playlist' && !plLocked && !searchAll && targets.some((song) => song.item_id) && (
             <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
               try {
                 for (const song of targets) {
@@ -1915,6 +1949,19 @@ export default function Shell() {
         </div>
         );
       })()}
+      {toolsOpen && !tool && currentPlaylist && !smartList && (
+        <PlaylistTools
+          playlist={currentPlaylist}
+          rows={songs}
+          onChanged={async () => {
+            setPlaylists(await listPlaylists());
+            await openPlaylist(currentPlaylist.id);
+          }}
+          onMessage={(text) => { setEngineError(''); setScan(text); }}
+          onError={(text) => setEngineError(text)}
+          onClose={() => setToolsOpen(false)}
+        />
+      )}
       {viewOpen && !tool && (
         <ViewSettings
           view={listView}

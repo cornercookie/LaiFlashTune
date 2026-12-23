@@ -396,6 +396,7 @@ pub fn add_song_to_playlist_cmd(
     item: NewPlaylistItem,
 ) -> Result<i64, String> {
     let conn = db_lock(&state);
+    crate::db::ensure_unlocked(&conn, item.playlist_id)?;
     add_song_to_playlist(&conn, &item).map_err(|e| e.to_string())
 }
 
@@ -411,6 +412,9 @@ pub fn list_playlist_items_cmd(
 #[tauri::command]
 pub fn remove_from_playlist_cmd(state: State<'_, DbState>, item_id: i64) -> Result<(), String> {
     let conn = db_lock(&state);
+    if let Some(pid) = crate::db::item_playlist(&conn, item_id).map_err(|e| e.to_string())? {
+        crate::db::ensure_unlocked(&conn, pid)?;
+    }
     remove_from_playlist(&conn, item_id).map_err(|e| e.to_string())
 }
 
@@ -420,7 +424,39 @@ pub fn update_playlist_order_cmd(
     update: PlaylistOrderUpdate,
 ) -> Result<(), String> {
     let mut conn = db_lock(&state);
+    crate::db::ensure_unlocked(&conn, update.playlist_id)?;
     update_playlist_order(&mut *conn, &update).map_err(|e| e.to_string())
+}
+
+/// 鎖定或解鎖歌單（P2-2）。
+#[tauri::command]
+pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool) -> Result<(), String> {
+    let conn = db_lock(&state);
+    crate::db::set_playlist_locked(&conn, id, locked).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 移除同一首歌重複出現的項目，回傳移除幾筆。
+#[tauri::command]
+pub fn dedupe_playlist_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<usize, String> {
+    let mut conn = db_lock(&state);
+    crate::db::ensure_unlocked(&conn, playlist_id)?;
+    crate::db::remove_exact_duplicates(&mut *conn, playlist_id).map_err(|e| e.to_string())
+}
+
+/// 列出疑似重複（同曲名＋歌手、長度差 2 秒內、不同檔案）的分組，不刪。
+#[tauri::command]
+pub fn similar_playlist_items_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<Vec<Vec<PlaylistItem>>, String> {
+    let conn = db_lock(&state);
+    crate::db::similar_playlist_items(&conn, playlist_id).map_err(|e| e.to_string())
+}
+
+/// 只從這個歌單移除缺檔的項目，回傳移除幾筆。
+#[tauri::command]
+pub fn remove_missing_from_playlist_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<usize, String> {
+    let conn = db_lock(&state);
+    crate::db::ensure_unlocked(&conn, playlist_id)?;
+    crate::db::remove_missing_items(&conn, playlist_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

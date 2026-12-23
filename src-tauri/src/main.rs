@@ -223,6 +223,10 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::remove_missing_from_playlist_cmd,
+                    commands::similar_playlist_items_cmd,
+                    commands::dedupe_playlist_cmd,
+                    commands::set_playlist_locked_cmd,
                     commands::cover_thumb_cmd,
                 ])
         .run(tauri::generate_context!())

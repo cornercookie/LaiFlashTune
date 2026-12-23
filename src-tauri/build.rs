@@ -45,6 +45,8 @@ const COMMANDS: &[&str] = &[
     "import_m3u_cmd", "export_m3u_cmd",
     // 封面
     "cover_thumb_cmd",
+    // 歌單工具（P2-2）
+    "set_playlist_locked_cmd", "dedupe_playlist_cmd", "similar_playlist_items_cmd", "remove_missing_from_playlist_cmd",
 ];
 
 fn main() {

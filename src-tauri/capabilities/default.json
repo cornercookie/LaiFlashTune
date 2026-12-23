@@ -63,7 +63,8 @@
     "allow-smtc-update-cmd", "allow-pick-m3u-cmd",
     "allow-pick-m3u-save-cmd", "allow-import-m3u-cmd",
     "allow-export-m3u-cmd",
-    "allow-cover-thumb-cmd"
+    "allow-cover-thumb-cmd",
+    "allow-set-playlist-locked-cmd", "allow-dedupe-playlist-cmd", "allow-similar-playlist-items-cmd", "allow-remove-missing-from-playlist-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -92,6 +93,7 @@
     "classify_drop_cmd", "reveal_in_explorer_cmd", "browse_folder_cmd", "take_opened_file_cmd",
     "song_by_path_cmd", "smtc_update_cmd", "pick_m3u_cmd", "pick_m3u_save_cmd",
     "import_m3u_cmd", "export_m3u_cmd",
-    "cover_thumb_cmd"
+    "cover_thumb_cmd",
+    "set_playlist_locked_cmd", "dedupe_playlist_cmd", "similar_playlist_items_cmd", "remove_missing_from_playlist_cmd"
   ]
 }

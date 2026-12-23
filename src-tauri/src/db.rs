@@ -191,6 +191,7 @@ pub fn init_db(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
 
     ensure_song_columns(conn)?;
+    ensure_playlist_columns(conn)?;
     ensure_search_index(conn)?;
     Ok(())
 }
@@ -276,6 +277,16 @@ fn ensure_song_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         if !names.iter().any(|n| n == name) {
             conn.execute(&format!("ALTER TABLE songs ADD COLUMN {name} {decl}"), [])?;
         }
+    }
+    Ok(())
+}
+
+/// 歌單表的新欄位（P2-2 locked）。既有資料庫只補欄，不重建。
+fn ensure_playlist_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(playlists)")?;
+    let names: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(1))?.filter_map(Result::ok).collect();
+    if !names.iter().any(|n| n == "locked") {
+        conn.execute("ALTER TABLE playlists ADD COLUMN locked INTEGER DEFAULT 0", [])?;
     }
     Ok(())
 }
@@ -670,7 +681,7 @@ pub fn create_playlist(conn: &rusqlite::Connection, playlist: &NewPlaylist) -> r
 
 pub fn list_playlists(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Playlist>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, sort_order, created_at, is_smart FROM playlists ORDER BY sort_order ASC, id ASC"
+        "SELECT id, name, sort_order, created_at, is_smart, coalesce(locked, 0) FROM playlists ORDER BY sort_order ASC, id ASC"
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(Playlist {
@@ -679,6 +690,7 @@ pub fn list_playlists(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Playl
             sort_order: row.get(2)?,
             created_at: row.get(3)?,
             is_smart: row.get(4)?,
+            locked: row.get(5)?,
         })
     })?;
     Ok(rows.filter_map(Result::ok).collect())
@@ -691,7 +703,113 @@ pub fn update_playlist(conn: &rusqlite::Connection, id: i64, name: &str) -> rusq
 
 pub fn delete_playlist(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM playlists WHERE id = ?1", [id])?;
+    // 歌單的顯示設定（P2-1）跟著刪，不留孤兒設定。
+    conn.execute("DELETE FROM app_config WHERE key = ?1", [format!("playlist_view:{id}")])?;
     Ok(())
+}
+
+// ---------------- 歌單工具（P2-2） ----------------
+
+pub const LOCKED_MESSAGE: &str = "這個歌單已鎖定，先解鎖才能改內容";
+
+pub fn playlist_locked(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlite::Result<bool> {
+    match conn.query_row("SELECT coalesce(locked, 0) FROM playlists WHERE id = ?1", [playlist_id], |r| r.get::<_, i64>(0)) {
+        Ok(v) => Ok(v != 0),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// 鎖定的歌單不能加、刪、排序、去重、移除缺檔。每個改內容的 command 進來先呼叫這個。
+pub fn ensure_unlocked(conn: &rusqlite::Connection, playlist_id: i64) -> Result<(), String> {
+    if playlist_locked(conn, playlist_id).map_err(|e| e.to_string())? {
+        return Err(LOCKED_MESSAGE.into());
+    }
+    Ok(())
+}
+
+pub fn item_playlist(conn: &rusqlite::Connection, item_id: i64) -> rusqlite::Result<Option<i64>> {
+    match conn.query_row("SELECT playlist_id FROM playlist_items WHERE id = ?1", [item_id], |r| r.get(0)) {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn set_playlist_locked(conn: &rusqlite::Connection, playlist_id: i64, locked: bool) -> rusqlite::Result<usize> {
+    conn.execute("UPDATE playlists SET locked = ?1 WHERE id = ?2", rusqlite::params![locked as i64, playlist_id])
+}
+
+/// 同一首歌（同一個 song_id，也就是同一個路徑）出現第二次以後的項目直接移除，保留最前面的那一筆。
+pub fn remove_exact_duplicates(conn: &mut rusqlite::Connection, playlist_id: i64) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut drop = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, song_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC, id ASC")?;
+        let rows = stmt.query_map([playlist_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (item, song) = row?;
+            if !seen.insert(song) { drop.push(item); }
+        }
+    }
+    for item in &drop {
+        tx.execute("DELETE FROM playlist_items WHERE id = ?1", [item])?;
+    }
+    tx.commit()?;
+    Ok(drop.len())
+}
+
+/// 「同曲名＋同歌手＋長度相差 2 秒以內」但不是同一個檔案的項目，分組列出讓使用者自己勾，不自動刪。
+/// 比對前曲名與歌手去頭尾空白、不分大小寫；沒有曲名的不比。
+pub fn similar_playlist_items(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlite::Result<Vec<Vec<PlaylistItem>>> {
+    let items = list_playlist_items(conn, playlist_id)?;
+    let mut buckets: std::collections::BTreeMap<(String, String), Vec<PlaylistItem>> = std::collections::BTreeMap::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    for item in items {
+        let Some(song) = &item.song else { continue };
+        let title = song.title.as_deref().unwrap_or("").trim().to_lowercase();
+        if title.is_empty() { continue; }
+        let artist = song.artist.as_deref().unwrap_or("").trim().to_lowercase();
+        let key = (title, artist);
+        if !buckets.contains_key(&key) { order.push(key.clone()); }
+        buckets.entry(key).or_default().push(item);
+    }
+    let mut groups = Vec::new();
+    for key in order {
+        let mut list = buckets.remove(&key).unwrap_or_default();
+        list.sort_by_key(|i| i.song.as_ref().map(|s| s.duration_ms).unwrap_or(0));
+        // 依長度串成連續的叢集：相鄰兩首差 ≤ 2000ms 就算同一叢。
+        let mut cluster: Vec<PlaylistItem> = Vec::new();
+        let mut flush = |cluster: &mut Vec<PlaylistItem>| {
+            let distinct: std::collections::HashSet<i64> = cluster.iter().map(|i| i.song_id).collect();
+            if distinct.len() >= 2 {
+                let mut c = std::mem::take(cluster);
+                c.sort_by_key(|i| (i.position, i.id));
+                groups.push(c);
+            } else {
+                cluster.clear();
+            }
+        };
+        for item in list {
+            let d = item.song.as_ref().map(|s| s.duration_ms).unwrap_or(0);
+            let last = cluster.last().and_then(|i| i.song.as_ref()).map(|s| s.duration_ms);
+            if let Some(prev) = last {
+                if d - prev > 2000 { flush(&mut cluster); }
+            }
+            cluster.push(item);
+        }
+        flush(&mut cluster);
+    }
+    Ok(groups)
+}
+
+/// 只從這個歌單移除 missing=1 的項目；曲庫裡的列不動。
+pub fn remove_missing_items(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM playlist_items WHERE playlist_id = ?1 AND song_id IN (SELECT id FROM songs WHERE missing = 1)",
+        [playlist_id],
+    )
 }
 
 pub fn add_smart_playlist_rule(
@@ -1337,5 +1455,83 @@ mod tests {
         let stored = get_song(&conn, id1).unwrap().unwrap();
         assert_eq!(stored.title, Some("Track 1 from CUE1".to_string()));
         assert_eq!(stored.cue_path, Some(r"C:\Music\CUE1.cue".to_string()));
+    }
+
+    fn plain_song(conn: &rusqlite::Connection, path: &str, title: &str, artist: &str, duration_ms: i64) -> i64 {
+        conn.execute(
+            "INSERT INTO songs (path, title, artist, duration_ms, file_mtime) VALUES (?1, ?2, ?3, ?4, 1)",
+            rusqlite::params![path, title, artist, duration_ms],
+        ).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn put(conn: &rusqlite::Connection, playlist_id: i64, song_id: i64, position: i32) -> i64 {
+        add_song_to_playlist(conn, &NewPlaylistItem { playlist_id, song_id, position }).unwrap()
+    }
+
+    #[test]
+    fn p22_dedupe_keeps_first_and_similar_only_lists() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let pl = create_playlist(&conn, &NewPlaylist { name: "t".into(), sort_order: 9, is_smart: Some(0) }).unwrap();
+        let a = plain_song(&conn, "C:/a.flac", "Song", "Band", 200_000);
+        let b = plain_song(&conn, "C:/b.mp3", " song ", "BAND", 201_500); // 同曲名歌手、差 1.5 秒、不同檔
+        let c = plain_song(&conn, "C:/c.mp3", "Song", "Band", 205_000);   // 差 5 秒，不算
+        let d = plain_song(&conn, "C:/d.mp3", "Other", "Band", 200_000);
+        let first = put(&conn, pl, a, 0);
+        put(&conn, pl, b, 1);
+        let dup = put(&conn, pl, a, 2);
+        put(&conn, pl, c, 3);
+        put(&conn, pl, d, 4);
+        put(&conn, pl, d, 5);
+
+        let groups = similar_playlist_items(&conn, pl).unwrap();
+        assert_eq!(groups.len(), 1, "只有 a／b 是疑似重複：{groups:?}");
+        let ids: std::collections::HashSet<i64> = groups[0].iter().map(|i| i.song_id).collect();
+        assert_eq!(ids, [a, b].into_iter().collect());
+
+        let removed = remove_exact_duplicates(&mut conn, pl).unwrap();
+        assert_eq!(removed, 2);
+        let left: Vec<i64> = list_playlist_items(&conn, pl).unwrap().iter().map(|i| i.id).collect();
+        assert!(left.contains(&first) && !left.contains(&dup), "保留最前面那筆");
+        assert_eq!(left.len(), 4);
+        // 疑似重複不會被自動刪
+        assert_eq!(list_playlist_items(&conn, pl).unwrap().iter().filter(|i| i.song_id == b).count(), 1);
+    }
+
+    #[test]
+    fn p22_remove_missing_only_touches_playlist() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let pl = create_playlist(&conn, &NewPlaylist { name: "t".into(), sort_order: 9, is_smart: Some(0) }).unwrap();
+        let ok = plain_song(&conn, "C:/ok.flac", "a", "b", 1);
+        let gone = plain_song(&conn, "C:/gone.flac", "c", "d", 1);
+        conn.execute("UPDATE songs SET missing = 1 WHERE id = ?1", [gone]).unwrap();
+        put(&conn, pl, ok, 0);
+        put(&conn, pl, gone, 1);
+        assert_eq!(remove_missing_items(&conn, pl).unwrap(), 1);
+        assert_eq!(list_playlist_items(&conn, pl).unwrap().len(), 1);
+        assert!(get_song(&conn, gone).unwrap().is_some(), "曲庫的列不動");
+    }
+
+    #[test]
+    fn p22_lock_and_view_key_cleanup_and_migration() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // 舊版 playlists 表沒有 locked 欄
+        conn.execute_batch("CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, sort_order INTEGER DEFAULT 0, created_at TEXT, is_smart INTEGER DEFAULT 0);
+            INSERT INTO playlists (name) VALUES ('舊歌單');").unwrap();
+        init_db(&conn).unwrap();
+        let pls = list_playlists(&conn).unwrap();
+        assert!(pls.iter().all(|p| p.locked == 0), "舊歌單補欄後預設不鎖");
+        let pl = pls[0].id;
+        assert!(ensure_unlocked(&conn, pl).is_ok());
+        set_playlist_locked(&conn, pl, true).unwrap();
+        assert_eq!(ensure_unlocked(&conn, pl).unwrap_err(), LOCKED_MESSAGE);
+        assert_eq!(list_playlists(&conn).unwrap().iter().find(|p| p.id == pl).unwrap().locked, 1);
+        set_playlist_locked(&conn, pl, false).unwrap();
+        assert!(ensure_unlocked(&conn, pl).is_ok());
+        save_config_kv(&conn, &format!("playlist_view:{pl}"), "{}").unwrap();
+        delete_playlist(&conn, pl).unwrap();
+        assert_eq!(get_config_value(&conn, &format!("playlist_view:{pl}")).unwrap(), None);
     }
 }

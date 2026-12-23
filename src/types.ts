@@ -39,6 +39,8 @@ export interface Playlist {
   sort_order: number;
   created_at?: string | null;
   is_smart: number;
+  /** 1 = 鎖定，不能改內容（P2-2）。 */
+  locked?: number;
 }
 
 export interface PlaylistItem {

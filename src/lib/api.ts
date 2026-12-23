@@ -75,6 +75,12 @@ export const removeFromPlaylist = (itemId: number) => invokeCmd('remove_from_pla
 export const updatePlaylistOrder = (playlistId: number, itemIds: number[]) =>
   invokeCmd('update_playlist_order_cmd', { update: { playlist_id: playlistId, item_ids: itemIds } satisfies PlaylistOrderUpdate });
 
+/* ---------- 歌單工具（P2-2） ---------- */
+export const setPlaylistLocked = (id: number, locked: boolean) => invokeCmd('set_playlist_locked_cmd', { id, locked });
+export const dedupePlaylist = (playlistId: number) => invokeCmd<number>('dedupe_playlist_cmd', { playlistId });
+export const similarPlaylistItems = (playlistId: number) => invokeCmd<PlaylistItem[][]>('similar_playlist_items_cmd', { playlistId });
+export const removeMissingFromPlaylist = (playlistId: number) => invokeCmd<number>('remove_missing_from_playlist_cmd', { playlistId });
+
 /* ---------- 歌詞 ---------- */
 export const saveLyrics = (songId: number, lyrics: Lyrics) => invokeCmd('save_lyrics_cmd', { songId, lyrics });
 export const getLyrics = (songId: number) => invokeCmd<Lyrics | null>('get_lyrics_cmd', { songId });

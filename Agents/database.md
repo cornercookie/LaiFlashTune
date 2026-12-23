@@ -51,6 +51,7 @@ erDiagram
     int sort_order
     text created_at
     int is_smart "1 = 智慧歌單，不存項目"
+    int locked "1 = 鎖定，不能改內容（P2-2）"
   }
   playlist_items {
     int id PK "排序與移除都用這個 id"
