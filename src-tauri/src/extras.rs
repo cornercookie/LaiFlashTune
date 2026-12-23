@@ -296,6 +296,69 @@ pub fn export_cover(state: &DbState, song_id: i64, out_path: &str) -> Result<Str
     crate::tagedit::export_cover(&song.path, &out).map(|p| p.to_string_lossy().into_owned())
 }
 
+fn batch_ctx_parts(state: &DbState, song_ids: &[i64]) -> Result<(Vec<Song>, Vec<TagEdit>, Vec<String>), String> {
+    if song_ids.is_empty() {
+        return Err("沒有選到歌".into());
+    }
+    if song_ids.len() > crate::batchtag::MAX_SONGS {
+        return Err(format!("一次最多 {} 首", crate::batchtag::MAX_SONGS));
+    }
+    let (songs, roots) = {
+        let conn = db_lock(state);
+        let mut songs = Vec::with_capacity(song_ids.len());
+        for id in song_ids {
+            if let Some(s) = get_song(&conn, *id).map_err(|e| e.to_string())? {
+                songs.push(s);
+            }
+        }
+        let roots: Vec<String> = crate::db::list_music_folders(&conn).map_err(|e| e.to_string())?.into_iter().map(|f| f.path).collect();
+        (songs, roots)
+    };
+    let tags = songs.iter().map(crate::tagedit::read).collect();
+    Ok((songs, tags, roots))
+}
+
+/// 批次工具預覽（P3-1 B）。
+pub fn batch_preview(state: &DbState, req: &crate::batchtag::BatchRequest) -> Result<Vec<crate::batchtag::PreviewRow>, String> {
+    let (songs, tags, roots) = batch_ctx_parts(state, &req.song_ids)?;
+    let ctx = crate::batchtag::Ctx { songs, tags, roots: &roots };
+    match &req.op {
+        crate::batchtag::BatchOp::Rename { template, base_dir } => crate::batchtag::plan_rename(&ctx, template, base_dir),
+        op => Ok(crate::batchtag::plan_tags(&ctx, op)?.into_iter().map(|(row, _)| row).collect()),
+    }
+}
+
+/// 批次工具執行（P3-1 B）：用目前的檔案與資料庫重算計畫再做，不信任前端的預覽。
+pub fn batch_apply(state: &DbState, req: &crate::batchtag::BatchRequest) -> Result<crate::batchtag::BatchResult, String> {
+    let (songs, tags, roots) = batch_ctx_parts(state, &req.song_ids)?;
+    let ctx = crate::batchtag::Ctx { songs, tags, roots: &roots };
+    match &req.op {
+        crate::batchtag::BatchOp::Rename { template, base_dir } => {
+            let rows = crate::batchtag::plan_rename(&ctx, template, base_dir)?;
+            let conn = db_lock(state);
+            Ok(crate::batchtag::apply_rename(&conn, &rows))
+        }
+        op => {
+            let plan = crate::batchtag::plan_tags(&ctx, op)?;
+            let mut result = crate::batchtag::BatchResult::default();
+            for (row, mut edit) in plan {
+                match row.status.as_str() {
+                    "same" => result.unchanged += 1,
+                    "skip" => result.failed.push(format!("{}：{}", row.name, row.reason.unwrap_or_default())),
+                    _ => {
+                        edit.song_id = row.song_id;
+                        match write_tags(state, &edit) {
+                            Ok(()) => result.changed += 1,
+                            Err(e) => result.failed.push(format!("{}：{e}", row.name)),
+                        }
+                    }
+                }
+            }
+            Ok(result)
+        }
+    }
+}
+
 /// 用本機 ffmpeg 轉檔。沒有 ffmpeg 或沒有輸出檔就回錯誤，不回假路徑。
 pub fn convert_audio(state: &DbState, req: &ConvertRequest) -> Result<String, String> {
     let ffmpeg_path = locate("ffmpeg.exe").map(|(p, _, _)| p).ok_or("這台電腦找不到 ffmpeg，無法轉檔")?;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-batch-tag-apply-cmd"
+description = "Enables the batch_tag_apply_cmd command without any pre-configured scope."
+commands.allow = ["batch_tag_apply_cmd"]
+
+[[permission]]
+identifier = "deny-batch-tag-apply-cmd"
+description = "Denies the batch_tag_apply_cmd command without any pre-configured scope."
+commands.deny = ["batch_tag_apply_cmd"]

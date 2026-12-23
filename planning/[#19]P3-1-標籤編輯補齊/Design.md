@@ -52,9 +52,17 @@ flowchart LR
 5. 新 command：`set_cover_cmd`、`remove_cover_cmd`、`export_cover_cmd`、`pick_image_cmd`、`pick_save_image_cmd`（PowerShell 檔案對話框，跟既有的 `browse_folder_cmd` 同作法）。
 6. 前端：標籤畫面全部欄位、歌詞、封面三個按鈕；換封面後清掉那首的縮圖快取，清單與底部正在播放區重抓。
 
-## 5. 做法：B、C、D（待做）
+## 5. 做法：B 批次工具（已實作）
 
-- B 批次工具（先預覽、再執行，失敗逐一列出）：依範本改檔名／搬資料夾（不合法字元換成 `_`，撞名列出不覆蓋，逐檔改名後在同一交易更新 `songs.path`；資料庫失敗就把檔案搬回原名；CUE 整軌與分軌不動）、自動編號、從檔名填標籤、大小寫轉換。
+1. `batchtag.rs`（新）：`BatchOp`（rename／number／fromFilename／case）、`plan_rename`、`plan_tags`、`apply_rename`；`extras::batch_preview`、`batch_apply`；command `batch_tag_preview_cmd`、`batch_tag_apply_cmd`。一次最多 5000 首。
+2. 改檔名：範本變數 `%title% %artist% %album% %albumartist% %genre% %year% %track% %disc% %filename%`；空值寫「未知」（音軌號寫 00）；`%albumartist%` 空的用歌手。範本要是相對路徑、不能含 `.`、`..`、磁碟代號。每一層各自清理：`<>:"/\|?*` 與控制字元換 `_`，去掉結尾的點與空白，保留名稱（CON、NUL、COM1…）前面加 `_`，單層 200 個字元。
+3. 不改的情況（預覽列「不改」並寫原因）：CUE 分軌、新路徑不在曲庫資料夾裡、新路徑超過 260 字元、新路徑已有檔案、兩首改成同一個檔名（兩首都不改）。目的資料夾要在曲庫資料夾裡。
+4. 執行：後端重算計畫；逐首 `rename`，成功後 `UPDATE songs SET path WHERE id AND path=舊路徑`；資料庫沒更新就把檔案搬回原名，搬不回去時寫出檔案現在的位置。同名 `.lrc` 一起搬。歌單、播放次數、書籤都用 song_id 連，不用改。跨磁碟的搬移會失敗並列出（不做複製再刪除）。
+5. 標籤工具：自動編號（依清單目前的順序）、從檔名填標籤（`%ignore%` 略過一段，兩個變數中間要有分隔文字）、大小寫（每字首大寫、句首大寫、全大寫、全小寫；只改歌名、歌手、專輯、專輯歌手）。寫入走 `extras::write_tags`，唯讀的歌列為不改。
+6. 前端：右鍵「批次標籤工具…」開視窗，四種工具、預覽表、執行；改完重抓這幾首。
+
+## 5.1 做法：C、D（待做）
+
 - C BPM：onset 包絡＋自相關，60–200；測試用產生的節拍音軌，容許 ±1 BPM。CUE 分軌點：在目前位置加分軌點，存成 P1-4 格式的 .cue，不覆蓋既有 .cue 以外的檔案。
 - D ReplayGain：EBU R128 響度，參考 −18 LUFS，取樣峰值，寫 P1-1 讀的那組標籤；簡繁轉換要詞彙級對照。兩者都需要新的套件或詞庫，要先問使用者。
 
@@ -71,7 +79,10 @@ flowchart LR
 | AC3 | CUE 分軌、WMA 唯讀；長度與數字範圍有檢查 | `read_only_for_cue_tracks_and_wma_and_limits_are_checked` |
 | AC4 | 封面加入、取代（正面封面只有一張）、匯出（不覆蓋）、移除、產生縮圖；不是圖的檔案拒絕 | `cover_set_export_remove_round_trip` |
 | AC5 | 換封面後清單與正在播放區立刻更新 | 實機（沒做） |
-| AC6 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
+| AC6 | 範本 20 首改名後，路徑、播放次數、歌單項目都對得上；資料庫失敗的那首搬回原名；.lrc 跟著搬 | `batchtag::tests::rename_apply_moves_files_keeps_ids_and_rolls_back_on_db_failure` |
+| AC7 | 撞名、已有檔案、不在曲庫、CUE 都不改；範本與檔名清理規則 | `rename_plan_detects_conflicts_and_roots_and_cue`、`sanitize_and_template_rules` |
+| AC8 | 自動編號、大小寫、從檔名填標籤 | `tag_plans_number_case_and_from_filename`、`filename_pattern_parsing` |
+| AC9 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
 
 ## 8. 風險
 

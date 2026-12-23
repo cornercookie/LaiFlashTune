@@ -32,6 +32,7 @@ import {
   buildRows, cloneView, parseViewConfig, rowKey, sortSongs, viewKey, DEFAULT_VIEW, type ColumnKey, type ViewConfig,
 } from './listView';
 import { ConvertView, EqPanel, RadioView, SettingsView, TagView } from './Tools';
+import { BatchTagTools } from './BatchTagTools';
 import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
 import { FX_DEFAULT, parseAuto, pickAutoPreset, sceneFx, type AutoEq, type Fx, type Scene } from './fx';
@@ -145,6 +146,7 @@ export default function Shell() {
   const [globalFailed, setGlobalFailed] = useState<string[]>([]);
   const actionRef = useRef<(action: string) => void>(() => {});
   // 智慧歌單編輯器（P2-5）：playlistId 為 null 表示新增。
+  const [batchTools, setBatchTools] = useState<Song[] | null>(null);
   const [smartEdit, setSmartEdit] = useState<{ playlistId: number | null; name: string; spec: SmartSpec } | null>(null);
   // 在所有開著的歌單裡找（P2-2 預審 #6）。
   const [searchAll, setSearchAll] = useState(false);
@@ -2170,9 +2172,21 @@ export default function Shell() {
           )}
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { revealInExplorer(menu.song.path).catch((e) => setEngineError(String(e))); setMenu(null); }}>在檔案總管顯示</button>
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setActiveId(menu.song.id); setView('tags'); setMenu(null); }}>編輯標籤</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setBatchTools(targets.filter((s) => s.id > 0)); setMenu(null); }}>批次標籤工具{many}…</button>
         </div>
         );
       })()}
+      {batchTools && (
+        <BatchTagTools songs={batchTools} onClose={() => setBatchTools(null)} onDone={(ids) => {
+          // 改完重抓這幾首，清單、佇列、正在播放的路徑與標籤跟著更新
+          void Promise.all(ids.map((id) => getSong(id).catch(() => null))).then((fresh) => {
+            const byId = new Map(fresh.filter((s): s is Song => !!s).map((s) => [s.id, s]));
+            const patch = (list: Song[]) => list.map((s) => { const f = byId.get(s.id); return f ? { ...s, ...f, item_id: s.item_id } : s; });
+            setSongs(patch);
+            setQueue(patch);
+          });
+        }} />
+      )}
       {smartEdit && (
         <SmartEditor
           initialName={smartEdit.name}

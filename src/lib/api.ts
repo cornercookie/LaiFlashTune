@@ -166,6 +166,10 @@ export const removeCover = (songId: number) => invokeCmd<string | null>('remove_
 export const exportCover = (songId: number, outPath: string) => invokeCmd<string>('export_cover_cmd', { songId, outPath });
 export const pickImage = () => invokeCmd<string | null>('pick_image_cmd');
 export const pickSaveImage = () => invokeCmd<string | null>('pick_save_image_cmd');
+export const batchTagPreview = (req: { songIds: number[]; op: import('../types').BatchOp }) =>
+  invokeCmd<import('../types').BatchPreviewRow[]>('batch_tag_preview_cmd', { req });
+export const batchTagApply = (req: { songIds: number[]; op: import('../types').BatchOp }) =>
+  invokeCmd<import('../types').BatchResult>('batch_tag_apply_cmd', { req });
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

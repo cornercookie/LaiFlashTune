@@ -536,6 +536,18 @@ fn powershell_dialog(script: &str) -> Result<Option<String>, String> {
     Ok(if path.is_empty() { None } else { Some(path) })
 }
 
+/// 批次標籤工具預覽（P3-1 B）：改檔名、自動編號、從檔名填標籤、大小寫。不改任何東西。
+#[tauri::command]
+pub fn batch_tag_preview_cmd(state: State<'_, DbState>, req: crate::batchtag::BatchRequest) -> Result<Vec<crate::batchtag::PreviewRow>, String> {
+    crate::extras::batch_preview(&state, &req)
+}
+
+/// 批次標籤工具執行（P3-1 B）。失敗的逐一列出。
+#[tauri::command]
+pub fn batch_tag_apply_cmd(state: State<'_, DbState>, req: crate::batchtag::BatchRequest) -> Result<crate::batchtag::BatchResult, String> {
+    crate::extras::batch_apply(&state, &req)
+}
+
 /// 曲庫統計（P2-7），只讀。
 #[tauri::command]
 pub fn library_stats_cmd(state: State<'_, DbState>) -> Result<crate::stats::LibraryStats, String> {

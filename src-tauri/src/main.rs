@@ -24,6 +24,7 @@ mod ratings;
 mod hotkeys;
 mod stats;
 mod tagedit;
+mod batchtag;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -230,6 +231,8 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::batch_tag_apply_cmd,
+                    commands::batch_tag_preview_cmd,
                     commands::pick_save_image_cmd,
                     commands::pick_image_cmd,
                     commands::export_cover_cmd,

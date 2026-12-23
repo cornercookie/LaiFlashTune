@@ -314,3 +314,25 @@ export interface LibraryStats {
   top_albums: StatCount[];
   monthly: { month: string; plays: number }[];
 }
+
+/** 批次標籤工具（P3-1 B）。 */
+export type BatchOp =
+  | { kind: 'rename'; template: string; baseDir: string }
+  | { kind: 'number' }
+  | { kind: 'fromFilename'; pattern: string }
+  | { kind: 'case'; fields: string[]; mode: string };
+
+export interface BatchPreviewRow {
+  songId: number;
+  name: string;
+  status: 'change' | 'same' | 'skip';
+  reason: string | null;
+  /** 改檔名：['path', 舊路徑, 新路徑]；標籤：[欄名, 舊值, 新值] */
+  changes: [string, string, string][];
+}
+
+export interface BatchResult {
+  changed: number;
+  unchanged: number;
+  failed: string[];
+}

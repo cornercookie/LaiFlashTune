@@ -10,6 +10,14 @@
 | 全部測試 | node 13 檔全過；cargo test（Wine）377 passed、4 failed（Wine 不支援 junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
 | 實機 | 沒做：檔案對話框、換封面後畫面更新、WMA 唯讀提示 |
 
+## B 批次工具：實測（2026-12-24）
+
+| 項目 | 結果 |
+| --- | --- |
+| batchtag 測試 | 5 項全過（Wine，測試環境改成 UTF-8 語系，否則 Wine 建不了中文資料夾） |
+| 全部測試 | node 13 檔全過；cargo test（Wine）382 passed、4 failed（junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
+| 實機 | 沒做：真的曲庫改名、跨磁碟搬移、視窗操作 |
+
 ## Design／實作審查
 
 待進行。

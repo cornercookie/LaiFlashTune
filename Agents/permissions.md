@@ -62,6 +62,8 @@ flowchart LR
 | `set_global_hotkeys_cmd` | 動作白名單；按鍵解析後才交給 `RegisterHotKey`；不接受媒體鍵與沒有 Ctrl／Alt／Win 的一般按鍵（避免攔截其他程式的打字）。不需要系統管理員權限 |
 | `library_stats_cmd` | 只讀 |
 | `set_cover_cmd`、`remove_cover_cmd` | 寫入使用者選的那首歌的檔案；CUE 分軌、WMA、50 MB 以上（加封面）拒絕 |
+| `batch_tag_preview_cmd` | 只讀（讀選到的歌的檔案標籤） |
+| `batch_tag_apply_cmd` | 改名／搬移只在曲庫資料夾內、不覆蓋；寫標籤同 `write_tags_cmd` |
 | `export_cover_cmd` | 寫到使用者選的路徑，不覆蓋既有檔案 |
 | `pick_image_cmd`、`pick_save_image_cmd` | 開 Windows 檔案對話框，只回路徑 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |

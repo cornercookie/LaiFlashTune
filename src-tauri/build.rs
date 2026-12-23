@@ -59,6 +59,8 @@ const COMMANDS: &[&str] = &[
     "library_stats_cmd",
     // P3-1 標籤編輯：封面
     "set_cover_cmd", "remove_cover_cmd", "export_cover_cmd", "pick_image_cmd", "pick_save_image_cmd",
+    // P3-1 標籤編輯：批次工具
+    "batch_tag_preview_cmd", "batch_tag_apply_cmd",
 ];
 
 fn main() {
