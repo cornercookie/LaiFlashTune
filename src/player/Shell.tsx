@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkPlus, Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec } from '../types';
 import {
-  addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
+  cueAddSplit, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
   listPlaylistItems, listPlaylists, listRecent, onScanProgress, playerLoad, playerPause, updatePlaylist, updatePlaylistOrder,
   playerPlay, playerPrepare, playerSetNext, playerClearNext, playerSeek, playerSetCrossfade, playerSetEq, playerSetMode, playerSetNormalize, playerSetPreamp, playerSetEqEnabled, playerSetFx, playerSetVolume, playerStatus,
   removeFromPlaylist, revealInExplorer, saveConfig, saveLyrics, scanFolders, searchSongs, setLyricsOffset, songPlayed, songsByField,
@@ -2169,6 +2169,13 @@ export default function Shell() {
           )}
           {targets.length === 1 && menu.song.id === activeId && menu.song.id > 0 && !radioTitle && (
             <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { void addBookmarkHere(); setMenu(null); }}>在目前位置（{fmt(position)}）加書籤</button>
+          )}
+          {targets.length === 1 && menu.song.id === activeId && menu.song.id > 0 && !radioTitle && (
+            <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" title="存成同資料夾的 .cue；重新掃描後出現分軌" onClick={() => {
+              const at = positionRef.current;
+              setMenu(null);
+              cueAddSplit(menu.song.id, at).then((m) => { setEngineError(''); setScan(m); }).catch((e) => setEngineError(e instanceof Error ? e.message : String(e)));
+            }}>在目前位置（{fmt(position)}）加 CUE 分軌點</button>
           )}
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { revealInExplorer(menu.song.path).catch((e) => setEngineError(String(e))); setMenu(null); }}>在檔案總管顯示</button>
           <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setActiveId(menu.song.id); setView('tags'); setMenu(null); }}>編輯標籤</button>

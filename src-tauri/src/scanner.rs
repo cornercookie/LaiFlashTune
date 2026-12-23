@@ -1,5 +1,5 @@
 #[path = "cue.rs"]
-mod cue;
+pub(crate) mod cue;
 
 use self::cue::{build_virtual_tracks, parse_all_cues, physical_files_from_cues, scan_path_key};
 use crate::db::{covers_dir, diff_songs, upsert_song, UpsertOutcome};

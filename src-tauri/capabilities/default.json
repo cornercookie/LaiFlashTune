@@ -71,7 +71,9 @@
     "allow-set-global-hotkeys-cmd",
     "allow-library-stats-cmd",
     "allow-set-cover-cmd", "allow-remove-cover-cmd", "allow-export-cover-cmd", "allow-pick-image-cmd", "allow-pick-save-image-cmd",
-    "allow-batch-tag-preview-cmd", "allow-batch-tag-apply-cmd"
+    "allow-batch-tag-preview-cmd", "allow-batch-tag-apply-cmd",
+    "allow-detect-bpm-cmd",
+    "allow-cue-add-split-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -108,6 +110,8 @@
     "set_global_hotkeys_cmd",
     "library_stats_cmd",
     "set_cover_cmd", "remove_cover_cmd", "export_cover_cmd", "pick_image_cmd", "pick_save_image_cmd",
-    "batch_tag_preview_cmd", "batch_tag_apply_cmd"
+    "batch_tag_preview_cmd", "batch_tag_apply_cmd",
+    "detect_bpm_cmd",
+    "cue_add_split_cmd"
   ]
 }

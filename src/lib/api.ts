@@ -170,6 +170,9 @@ export const batchTagPreview = (req: { songIds: number[]; op: import('../types')
   invokeCmd<import('../types').BatchPreviewRow[]>('batch_tag_preview_cmd', { req });
 export const batchTagApply = (req: { songIds: number[]; op: import('../types').BatchOp }) =>
   invokeCmd<import('../types').BatchResult>('batch_tag_apply_cmd', { req });
+export const detectBpm = (songId: number) => invokeCmd<number | null>('detect_bpm_cmd', { songId });
+export const cueAddSplit = (songId: number, positionMs: number, title?: string) =>
+  invokeCmd<string>('cue_add_split_cmd', { songId, positionMs: Math.round(positionMs), title: title ?? null });
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

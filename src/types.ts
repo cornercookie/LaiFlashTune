@@ -320,7 +320,8 @@ export type BatchOp =
   | { kind: 'rename'; template: string; baseDir: string }
   | { kind: 'number' }
   | { kind: 'fromFilename'; pattern: string }
-  | { kind: 'case'; fields: string[]; mode: string };
+  | { kind: 'case'; fields: string[]; mode: string }
+  | { kind: 'bpm' };
 
 export interface BatchPreviewRow {
   songId: number;

@@ -61,10 +61,16 @@ flowchart LR
 5. 標籤工具：自動編號（依清單目前的順序）、從檔名填標籤（`%ignore%` 略過一段，兩個變數中間要有分隔文字）、大小寫（每字首大寫、句首大寫、全大寫、全小寫；只改歌名、歌手、專輯、專輯歌手）。寫入走 `extras::write_tags`，唯讀的歌列為不改。
 6. 前端：右鍵「批次標籤工具…」開視窗，四種工具、預覽表、執行；改完重抓這幾首。
 
-## 5.1 做法：C、D（待做）
+## 5.1 做法：C BPM 與 CUE 分軌點（已實作）
 
-- C BPM：onset 包絡＋自相關，60–200；測試用產生的節拍音軌，容許 ±1 BPM。CUE 分軌點：在目前位置加分軌點，存成 P1-4 格式的 .cue，不覆蓋既有 .cue 以外的檔案。
-- D ReplayGain：EBU R128 響度，參考 −18 LUFS，取樣峰值，寫 P1-1 讀的那組標籤；簡繁轉換要詞彙級對照。兩者都需要新的套件或詞庫，要先問使用者。
+1. `analysis.rs`（新）：`decode_mono` 先用 symphonia（含 SE7 封包預檢），不行再用本機 ffmpeg（只允許 file、pipe 協議，輸出 22050 Hz 單聲道）。只解要的那一段。
+2. BPM：一階差分後每約 5 ms 算對數能量，取正的增量當起音包絡，三點平滑、去平均；以 0.1 BPM 的格子算正規化自相關，60–200 之間找局部高峰，跟最高峰差不到 25% 的高峰裡取最快的（120 與 60 都對得上時取 120）。最高峰不到 0.3、包絡起伏太小或音訊不到 8 秒就回「偵測不到」。分析時跳過開頭（最多 30 秒或全長四分之一），看 60 秒；CUE 分軌只看自己那一段。
+3. 標籤畫面「偵測 BPM」填進表單（按寫入才存）；批次工具多一個「偵測 BPM」。批次預覽與執行的 command 改成不在主執行緒跑。
+4. `cueedit.rs`（新）：右鍵正在播放的歌「在目前位置加 CUE 分軌點」。一般檔案在同資料夾建 `<檔名>.cue`（第 1 軌是整個檔案，再切開）；已經有同名 .cue 就改那一份；CUE 分軌就改它的 .cue。分軌點離開頭、結尾、其他分軌點至少 1 秒；最多 99 軌。改既有的 .cue 先備份成 `.cue.bak`（已有備份不蓋），先寫暫存檔再改名。寫出 UTF-8 加 BOM；只保留 TITLE、PERFORMER、REM GENRE、REM DATE、INDEX 01，INDEX 00 不保留。.cue 指向別的檔案或有讀不懂的軌就不改。存完要重新掃描才會出現分軌。
+
+## 5.2 做法：D（待做）
+
+- ReplayGain：EBU R128 響度，參考 −18 LUFS，取樣峰值，寫 P1-1 讀的那組標籤；簡繁轉換要詞彙級對照。兩者都需要新的套件或詞庫，要先問使用者。
 
 ## 6. 資料變更
 
@@ -82,7 +88,9 @@ flowchart LR
 | AC6 | 範本 20 首改名後，路徑、播放次數、歌單項目都對得上；資料庫失敗的那首搬回原名；.lrc 跟著搬 | `batchtag::tests::rename_apply_moves_files_keeps_ids_and_rolls_back_on_db_failure` |
 | AC7 | 撞名、已有檔案、不在曲庫、CUE 都不改；範本與檔名清理規則 | `rename_plan_detects_conflicts_and_roots_and_cue`、`sanitize_and_template_rules` |
 | AC8 | 自動編號、大小寫、從檔名填標籤 | `tag_plans_number_case_and_from_filename`、`filename_pattern_parsing` |
-| AC9 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
+| AC9 | BPM：8 個速度（62–174）× 兩種取樣率的節拍音軌都在 ±1 BPM 內；長音與太短的音訊回「偵測不到」 | `analysis::tests::bpm_within_one_on_generated_click_tracks`、`bpm_none_for_steady_tone_and_short_audio` |
+| AC10 | 新建與修改 .cue 後，P1-4 的解析器讀回來的分軌點、曲名、專輯一致；改既有檔先備份；指向別的檔案就不改 | `cueedit::tests::*` |
+| AC11 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
 
 ## 8. 風險
 

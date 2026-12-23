@@ -24,6 +24,8 @@ pub enum BatchOp {
     /// 大小寫轉換。fields：title／artist／album／album_artist；mode：upper／lower／title／sentence。
     #[serde(rename_all = "camelCase")]
     Case { fields: Vec<String>, mode: String },
+    /// 偵測 BPM 寫進 BPM 欄（P3-1 C）。
+    Bpm,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -356,6 +358,7 @@ fn field_get(e: &TagEdit, f: &str) -> String {
         "track" | "track_number" => e.track_number.map(|v| v.to_string()).unwrap_or_default(),
         "track_total" => e.track_total.map(|v| v.to_string()).unwrap_or_default(),
         "disc" => e.disc_number.map(|v| v.to_string()).unwrap_or_default(),
+        "bpm" => e.bpm.map(|v| v.to_string()).unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -376,6 +379,7 @@ fn field_set(e: &mut TagEdit, f: &str, v: &str) -> Result<(), String> {
         "track" | "track_number" => e.track_number = num(v)?,
         "track_total" => e.track_total = num(v)?,
         "disc" => e.disc_number = num(v)?,
+        "bpm" => e.bpm = num(v)?,
         _ => return Err(format!("不能改的欄位：{f}")),
     }
     Ok(())
@@ -385,12 +389,17 @@ fn label(f: &str) -> &'static str {
     match f {
         "title" => "歌名", "artist" => "歌手", "album" => "專輯", "album_artist" | "albumartist" => "專輯歌手",
         "genre" => "曲風", "year" => "年份", "track" | "track_number" => "音軌號", "track_total" => "總音軌數",
-        "disc" => "碟號", _ => "欄位",
+        "disc" => "碟號", "bpm" => "BPM", _ => "欄位",
     }
 }
 
 /// 標籤類工具：算出每首歌要改的欄位。回傳每首的預覽列與改好的 TagEdit（只有 status=change 的會寫）。
 pub fn plan_tags(ctx: &Ctx, op: &BatchOp) -> Result<Vec<(PreviewRow, TagEdit)>, String> {
+    plan_tags_with(ctx, op, |_| Err("沒有提供 BPM 偵測".into()))
+}
+
+/// 同上，BPM 偵測由呼叫者提供（測試可以換掉真的解碼）。
+pub fn plan_tags_with(ctx: &Ctx, op: &BatchOp, detect: impl Fn(&Song) -> Result<Option<f64>, String>) -> Result<Vec<(PreviewRow, TagEdit)>, String> {
     if let BatchOp::Case { fields, mode } = op {
         if !matches!(mode.as_str(), "upper" | "lower" | "title" | "sentence") {
             return Err("大小寫方式只能是全大寫、全小寫、每字首大寫、句首大寫".into());
@@ -432,6 +441,13 @@ pub fn plan_tags(ctx: &Ctx, op: &BatchOp) -> Result<Vec<(PreviewRow, TagEdit)>, 
             BatchOp::Case { fields, mode } => {
                 for f in fields {
                     sets.push((f.clone(), case_convert(&field_get(edit, f), mode)));
+                }
+            }
+            BatchOp::Bpm => {
+                match detect(song) {
+                    Ok(Some(bpm)) => sets.push(("bpm".into(), format!("{}", bpm.round() as i32))),
+                    Ok(None) => { row.status = "skip".into(); row.reason = Some("偵測不到穩定的節奏".into()); }
+                    Err(e) => { row.status = "skip".into(); row.reason = Some(e); }
                 }
             }
             BatchOp::Rename { .. } => return Err("改檔名不是標籤工具".into()),
@@ -637,5 +653,9 @@ mod tests {
         assert_eq!(f[0].1.artist, "A");
         assert_eq!(f[0].1.title, "hello world");
         assert_eq!(f[0].0.changes.len(), 2);
+        let b = plan_tags_with(&ctx, &BatchOp::Bpm, |s| if s.id == 1 { Ok(Some(127.6)) } else { Ok(None) }).unwrap();
+        assert_eq!(b[0].1.bpm, Some(128));
+        assert_eq!(b[0].0.changes, vec![("BPM".to_string(), String::new(), "128".to_string())]);
+        assert_eq!(b[1].0.status, "skip");
     }
 }

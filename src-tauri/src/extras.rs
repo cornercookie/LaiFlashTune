@@ -318,13 +318,60 @@ fn batch_ctx_parts(state: &DbState, song_ids: &[i64]) -> Result<(Vec<Song>, Vec<
     Ok((songs, tags, roots))
 }
 
+/// 偵測一首歌的 BPM（P3-1 C）：跳過開頭（最多 30 秒或全長的四分之一），分析 60 秒。CUE 分軌只看自己那一段。
+pub fn detect_bpm_for(song: &Song) -> Result<Option<f64>, String> {
+    let (path, start, len) = match &song.file_path {
+        Some(fp) => {
+            let st = song.start_ms.max(0);
+            // end_ms 是 0 表示到檔案結尾；分軌的 duration_ms 是整軌長度
+            let end = if song.end_ms > st { song.end_ms } else { song.duration_ms };
+            (fp.clone(), st, (end - st).max(0))
+        }
+        None => (song.path.clone(), 0, song.duration_ms.max(0)),
+    };
+    let skip = (len / 4).min(30_000);
+    let span = if len > 0 { (len - skip).min(60_000) } else { 60_000 };
+    let mono = crate::analysis::decode_mono(&path, start + skip, span)?;
+    Ok(crate::analysis::detect_bpm(&mono))
+}
+
+/// 在目前的播放位置加 CUE 分軌點（P3-1 C）。`position_ms` 是這首歌自己的時間（CUE 分軌從那一軌開頭算）。
+/// 回傳給使用者看的結果說明。
+pub fn add_cue_split(state: &DbState, song_id: i64, position_ms: i64, title: Option<String>) -> Result<String, String> {
+    let song = {
+        let conn = db_lock(state);
+        get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?
+    };
+    let (audio, cue, at, duration) = match (&song.file_path, &song.cue_path) {
+        (Some(fp), Some(cp)) => (PathBuf::from(fp), PathBuf::from(cp), song.start_ms.max(0) + position_ms, song.duration_ms),
+        (None, None) => {
+            let audio = PathBuf::from(&song.path);
+            (audio.clone(), audio.with_extension("cue"), position_ms, song.duration_ms)
+        }
+        _ => return Err("這首歌的 CUE 資料不完整".into()),
+    };
+    validate_local_path(&audio)?;
+    let mut sheet = if cue.exists() {
+        crate::cueedit::load_for(&cue, &audio)?
+    } else {
+        crate::cueedit::new_sheet(&audio, &cue, song.title.clone(), song.artist.clone(), song.album.clone())
+    };
+    let n = crate::cueedit::insert_split(&mut sheet, at, title, duration)?;
+    let backup = crate::cueedit::save(&sheet, &cue)?;
+    let mut msg = format!("已在 {} 加第 {n} 軌，存到 {}。重新掃描這個資料夾後會出現分軌。", crate::cueedit::msf(at), cue.display());
+    if let Some(b) = backup {
+        msg.push_str(&format!("原本的 .cue 備份在 {}。", b.display()));
+    }
+    Ok(msg)
+}
+
 /// 批次工具預覽（P3-1 B）。
 pub fn batch_preview(state: &DbState, req: &crate::batchtag::BatchRequest) -> Result<Vec<crate::batchtag::PreviewRow>, String> {
     let (songs, tags, roots) = batch_ctx_parts(state, &req.song_ids)?;
     let ctx = crate::batchtag::Ctx { songs, tags, roots: &roots };
     match &req.op {
         crate::batchtag::BatchOp::Rename { template, base_dir } => crate::batchtag::plan_rename(&ctx, template, base_dir),
-        op => Ok(crate::batchtag::plan_tags(&ctx, op)?.into_iter().map(|(row, _)| row).collect()),
+        op => Ok(crate::batchtag::plan_tags_with(&ctx, op, detect_bpm_for)?.into_iter().map(|(row, _)| row).collect()),
     }
 }
 
@@ -339,7 +386,7 @@ pub fn batch_apply(state: &DbState, req: &crate::batchtag::BatchRequest) -> Resu
             Ok(crate::batchtag::apply_rename(&conn, &rows))
         }
         op => {
-            let plan = crate::batchtag::plan_tags(&ctx, op)?;
+            let plan = crate::batchtag::plan_tags_with(&ctx, op, detect_bpm_for)?;
             let mut result = crate::batchtag::BatchResult::default();
             for (row, mut edit) in plan {
                 match row.status.as_str() {

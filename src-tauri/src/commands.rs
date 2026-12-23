@@ -492,6 +492,22 @@ pub fn set_global_hotkeys_cmd(bindings: Vec<crate::hotkeys::Binding>) -> Result<
     crate::hotkeys::set_global(&bindings)
 }
 
+/// 偵測一首歌的 BPM（P3-1 C），不寫入。偵測不到回 None。
+#[tauri::command(async)]
+pub fn detect_bpm_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<i32>, String> {
+    let song = {
+        let conn = db_lock(&state);
+        crate::db::get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?
+    };
+    Ok(crate::extras::detect_bpm_for(&song)?.map(|b| b.round() as i32))
+}
+
+/// 在目前播放位置加 CUE 分軌點（P3-1 C）。回傳結果說明。
+#[tauri::command]
+pub fn cue_add_split_cmd(state: State<'_, DbState>, song_id: i64, position_ms: i64, title: Option<String>) -> Result<String, String> {
+    crate::extras::add_cue_split(&state, song_id, position_ms, title)
+}
+
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
 #[tauri::command]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {
@@ -536,14 +552,15 @@ fn powershell_dialog(script: &str) -> Result<Option<String>, String> {
     Ok(if path.is_empty() { None } else { Some(path) })
 }
 
-/// 批次標籤工具預覽（P3-1 B）：改檔名、自動編號、從檔名填標籤、大小寫。不改任何東西。
-#[tauri::command]
+/// 批次標籤工具預覽（P3-1 B）：改檔名、自動編號、從檔名填標籤、大小寫、BPM。不改任何東西。
+/// 要讀很多檔案（BPM 還要解碼），不在主執行緒跑。
+#[tauri::command(async)]
 pub fn batch_tag_preview_cmd(state: State<'_, DbState>, req: crate::batchtag::BatchRequest) -> Result<Vec<crate::batchtag::PreviewRow>, String> {
     crate::extras::batch_preview(&state, &req)
 }
 
 /// 批次標籤工具執行（P3-1 B）。失敗的逐一列出。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn batch_tag_apply_cmd(state: State<'_, DbState>, req: crate::batchtag::BatchRequest) -> Result<crate::batchtag::BatchResult, String> {
     crate::extras::batch_apply(&state, &req)
 }

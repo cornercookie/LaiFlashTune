@@ -8,7 +8,7 @@ import type { Song, TagEdit } from '../types';
 import {
   addMusicFolder, browseFolder, convertAudio, ffmpegAvailable, listMusicFolders, readTags,
   removeMusicFolder, scanFolders, writeTags, playerPlayUrl, playerSetCrossfade,
-  setCover, removeCover, exportCover, pickImage, pickSaveImage,
+  setCover, removeCover, exportCover, pickImage, pickSaveImage, detectBpm,
   eqResponse,
   listRadio, saveRadio, renameRadio, deleteRadio,
 } from '../lib/api';
@@ -807,6 +807,12 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
             </label>
           ))}
         </div>
+        <button type="button" className="round w-auto px-3 text-xs" onClick={() => void run('偵測 BPM', async () => {
+          const bpm = await detectBpm(song.id);
+          if (bpm === null) return '偵測不到穩定的節奏，BPM 沒有改';
+          setForm((cur) => (cur ? { ...cur, bpm } : cur));
+          return `偵測到 ${bpm} BPM，按「寫入標籤」才會存進檔案`;
+        })}>偵測 BPM</button>
         <label className="block text-sm">內嵌歌詞
           <textarea className="field mt-1 h-32 font-mono text-xs" value={form.lyrics ?? ''} onChange={(e) => setText('lyrics', e.target.value)} />
         </label>

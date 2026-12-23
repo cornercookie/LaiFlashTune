@@ -1,0 +1,203 @@
+//! 章節與 CUE 編輯（P3-1 C）：在長檔目前的播放位置加分軌點，存成 P1-4 讀得懂的 .cue。
+//!
+//! - 一般長檔：同資料夾建 `<檔名>.cue`（已經有同名 .cue 就改那一份）。
+//! - CUE 分軌：改它的 .cue，把那一軌從分軌點切成兩軌。
+//! - 改既有的 .cue 之前先備份成 `.cue.bak`（已有備份就不再蓋）。寫出來是 UTF-8 加 BOM，P1-4 的解析器先試 UTF-8。
+//! - 只處理一個 FILE 的 .cue；REM 只保留 GENRE、DATE。INDEX 00（前奏間隔）不保留，這點會寫在畫面上。
+
+use std::path::{Path, PathBuf};
+
+use crate::scanner::cue::{parse_cue_file, CueSheet, CueTrack};
+
+/// 分軌點離其他分軌點、檔頭、檔尾至少要這麼遠。
+pub const MIN_GAP_MS: i64 = 1000;
+
+/// 毫秒換成 CUE 的 mm:ss:ff（每秒 75 格）。
+pub fn msf(ms: i64) -> String {
+    let frames_total = (ms.max(0) as i128 * 75 / 1000) as i64;
+    let (m, rest) = (frames_total / (75 * 60), frames_total % (75 * 60));
+    format!("{:02}:{:02}:{:02}", m, rest / 75, rest % 75)
+}
+
+fn quote(v: &str) -> String {
+    // CUE 的字串用雙引號包住，裡面不能有雙引號與換行
+    format!("\"{}\"", v.replace(['"', '\r', '\n'], " ").trim())
+}
+
+fn file_type(file: &str) -> &'static str {
+    match Path::new(file).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("mp3") => "MP3",
+        Some("aif") | Some("aiff") => "AIFF",
+        _ => "WAVE",
+    }
+}
+
+/// 把 CueSheet 寫成文字（不含 BOM）。
+pub fn render(sheet: &CueSheet) -> String {
+    let mut out = String::new();
+    if let Some(g) = sheet.tracks.first().and_then(|t| t.genre.clone()) {
+        out.push_str(&format!("REM GENRE {}\r\n", quote(&g)));
+    }
+    if let Some(d) = sheet.tracks.first().and_then(|t| t.date.clone()) {
+        out.push_str(&format!("REM DATE {}\r\n", d.replace(['\r', '\n'], " ")));
+    }
+    if let Some(p) = &sheet.sheet_performer {
+        out.push_str(&format!("PERFORMER {}\r\n", quote(p)));
+    }
+    if let Some(t) = &sheet.sheet_title {
+        out.push_str(&format!("TITLE {}\r\n", quote(t)));
+    }
+    out.push_str(&format!("FILE {} {}\r\n", quote(&sheet.file_path), file_type(&sheet.file_path)));
+    for (i, t) in sheet.tracks.iter().enumerate() {
+        out.push_str(&format!("  TRACK {:02} AUDIO\r\n", i + 1));
+        if let Some(title) = &t.title {
+            out.push_str(&format!("    TITLE {}\r\n", quote(title)));
+        }
+        if let Some(p) = &t.performer {
+            out.push_str(&format!("    PERFORMER {}\r\n", quote(p)));
+        }
+        out.push_str(&format!("    INDEX 01 {}\r\n", msf(t.start_ms)));
+    }
+    out
+}
+
+/// 在 `at_ms`（實體檔裡的絕對位置）加一個分軌點。回傳新軌的編號（1 起算）。
+pub fn insert_split(sheet: &mut CueSheet, at_ms: i64, title: Option<String>, duration_ms: i64) -> Result<usize, String> {
+    if at_ms < MIN_GAP_MS || (duration_ms > 0 && at_ms > duration_ms - MIN_GAP_MS) {
+        return Err("分軌點離開頭或結尾太近（至少 1 秒）".into());
+    }
+    if sheet.tracks.iter().any(|t| (t.start_ms - at_ms).abs() < MIN_GAP_MS) {
+        return Err("跟既有的分軌點太近（至少 1 秒）".into());
+    }
+    if sheet.tracks.len() >= 99 {
+        return Err("CUE 最多 99 軌".into());
+    }
+    let pos = sheet.tracks.iter().position(|t| t.start_ms > at_ms).unwrap_or(sheet.tracks.len());
+    let prev = pos.checked_sub(1).and_then(|i| sheet.tracks.get(i)).cloned();
+    let new = CueTrack {
+        index: 0,
+        title: Some(title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| format!("分軌 {}", pos + 1))),
+        performer: prev.as_ref().and_then(|p| p.performer.clone()),
+        start_ms: at_ms,
+        end_ms: None,
+        genre: prev.as_ref().and_then(|p| p.genre.clone()),
+        date: prev.as_ref().and_then(|p| p.date.clone()),
+    };
+    sheet.tracks.insert(pos, new);
+    renumber(sheet);
+    Ok(pos + 1)
+}
+
+fn renumber(sheet: &mut CueSheet) {
+    let starts: Vec<i64> = sheet.tracks.iter().map(|t| t.start_ms).collect();
+    for (i, t) in sheet.tracks.iter_mut().enumerate() {
+        t.index = (i + 1) as u8;
+        t.end_ms = starts.get(i + 1).copied();
+    }
+}
+
+/// 新的 .cue：整個檔案當第 1 軌，再加分軌點。
+pub fn new_sheet(audio_path: &Path, cue_path: &Path, first_title: Option<String>, performer: Option<String>, album: Option<String>) -> CueSheet {
+    let file_name = audio_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    CueSheet {
+        file_path: file_name,
+        cue_path: cue_path.to_string_lossy().into_owned(),
+        sheet_title: album.filter(|a| !a.trim().is_empty()),
+        sheet_performer: performer.clone().filter(|p| !p.trim().is_empty()),
+        tracks: vec![CueTrack {
+            index: 1,
+            title: Some(first_title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "分軌 1".into())),
+            performer: performer.filter(|p| !p.trim().is_empty()),
+            start_ms: 0,
+            end_ms: None,
+            genre: None,
+            date: None,
+        }],
+        track_errors: Vec::new(),
+    }
+}
+
+/// 寫出 .cue（UTF-8 加 BOM）。既有的檔案先備份成 .cue.bak（已有備份就不再蓋）。
+pub fn save(sheet: &CueSheet, cue_path: &Path) -> Result<Option<PathBuf>, String> {
+    let mut backup = None;
+    if cue_path.exists() {
+        let bak = PathBuf::from(format!("{}.bak", cue_path.to_string_lossy()));
+        if !bak.exists() {
+            std::fs::copy(cue_path, &bak).map_err(|e| format!("備份原本的 .cue 失敗：{e}"))?;
+            backup = Some(bak);
+        }
+    }
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(render(sheet).as_bytes());
+    let tmp = PathBuf::from(format!("{}.tmp", cue_path.to_string_lossy()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("寫 .cue 失敗：{e}"))?;
+    std::fs::rename(&tmp, cue_path).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("寫 .cue 失敗：{e}") })?;
+    Ok(backup)
+}
+
+/// 讀既有的 .cue 並確認它指向 `audio_path`。
+pub fn load_for(cue_path: &Path, audio_path: &Path) -> Result<CueSheet, String> {
+    let sheet = parse_cue_file(cue_path).map_err(|e| format!("讀不了 {}：{e}", cue_path.display()))?;
+    let target = cue_path.parent().unwrap_or(Path::new("")).join(&sheet.file_path);
+    let same = target.to_string_lossy().to_lowercase() == audio_path.to_string_lossy().to_lowercase()
+        || Path::new(&sheet.file_path).to_string_lossy().to_lowercase() == audio_path.to_string_lossy().to_lowercase();
+    if !same {
+        return Err(format!("{} 指向的是 {}，不是這首歌的檔案，不改它", cue_path.display(), sheet.file_path));
+    }
+    if !sheet.track_errors.is_empty() {
+        return Err(format!("{} 有讀不懂的軌，先不改：{}", cue_path.display(), sheet.track_errors.join("；")));
+    }
+    Ok(sheet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msf_format() {
+        assert_eq!(msf(0), "00:00:00");
+        assert_eq!(msf(1000), "00:01:00");
+        assert_eq!(msf(61_500), "01:01:37");
+        assert_eq!(msf(3_600_000), "60:00:00");
+    }
+
+    #[test]
+    fn new_cue_split_round_trips_through_p14_parser() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("長檔.flac");
+        std::fs::write(&audio, b"x").unwrap();
+        let cue = dir.path().join("長檔.cue");
+        let mut sheet = new_sheet(&audio, &cue, Some("第一段".into()), Some("歌手".into()), Some("專輯".into()));
+        assert_eq!(insert_split(&mut sheet, 120_000, Some("第二段".into()), 600_000).unwrap(), 2);
+        assert_eq!(insert_split(&mut sheet, 60_000, None, 600_000).unwrap(), 2, "插在中間會重新編號");
+        assert!(insert_split(&mut sheet, 60_400, None, 600_000).is_err(), "太近");
+        assert!(insert_split(&mut sheet, 599_500, None, 600_000).is_err(), "離結尾太近");
+        assert_eq!(save(&sheet, &cue).unwrap(), None, "新檔不用備份");
+        let back = load_for(&cue, &audio).unwrap();
+        assert_eq!(back.tracks.len(), 3);
+        assert_eq!(back.tracks.iter().map(|t| t.start_ms).collect::<Vec<_>>(), vec![0, 60_000, 120_000]);
+        assert_eq!(back.tracks[0].title.as_deref(), Some("第一段"));
+        assert_eq!(back.tracks[1].title.as_deref(), Some("分軌 2"));
+        assert_eq!(back.tracks[2].title.as_deref(), Some("第二段"));
+        assert_eq!(back.sheet_title.as_deref(), Some("專輯"));
+        assert_eq!(back.tracks[1].performer.as_deref(), Some("歌手"));
+        // 再改一次：原本的 .cue 會備份
+        let mut again = back;
+        insert_split(&mut again, 300_000, None, 600_000).unwrap();
+        let bak = save(&again, &cue).unwrap().expect("備份");
+        assert!(bak.is_file());
+        assert_eq!(load_for(&cue, &audio).unwrap().tracks.len(), 4);
+        // 已有備份就不再蓋
+        assert_eq!(save(&again, &cue).unwrap(), None);
+    }
+
+    #[test]
+    fn refuses_cue_for_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("a.flac");
+        let cue = dir.path().join("a.cue");
+        std::fs::write(&cue, "FILE \"b.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n").unwrap();
+        assert!(load_for(&cue, &audio).unwrap_err().contains("不是這首歌"));
+    }
+}

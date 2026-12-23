@@ -8,6 +8,7 @@ const KINDS: { kind: Kind; label: string }[] = [
   { kind: 'number', label: '自動編號' },
   { kind: 'fromFilename', label: '從檔名填標籤' },
   { kind: 'case', label: '大小寫' },
+  { kind: 'bpm', label: '偵測 BPM' },
 ];
 const STATUS: Record<string, string> = { change: '會改', same: '不用改', skip: '不改' };
 
@@ -29,6 +30,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
       case 'rename': return { kind, template, baseDir };
       case 'number': return { kind };
       case 'fromFilename': return { kind, pattern };
+      case 'bpm': return { kind };
       default: return { kind: 'case', fields, mode };
     }
   };
@@ -74,6 +76,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
             </div>
           </div>
         )}
+        {kind === 'bpm' && <p className="text-xs text-[#8a847a]">每首解碼約 60 秒（跳過開頭）算出 60–200 BPM，寫進 BPM 欄。預覽跟執行都會各算一次，歌多會比較久。偵測不到穩定節奏的歌會列出來不改。</p>}
         {kind === 'number' && <p className="text-xs text-[#8a847a]">照清單目前的順序把音軌號填成 1 到 {songs.length}，總音軌數填 {songs.length}。</p>}
         {kind === 'fromFilename' && (
           <div className="space-y-2">

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cue-add-split-cmd"
+description = "Enables the cue_add_split_cmd command without any pre-configured scope."
+commands.allow = ["cue_add_split_cmd"]
+
+[[permission]]
+identifier = "deny-cue-add-split-cmd"
+description = "Denies the cue_add_split_cmd command without any pre-configured scope."
+commands.deny = ["cue_add_split_cmd"]

@@ -18,6 +18,14 @@
 | 全部測試 | node 13 檔全過；cargo test（Wine）382 passed、4 failed（junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
 | 實機 | 沒做：真的曲庫改名、跨磁碟搬移、視窗操作 |
 
+## C BPM 與 CUE 分軌點：實測（2026-12-24）
+
+| 項目 | 結果 |
+| --- | --- |
+| analysis、cueedit 測試 | 6 項全過（Wine） |
+| 全部測試 | node 13 檔全過；cargo test（Wine）388 passed、4 failed（junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
+| 實機 | 沒做：真實音樂的 BPM 準確度（只用產生的節拍音軌測）、右鍵加分軌點後重新掃描 |
+
 ## Design／實作審查
 
 待進行。

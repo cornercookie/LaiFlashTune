@@ -61,6 +61,10 @@ const COMMANDS: &[&str] = &[
     "set_cover_cmd", "remove_cover_cmd", "export_cover_cmd", "pick_image_cmd", "pick_save_image_cmd",
     // P3-1 標籤編輯：批次工具
     "batch_tag_preview_cmd", "batch_tag_apply_cmd",
+    // P3-1 標籤編輯：BPM
+    "detect_bpm_cmd",
+    // P3-1 標籤編輯：CUE 分軌點
+    "cue_add_split_cmd",
 ];
 
 fn main() {
