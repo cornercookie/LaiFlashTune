@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
-import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot } from '../types';
+import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec } from '../types';
 import {
   addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
   listPlaylistItems, listPlaylists, listRecent, onScanProgress, playerLoad, playerPause, updatePlaylist, updatePlaylistOrder,
@@ -11,7 +11,7 @@ import {
   playerSetDefaultPlayer,
   writeTagsBatch, coverThumb, listRadio, saveRadio, renameRadio, deleteRadio,
   classifyDrop,
-  addSmartRule, listSmartRules, smartPlaylistSongs,
+  addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
   playerSetReplayGainMode, playerSetVolumeNormalization, playerSetRgPreampHas, playerSetRgPreampNone, playerSetAlbumContext,
   playerSetVolumeCurve, playerSetLoudnessCompensation,
   playerSetFadeSettings, playerSetGapMs, playerSetSilenceRemoval,
@@ -19,6 +19,8 @@ import {
 import { TrackTable, type SortKey } from './TrackTable';
 import { ViewSettings } from './ViewSettings';
 import { PlaylistTools } from './PlaylistTools';
+import { SmartEditor } from './SmartEditor';
+import { emptySpec } from './smartSpec';
 import { filterAcross } from './playlistTools';
 import {
   buildRows, cloneView, parseViewConfig, rowKey, sortSongs, viewKey, DEFAULT_VIEW, type ColumnKey, type ViewConfig,
@@ -123,6 +125,8 @@ export default function Shell() {
   const [listViewKey, setListViewKey] = useState(viewKey(null));
   const [viewOpen, setViewOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  // 智慧歌單編輯器（P2-5）：playlistId 為 null 表示新增。
+  const [smartEdit, setSmartEdit] = useState<{ playlistId: number | null; name: string; spec: SmartSpec } | null>(null);
   // 在所有開著的歌單裡找（P2-2 預審 #6）。
   const [searchAll, setSearchAll] = useState(false);
   const [acrossRows, setAcrossRows] = useState<Song[]>([]);
@@ -347,9 +351,10 @@ export default function Shell() {
     setPlaylistId(id);
     setFacet(null);
     const rules = await listSmartRules(id).catch(() => []);
-    if (rules.length) {
+    const isSmart = !!playlists.find((row) => row.id === id)?.is_smart || !!(await listPlaylists().catch(() => [])).find((row) => row.id === id)?.is_smart;
+    if (rules.length || isSmart) {
       setSmartList(true);
-      setSongs(await smartPlaylistSongs(id, 500, 0));
+      setSongs(await smartPlaylistSongs(id, 5000, 0));
       setHasMore(false);
       return;
     }
@@ -1548,40 +1553,7 @@ export default function Shell() {
           }}>
             <input className="field" placeholder="新歌單" value={newName} onChange={(e) => setNewName(e.target.value)} />
           </form>
-          <form className="px-3 pb-2 space-y-1" onSubmit={async (e) => {
-            e.preventDefault();
-            const name = smartName.trim();
-            if (!name) return;
-            if (smartKind === 'genre' && !smartGenre.trim()) {
-              setEngineError('要填曲風');
-              return;
-            }
-            try {
-              const id = await createPlaylist({ name, sort_order: playlists.length, is_smart: 1 });
-              if (smartKind === 'played') await addSmartRule(id, 'play_count', '>', '0');
-              else if (smartKind === 'month') {
-                const since = new Date(Date.now() - 30 * 86400000).toISOString();
-                await addSmartRule(id, 'added_at', '>', since);
-              } else if (smartKind === 'genre') await addSmartRule(id, 'genre', '=', smartGenre.trim());
-              else await addSmartRule(id, 'added_at', '>', '');
-              setSmartName('');
-              setSmartGenre('');
-              setPlaylists(await listPlaylists());
-              await openPlaylist(id, name);
-            } catch (err) {
-              setEngineError(err instanceof Error ? err.message : String(err));
-            }
-          }}>
-            <input className="field" placeholder="智慧歌單" value={smartName} onChange={(e) => setSmartName(e.target.value)} />
-            <select className="field" value={smartKind} onChange={(e) => setSmartKind(e.target.value)}>
-              <option value="played">播放次數最多</option>
-              <option value="added">最近加入</option>
-              <option value="month">最近 30 天加入</option>
-              <option value="genre">指定曲風</option>
-            </select>
-            {smartKind === 'genre' && <input className="field" placeholder="曲風" value={smartGenre} onChange={(e) => setSmartGenre(e.target.value)} />}
-            <button type="submit" className="round w-auto px-3 text-xs">建立智慧歌單</button>
-          </form>
+          <button type="button" className="flex items-center w-full min-h-9 px-3 text-left leading-5 text-[#8a847a]" onClick={() => setSmartEdit({ playlistId: null, name: '', spec: emptySpec() })}>新增智慧歌單</button>
           <button type="button" className="flex items-center w-full min-h-9 px-3 text-left leading-5 text-[#8a847a]" onClick={async () => {
             try {
               const picked = await pickM3u();
@@ -1652,6 +1624,17 @@ export default function Shell() {
                   }
                 }} />
                 <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={jumpToPlaying}>回到正在播放</button>
+                {view === 'playlist' && smartList && currentPlaylist && (
+                  <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={async (e) => {
+                    e.stopPropagation();
+                    try {
+                      const spec = await getSmartSpec(currentPlaylist.id);
+                      setSmartEdit({ playlistId: currentPlaylist.id, name: currentPlaylist.name, spec });
+                    } catch (err) {
+                      setEngineError(err instanceof Error ? err.message : String(err));
+                    }
+                  }}>編輯規則</button>
+                )}
                 {view === 'playlist' && !smartList && (
                   <label className="shrink-0 flex items-center gap-1 text-xs text-[#8a847a]">
                     <input type="checkbox" checked={searchAll} onChange={(e) => setSearchAll(e.target.checked)} />
@@ -1949,6 +1932,37 @@ export default function Shell() {
         </div>
         );
       })()}
+      {smartEdit && (
+        <SmartEditor
+          initialName={smartEdit.name}
+          initial={smartEdit.spec}
+          onClose={() => setSmartEdit(null)}
+          onSave={async (name, spec) => {
+            try {
+              let id = smartEdit.playlistId;
+              if (id == null) {
+                id = await createPlaylist({ name, sort_order: playlists.length, is_smart: 1 });
+              } else if (name !== smartEdit.name) {
+                await updatePlaylist(id, name);
+              }
+              try {
+                await saveSmartSpec(id, spec);
+              } catch (err) {
+                // 新建的歌單規格存不進去就刪掉，不留一個空的智慧歌單。
+                if (smartEdit.playlistId == null) await deletePlaylist(id).catch(() => {});
+                throw err;
+              }
+              setSmartEdit(null);
+              setPlaylists(await listPlaylists());
+              await openPlaylist(id, name);
+              setScan(`智慧歌單「${name}」已重算`);
+              return null;
+            } catch (err) {
+              return err instanceof Error ? err.message : String(err);
+            }
+          }}
+        />
+      )}
       {toolsOpen && !tool && currentPlaylist && !smartList && (
         <PlaylistTools
           playlist={currentPlaylist}

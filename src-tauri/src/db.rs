@@ -288,6 +288,10 @@ fn ensure_playlist_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> 
     if !names.iter().any(|n| n == "locked") {
         conn.execute("ALTER TABLE playlists ADD COLUMN locked INTEGER DEFAULT 0", [])?;
     }
+    // P2-5：智慧歌單規格（JSON，見 smart.rs）。NULL 表示沿用舊版 smart_playlist_rules。
+    if !names.iter().any(|n| n == "smart_json") {
+        conn.execute("ALTER TABLE playlists ADD COLUMN smart_json TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -626,6 +630,11 @@ pub fn record_play_history(conn: &rusqlite::Connection, id: i64) -> rusqlite::Re
         rusqlite::params![id, now],
     )?;
     Ok(())
+}
+
+/// 給其他模組（smart.rs）用的同一個轉換。
+pub(crate) fn song_from_row_pub(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
+    song_from_row(row)
 }
 
 fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {

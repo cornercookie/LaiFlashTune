@@ -160,6 +160,9 @@ export const listSmartRules = (playlistId: number) =>
   invokeCmd<{ field: string; operator: string; value: string }[]>('list_smart_rules_cmd', { playlistId });
 export const smartPlaylistSongs = (playlistId: number, limit: number, offset: number) =>
   invokeCmd<Song[]>('smart_playlist_songs_cmd', { playlistId, limit, offset });
+export const getSmartSpec = (playlistId: number) => invokeCmd<import('../types').SmartSpec>('get_smart_spec_cmd', { playlistId });
+export const saveSmartSpec = (playlistId: number, spec: import('../types').SmartSpec) =>
+  invokeCmd<import('../types').SmartSpec>('save_smart_spec_cmd', { playlistId, spec });
 export const revealInExplorer = (path: string) => invokeCmd('reveal_in_explorer_cmd', { path });
 export const browseFolder = () => invokeCmd<string | null>('browse_folder_cmd');
 export const takeOpenedFile = () => invokeCmd<string | null>('take_opened_file_cmd');

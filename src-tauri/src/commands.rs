@@ -494,7 +494,23 @@ pub fn smart_playlist_songs_cmd(
     offset: i64,
 ) -> Result<Vec<Song>, String> {
     let conn = db_lock(&state);
-    query_smart_playlist_songs(&conn, playlist_id, limit, offset).map_err(|e| e.to_string())
+    // P2-5：新版規格優先；舊版只有 smart_playlist_rules 的歌單換算成同樣的規格再查。
+    let spec = crate::smart::spec_for(&conn, playlist_id).map_err(|e| e.to_string())?;
+    crate::smart::query(&conn, &spec, limit, offset).map_err(|e| e.to_string())
+}
+
+/// 讀智慧歌單規格（P2-5）。舊版規則會換算成新格式回傳。
+#[tauri::command]
+pub fn get_smart_spec_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<crate::smart::SmartSpec, String> {
+    let conn = db_lock(&state);
+    crate::smart::spec_for(&conn, playlist_id).map_err(|e| e.to_string())
+}
+
+/// 存智慧歌單規格：欄位、運算子、排序都要在白名單裡，值要符合型別，否則拒絕。
+#[tauri::command]
+pub fn save_smart_spec_cmd(state: State<'_, DbState>, playlist_id: i64, spec: crate::smart::SmartSpec) -> Result<crate::smart::SmartSpec, String> {
+    let mut conn = db_lock(&state);
+    crate::smart::save_spec(&mut *conn, playlist_id, &spec)
 }
 
 // ============================================================================

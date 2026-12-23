@@ -47,6 +47,8 @@ const COMMANDS: &[&str] = &[
     "cover_thumb_cmd",
     // 歌單工具（P2-2）
     "set_playlist_locked_cmd", "dedupe_playlist_cmd", "similar_playlist_items_cmd", "remove_missing_from_playlist_cmd",
+    // 智慧歌單規格（P2-5）
+    "get_smart_spec_cmd", "save_smart_spec_cmd",
 ];
 
 fn main() {

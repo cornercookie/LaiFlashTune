@@ -19,6 +19,7 @@ mod native_pcm;
 mod transport;
 mod tools;
 mod next_track;
+mod smart;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -223,6 +224,8 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::save_smart_spec_cmd,
+                    commands::get_smart_spec_cmd,
                     commands::remove_missing_from_playlist_cmd,
                     commands::similar_playlist_items_cmd,
                     commands::dedupe_playlist_cmd,

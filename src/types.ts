@@ -259,3 +259,13 @@ export interface ConvertRequest {
   bitrate_kbps?: number | null;
 }
 
+
+/** 智慧歌單規格（P2-5，對應 Rust `smart::SmartSpec`）。 */
+export interface SmartRule { field: string; op: string; value: string; value2?: string | null }
+export interface SmartSpec {
+  matchMode: 'all' | 'any';
+  rules: SmartRule[];
+  folders: string[];
+  sort?: { field: string; dir: 'asc' | 'desc' } | null;
+  limit?: number | null;
+}

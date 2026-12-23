@@ -56,6 +56,7 @@ flowchart LR
 | command | 備註 |
 |---|---|
 | `set_playlist_locked_cmd`、`dedupe_playlist_cmd`、`similar_playlist_items_cmd`、`remove_missing_from_playlist_cmd` | 只動 `playlists`／`playlist_items`，參數是 id；改內容的先檢查鎖定 |
+| `get_smart_spec_cmd`、`save_smart_spec_cmd` | 規格經 `smart::validate` 驗證後才寫入；欄名只來自白名單 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
 
 ## 不可信的輸入與現有防護
@@ -67,4 +68,4 @@ flowchart LR
 | m3u、.lrc、標籤文字 | 路徑穿越、超長字串 | m3u 路徑只用來比對曲庫，不直接開檔 | — |
 | 轉檔輸出路徑 | 覆蓋既有檔案 | 由使用者指定資料夾 | 批次轉檔（P3-2）要檢查撞名與覆蓋 |
 | 搜尋字串 | SQL 注入 | 參數化查詢；`LIKE` 跳脫 `% _ \`；`MATCH` 的詞加引號 | — |
-| 智慧歌單規則 | SQL 注入 | 欄位與運算子白名單 | — |
+| 智慧歌單規則 | SQL 注入 | 欄位、運算子、排序欄白名單；值依型別驗證後綁定；`LIKE` 跳脫（`smart.rs`） | — |
