@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkPlus, Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec, ScheduleFire } from '../types';
 import {
-  cueAddSplit, onScheduleFire, systemSuspend, shutdownNow, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
+  cueAddSplit, playerSpectrumEnable, onScheduleFire, systemSuspend, shutdownNow, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
   listPlaylistItems, listPlaylists, listRecent, onScanProgress, playerLoad, playerPause, updatePlaylist, updatePlaylistOrder,
   playerPlay, playerPrepare, playerSetNext, playerClearNext, playerSeek, playerSetCrossfade, playerSetEq, playerSetMode, playerSetNormalize, playerSetPreamp, playerSetEqEnabled, playerSetFx, playerSetVolume, playerStatus,
   removeFromPlaylist, revealInExplorer, saveConfig, saveLyrics, scanFolders, searchSongs, setLyricsOffset, songPlayed, songsByField,
@@ -36,6 +36,7 @@ import { BatchTagTools } from './BatchTagTools';
 import { BatchConvert } from './BatchConvert';
 import { ScheduleView } from './ScheduleView';
 import { rampSteps } from './scheduleText';
+import { Spectrum } from './Spectrum';
 import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
 import { FX_DEFAULT, parseAuto, pickAutoPreset, sceneFx, type AutoEq, type Fx, type Scene } from './fx';
@@ -1550,6 +1551,12 @@ export default function Shell() {
     pushVolume(v, mute);
   };
 
+  // P3-5：頻譜，預設關；開關存在設定裡
+  const [spectrumOn, setSpectrumOn] = useState(false);
+  useEffect(() => { getConfig('spectrum_enabled').then((v) => setSpectrumOn(v === 'true')).catch(() => {}); }, []);
+  useEffect(() => { playerSpectrumEnable(spectrumOn && playing).catch(() => {}); }, [spectrumOn, playing]);
+  const toggleSpectrum = () => { const next = !spectrumOn; setSpectrumOn(next); saveConfig('spectrum_enabled', next ? 'true' : 'false').catch(() => {}); };
+
   // P3-4：排程任務的動作。後端時間到就發 schedule-fire，這裡用目前的播放函式執行。
   const [shutdownIn, setShutdownIn] = useState<number | null>(null);
   const rampRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1750,6 +1757,7 @@ export default function Shell() {
           </div>
           <button type="button" className="round w-auto px-2 text-[11px] shrink-0" onClick={() => { toggleMini().catch((e) => setEngineError(String(e))); }}>還原</button>
         </div>
+        {spectrumOn && <Spectrum active={playing} width={440} height={24} />}
         <div className="flex items-center gap-2 min-w-0">
           <button className="round" aria-label="上一首" onClick={() => step(-1)}><SkipBack size={14} /></button>
           <button className="round" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={14} /> : <Play size={14} />}</button>
@@ -2117,6 +2125,7 @@ export default function Shell() {
       )}
       <footer className="shrink-0 border-t border-[#2a2723] px-4 py-2">
         <div className="flex items-center gap-3 min-w-0">
+          {spectrumOn && <Spectrum active={playing} />}
           {activeId && activeId > 0 && !radioTitle && covers[activeId] ? <img src={covers[activeId] ?? undefined} alt="" className="w-9 h-9 object-cover shrink-0" /> : null}
           <button className="round" aria-label="上一首" onClick={() => step(-1)}><SkipBack size={16} /></button>
           <button className="round" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); void flushNowRef.current().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
@@ -2185,6 +2194,7 @@ export default function Shell() {
             setStopAfterCurrent(!stopAfterCurrent);
             if (!stopAfterCurrent) setSleepSeconds(0);
           }} title="這首播完不再播下一首">{stopAfterCurrent ? '結束後不播下一首 ✔' : '結束後不播下一首'}</button>
+              <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${spectrumOn ? 'text-[#e23b2f]' : ''}`} onClick={toggleSpectrum} title="在底部顯示頻譜（預設關）">{spectrumOn ? '頻譜 ✔' : '頻譜'}</button>
             </div>
           </details>
         </div>

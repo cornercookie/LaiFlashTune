@@ -31,6 +31,7 @@ mod rgcalc;
 mod convert;
 mod radiorec;
 mod schedule;
+mod spectrum;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -239,6 +240,8 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::player_spectrum_cmd,
+                    commands::player_spectrum_enable_cmd,
                     commands::system_suspend_cmd,
                     commands::schedule_delete_cmd,
                     commands::schedule_save_cmd,

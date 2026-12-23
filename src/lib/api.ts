@@ -195,6 +195,8 @@ export const scheduleDelete = (id: number) => invokeCmd('schedule_delete_cmd', {
 export const systemSuspend = (hibernate: boolean) => invokeCmd('system_suspend_cmd', { hibernate });
 export const onScheduleFire = (cb: (f: import('../types').ScheduleFire) => void) =>
   listen<import('../types').ScheduleFire>('schedule-fire', (event) => cb(event.payload));
+export const playerSpectrumEnable = (on: boolean) => invokeCmd('player_spectrum_enable_cmd', { on });
+export const playerSpectrum = (bands: number) => invokeCmd<number[]>('player_spectrum_cmd', { bands });
 export const writeTagsBatch = (batch: import('../types').TagBatch) =>
   invokeCmd<import('../types').TagBatchResult>('write_tags_batch_cmd', { batch });
 export const ffmpegAvailable = () => invokeCmd<boolean>('ffmpeg_available_cmd');

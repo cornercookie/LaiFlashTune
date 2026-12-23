@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-spectrum-cmd"
+description = "Enables the player_spectrum_cmd command without any pre-configured scope."
+commands.allow = ["player_spectrum_cmd"]
+
+[[permission]]
+identifier = "deny-player-spectrum-cmd"
+description = "Denies the player_spectrum_cmd command without any pre-configured scope."
+commands.deny = ["player_spectrum_cmd"]

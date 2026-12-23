@@ -77,7 +77,8 @@
     "allow-replaygain-calc-cmd",
     "allow-convert-info-cmd", "allow-set-external-encoders-cmd", "allow-convert-start-cmd", "allow-convert-cancel-cmd", "allow-shutdown-now-cmd",
     "allow-radio-resolve-cmd", "allow-radio-record-start-cmd", "allow-radio-record-stop-cmd", "allow-radio-record-status-cmd",
-    "allow-schedule-list-cmd", "allow-schedule-save-cmd", "allow-schedule-delete-cmd", "allow-system-suspend-cmd"
+    "allow-schedule-list-cmd", "allow-schedule-save-cmd", "allow-schedule-delete-cmd", "allow-system-suspend-cmd",
+    "allow-player-spectrum-enable-cmd", "allow-player-spectrum-cmd"
   ],
   "commands": [
     "player_load", "player_prepare", "player_preload", "player_set_next", "player_clear_next",
@@ -120,6 +121,7 @@
     "replaygain_calc_cmd",
     "convert_info_cmd", "set_external_encoders_cmd", "convert_start_cmd", "convert_cancel_cmd", "shutdown_now_cmd",
     "radio_resolve_cmd", "radio_record_start_cmd", "radio_record_stop_cmd", "radio_record_status_cmd",
-    "schedule_list_cmd", "schedule_save_cmd", "schedule_delete_cmd", "system_suspend_cmd"
+    "schedule_list_cmd", "schedule_save_cmd", "schedule_delete_cmd", "system_suspend_cmd",
+    "player_spectrum_enable_cmd", "player_spectrum_cmd"
   ]
 }

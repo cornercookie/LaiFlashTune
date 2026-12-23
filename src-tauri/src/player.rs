@@ -3414,6 +3414,7 @@ impl AudioEngine {
             } else {
                 frame
             };
+            crate::spectrum::push(frame, rate); // P3-5：音量之前的最後一個幀
             output.push(frame.map(|sample| sample * self.volume_gain));
             if self.core.fade_gate.lock().unwrap().done_target
                 .is_some_and(|(target, _)| target != FadeTarget::None)

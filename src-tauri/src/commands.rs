@@ -616,6 +616,19 @@ pub fn system_suspend_cmd(hibernate: bool) -> Result<(), String> {
     crate::schedule::suspend(hibernate)
 }
 
+/// 開關頻譜取樣（P3-5）。關著的時候音訊執行緒只多讀一個原子變數。
+#[tauri::command]
+pub fn player_spectrum_enable_cmd(on: bool) -> Result<(), String> {
+    crate::spectrum::set_enabled(on);
+    Ok(())
+}
+
+/// 目前的頻譜（P3-5）：32 或 64 個 0–1 的值；沒有新樣本（暫停、停止）時全零。
+#[tauri::command]
+pub fn player_spectrum_cmd(bands: usize) -> Result<Vec<f32>, String> {
+    Ok(crate::spectrum::snapshot(bands))
+}
+
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
 #[tauri::command]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {

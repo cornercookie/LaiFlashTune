@@ -73,6 +73,8 @@ const COMMANDS: &[&str] = &[
     "radio_resolve_cmd", "radio_record_start_cmd", "radio_record_stop_cmd", "radio_record_status_cmd",
     // P3-4 鬧鐘與排程
     "schedule_list_cmd", "schedule_save_cmd", "schedule_delete_cmd", "system_suspend_cmd",
+    // P3-5 頻譜
+    "player_spectrum_enable_cmd", "player_spectrum_cmd",
 ];
 
 fn main() {

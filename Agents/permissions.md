@@ -78,6 +78,7 @@ flowchart LR
 | `schedule_list_cmd` | 只讀 |
 | `schedule_save_cmd`、`schedule_delete_cmd` | 寫 `scheduled_tasks`；動作只能從固定清單選 |
 | `system_suspend_cmd` | `SetSuspendState` 讓電腦睡眠或休眠；只由使用者建立的排程任務觸發 |
+| `player_spectrum_enable_cmd`、`player_spectrum_cmd` | 只讀播放中的樣本 |
 | `export_cover_cmd` | 寫到使用者選的路徑，不覆蓋既有檔案 |
 | `pick_image_cmd`、`pick_save_image_cmd` | 開 Windows 檔案對話框，只回路徑 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
