@@ -486,6 +486,12 @@ pub fn record_listen_cmd(state: State<'_, DbState>, song_id: i64, kind: crate::r
     crate::ratings::record_listen(&mut *conn, song_id, kind)
 }
 
+/// 換掉全部的全域快捷鍵（P2-6）。回傳註冊成功的動作與失敗原因（格式不合、媒體鍵、被別的程式佔用）。
+#[tauri::command]
+pub fn set_global_hotkeys_cmd(bindings: Vec<crate::hotkeys::Binding>) -> Result<crate::hotkeys::RegisterResult, String> {
+    crate::hotkeys::set_global(&bindings)
+}
+
 /// 鎖定或解鎖歌單（P2-2）。
 #[tauri::command]
 pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool) -> Result<(), String> {

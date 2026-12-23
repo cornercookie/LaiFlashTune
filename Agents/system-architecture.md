@@ -58,6 +58,7 @@ flowchart LR
 | 電台解碼 | 背景工作管理 curl 與 FFmpeg 子程序 | curl 經管道傳輸 HTTP／HTTPS 串流，FFmpeg 輸出 PCM。切台或停止時取消與回收子程序 |
 | 單一實例監聽 | 背景執行緒 | TCP 收路徑 → 發 `open-file` 事件 |
 | 系統匣 / SMTC | Tauri / souvlaki | 發 `transport` 事件（toggle / prev / next） |
+| 全域快捷鍵（P2-6） | 專屬執行緒 `global-hotkeys`，跑 Win32 訊息迴圈 | `set_global_hotkeys_cmd` 以 `PostThreadMessageW` 通知重新註冊；`WM_HOTKEY` 發 `hotkey` 事件（動作名稱），顯示／隱藏視窗直接處理 |
 
 `player_position` 固定回傳 0；播放位置只看 `player_status`。
 

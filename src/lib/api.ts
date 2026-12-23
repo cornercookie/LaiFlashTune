@@ -75,6 +75,10 @@ export const removeFromPlaylist = (itemId: number) => invokeCmd('remove_from_pla
 export const updatePlaylistOrder = (playlistId: number, itemIds: number[]) =>
   invokeCmd('update_playlist_order_cmd', { update: { playlist_id: playlistId, item_ids: itemIds } satisfies PlaylistOrderUpdate });
 
+/* ---------- 快捷鍵（P2-6） ---------- */
+export const setGlobalHotkeys = (bindings: { action: string; combo: string }[]) =>
+  invokeCmd<{ registered: string[]; failed: string[] }>('set_global_hotkeys_cmd', { bindings });
+
 /* ---------- 評分（P2-4） ---------- */
 export const setRating = (songIds: number[], rating: number | null) =>
   invokeCmd<{ updated: number; failed: string[] }>('set_rating_cmd', { songIds, rating });

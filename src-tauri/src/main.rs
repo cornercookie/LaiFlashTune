@@ -21,6 +21,7 @@ mod tools;
 mod next_track;
 mod smart;
 mod ratings;
+mod hotkeys;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -118,6 +119,8 @@ fn main() {
         .setup(|app| {
             open_with::start_listener(app.handle().clone());
             transport::install(app.handle());
+            #[cfg(windows)]
+            hotkeys::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -225,6 +228,7 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::set_global_hotkeys_cmd,
                     commands::record_listen_cmd,
                     commands::set_rating_cmd,
                     commands::delete_bookmark_cmd,

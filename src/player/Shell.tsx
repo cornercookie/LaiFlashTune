@@ -11,7 +11,7 @@ import {
   playerSetDefaultPlayer,
   writeTagsBatch, coverThumb, listRadio, saveRadio, renameRadio, deleteRadio,
   classifyDrop,
-  addBookmark, recordListen, setRating, addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
+  addBookmark, recordListen, setRating, setGlobalHotkeys, playerStop, addSmartRule, listSmartRules, smartPlaylistSongs, getSmartSpec, saveSmartSpec,
   playerSetReplayGainMode, playerSetVolumeNormalization, playerSetRgPreampHas, playerSetRgPreampNone, playerSetAlbumContext,
   playerSetVolumeCurve, playerSetLoudnessCompensation,
   playerSetFadeSettings, playerSetGapMs, playerSetSilenceRemoval,
@@ -22,6 +22,8 @@ import { PlaylistTools } from './PlaylistTools';
 import { SmartEditor } from './SmartEditor';
 import { BookmarksView } from './Bookmarks';
 import { Stars } from './Stars';
+import { HotkeySettings } from './HotkeySettings';
+import { ACTIONS, DEFAULT_HOTKEYS, actionFor, comboFromEvent, globalBindings, parseHotkeys, type Hotkeys } from './hotkeys';
 import { onManualSwitch, onSnapshot, type Listen } from './listen';
 import { emptySpec } from './smartSpec';
 import { filterAcross } from './playlistTools';
@@ -135,6 +137,12 @@ export default function Shell() {
   // 目前這一次播放（以 play_seq 區分）；closed = 已經記過略過或聽完。
   const listenRef = useRef<Listen>(null);
   const durationRef = useRef(0);
+  // 快捷鍵（P2-6）
+  const [hotkeys, setHotkeys] = useState<Hotkeys>(DEFAULT_HOTKEYS);
+  const hotkeysRef = useRef<Hotkeys>(DEFAULT_HOTKEYS);
+  hotkeysRef.current = hotkeys;
+  const [globalFailed, setGlobalFailed] = useState<string[]>([]);
+  const actionRef = useRef<(action: string) => void>(() => {});
   // 智慧歌單編輯器（P2-5）：playlistId 為 null 表示新增。
   const [smartEdit, setSmartEdit] = useState<{ playlistId: number | null; name: string; spec: SmartSpec } | null>(null);
   // 在所有開著的歌單裡找（P2-2 預審 #6）。
@@ -480,6 +488,12 @@ export default function Shell() {
       try {
         const pls = await listPlaylists();
         setPlaylists(pls);
+        {
+          const hk = parseHotkeys(await getConfig('hotkeys').catch(() => null));
+          setHotkeys(hk);
+          hotkeysRef.current = hk;
+          if (Object.keys(hk.global).length) void registerGlobal(hk);
+        }
         setAutoRatingOn((await getConfig('auto_rating').catch(() => null)) !== 'false');
         setRatingWriteTags((await getConfig('rating_write_tags').catch(() => null)) === 'true');
         const savedDefault = parseViewConfig(await getConfig(viewKey(null)).catch(() => null));
@@ -798,6 +812,29 @@ export default function Shell() {
   const addBookmarkRef = useRef(addBookmarkHere);
   addBookmarkRef.current = addBookmarkHere;
 
+  async function registerGlobal(h: Hotkeys) {
+    try {
+      const result = await setGlobalHotkeys(globalBindings(h));
+      const label = (line: string) => {
+        const i = line.indexOf('：');
+        const key = i > 0 ? line.slice(0, i) : '';
+        const name = ACTIONS.find((a) => a.key === key)?.label;
+        return name ? `${name}${line.slice(i)}` : line;
+      };
+      setGlobalFailed(result.failed.map(label));
+    } catch (e) {
+      setGlobalFailed([e instanceof Error ? e.message : String(e)]);
+    }
+  }
+
+  const changeHotkeys = (next: Hotkeys) => {
+    const globalChanged = JSON.stringify(next.global) !== JSON.stringify(hotkeysRef.current.global);
+    setHotkeys(next);
+    hotkeysRef.current = next;
+    saveConfig('hotkeys', JSON.stringify(next)).catch((e) => setEngineError(String(e)));
+    if (globalChanged) void registerGlobal(next);
+  };
+
   const playSong = async (song: Song, list = shown) => {
     if (song.missing) {
       setEngineError(`缺檔，無法播放：${song.path}`);
@@ -921,6 +958,11 @@ export default function Shell() {
       if (kind === 'play' || kind === 'toggle') playerPlay().catch((err) => setEngineError(String(err)));
     }));
     return () => { un.then((fn) => fn()); };
+  }, []);
+
+  useEffect(() => {
+    const un = import('@tauri-apps/api/event').then(({ listen }) => listen<string>('hotkey', (event) => actionRef.current(event.payload)));
+    return () => { un.then((fn) => fn()).catch(() => {}); };
   }, []);
 
   useEffect(() => {
@@ -1143,12 +1185,13 @@ export default function Shell() {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.code === 'Space' && tag !== 'BUTTON') {
+      // 可自訂的本機快捷鍵（P2-6）。按鈕上的空白鍵照舊按按鈕。
+      const combo = comboFromEvent(e);
+      const action = combo ? actionFor(hotkeysRef.current.local, combo) : null;
+      if (action && !(tag === 'BUTTON' && combo === 'Space')) {
         e.preventDefault();
-        if (playingRef.current) {
-          playerPause().catch((err) => setEngineError(String(err)));
-          void flushNowRef.current().catch((err) => setEngineError(String(err)));
-        } else playerPlay().catch((err) => setEngineError(String(err)));
+        actionRef.current(action);
+        return;
       }
       if (e.code === 'Enter' && tag !== 'BUTTON') {
         const id = selectedRef.current[0];
@@ -1178,8 +1221,6 @@ export default function Shell() {
           }
         })().catch((err) => setEngineError(err instanceof Error ? err.message : String(err)));
       }
-      if (e.code === 'ArrowRight' && e.altKey) step(1);
-      if (e.code === 'ArrowLeft' && e.altKey) step(-1);
       if (e.code === 'KeyF' && e.ctrlKey) { e.preventDefault(); document.getElementById('filter')?.focus(); }
     };
     window.addEventListener('keydown', onKey);
@@ -1567,6 +1608,47 @@ export default function Shell() {
     await win.setSize(new LogicalSize(1200, 800));
   };
 
+  // 快捷鍵的動作（本機與全域共用）。每次 render 更新，所以用的是最新的狀態。
+  actionRef.current = (action: string) => {
+    const seek = (deltaMs: number) => {
+      if (radioTitle) return;
+      const ms = Math.max(0, Math.min(positionRef.current + deltaMs, durationRef.current || Number.MAX_SAFE_INTEGER));
+      positionRef.current = ms;
+      setPosition(ms);
+      playerSeek(ms).catch((err) => setEngineError(String(err)));
+    };
+    switch (action) {
+      case 'play_pause':
+        if (playingRef.current) {
+          playerPause().catch((err) => setEngineError(String(err)));
+          void flushNowRef.current().catch((err) => setEngineError(String(err)));
+        } else playerPlay().catch((err) => setEngineError(String(err)));
+        break;
+      case 'stop': playerStop().catch((err) => setEngineError(String(err))); void flushNowRef.current().catch(() => {}); break;
+      case 'prev': void stepRef.current(-1); break;
+      case 'next': void stepRef.current(1); break;
+      case 'volume_up': setSliderVolume(volRef.current + 0.05); break;
+      case 'volume_down': setSliderVolume(volRef.current - 0.05); break;
+      case 'mute': toggleMute(); break;
+      case 'seek_forward': seek(hotkeysRef.current.seekSeconds * 1000); break;
+      case 'seek_back': seek(-hotkeysRef.current.seekSeconds * 1000); break;
+      case 'cycle_mode': cycleMode(); break;
+      case 'add_bookmark': void addBookmarkRef.current(); break;
+      case 'rate_1': case 'rate_2': case 'rate_3': case 'rate_4': case 'rate_5': {
+        const target = active && active.id > 0 ? active : null;
+        if (target) void rate([target], Number(action.slice(-1)));
+        break;
+      }
+      case 'toggle_eq': changeEqEnabled(!eqOnRef.current); break;
+      case 'toggle_mini': void toggleMini().catch((err) => setEngineError(String(err))); break;
+      case 'show_hide':
+        // 本機觸發時視窗一定在前景，所以是藏起來；全域的顯示／隱藏在 Rust 端處理。
+        import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().hide()).catch((err) => setEngineError(String(err)));
+        break;
+      default: break;
+    }
+  };
+
   if (mini) {
     return (
       <div className="h-screen flex flex-col justify-center gap-2 bg-[#12110f] text-[#f4f0e8] px-3 py-2" style={playing ? { boxShadow: 'inset 0 0 0 1px #e23b2f' } : undefined}>
@@ -1875,6 +1957,7 @@ export default function Shell() {
                   手動評分時同時寫進檔案標籤（MP3／WAV 寫 POPM，FLAC／Ogg 寫 RATING；其他格式與 CUE 分軌不寫，失敗的逐一列出）
                 </label>
               </div>
+              <HotkeySettings hotkeys={hotkeys} globalFailed={globalFailed} onChange={changeHotkeys} />
             </div>
           )}
         </main>

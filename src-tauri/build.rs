@@ -53,6 +53,8 @@ const COMMANDS: &[&str] = &[
     "add_bookmark_cmd", "list_bookmarks_cmd", "rename_bookmark_cmd", "delete_bookmark_cmd",
     // 評分（P2-4）
     "set_rating_cmd", "record_listen_cmd",
+    // 快捷鍵（P2-6）
+    "set_global_hotkeys_cmd",
 ];
 
 fn main() {

@@ -147,6 +147,7 @@ erDiagram
 | `volume_curve` | `"log"`（預設）或 `"linear"` | `player_set_volume_curve` command 呼叫時，由 `save_config_kv` 寫入 |
 | `audio_output` | `{"version":1,"mode":"wasapi_shared","deviceRef":null}`，最多 4096 位元組 | `db::load_audio_output_pref`／`save_audio_output_pref` 專用，切換接受後更新。`AppConfig` 不含此值，通用指令拒絕保留鍵及前後空白變體 |
 | `loudness_compensation` | `"true"` 或 `"false"`（預設 `"false"`） | `player_set_loudness_compensation` command 呼叫時，由 `save_config_kv` 寫入 |
+| `hotkeys` | JSON `{ local, global, seekSeconds }`（P2-6，`hotkeys.ts` 的 `parseHotkeys` 讀取） | 設定頁改快捷鍵時 |
 | `auto_rating` | `"true"`／`"false"`，沒有時視為 true（P2-4） | 設定頁切換時 |
 | `rating_write_tags` | `"true"`／`"false"`，預設 false（P2-4） | 設定頁切換時；`set_rating_cmd` 讀取 |
 | `playlist_view:<歌單 id>`、`playlist_view:default` | JSON `{ group, template, twoLine, columns, widths }`（P2-1，`src/player/listView.ts` 的 `parseViewConfig` 讀取，壞資料退回預設） | 在「顯示」面板改設定時；拖欄寬停 500ms 後 |
