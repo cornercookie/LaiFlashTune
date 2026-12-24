@@ -165,6 +165,11 @@ export const setCover = (songId: number, imagePath: string) => invokeCmd<string 
 export const removeCover = (songId: number) => invokeCmd<string | null>('remove_cover_cmd', { songId });
 export const exportCover = (songId: number, outPath: string) => invokeCmd<string>('export_cover_cmd', { songId, outPath });
 export const pickImage = () => invokeCmd<string | null>('pick_image_cmd');
+// P3-6 MIDI 音色檔
+export interface MidiInfo { soundfont: string | null; cache_dir: string }
+export const midiInfo = () => invokeCmd<MidiInfo>('midi_info_cmd');
+export const midiSetSoundfont = (path: string | null) => invokeCmd<void>('midi_set_soundfont_cmd', { path });
+export const pickSoundfont = () => invokeCmd<string | null>('pick_soundfont_cmd');
 export const pickSaveImage = () => invokeCmd<string | null>('pick_save_image_cmd');
 export const batchTagPreview = (req: { songIds: number[]; op: import('../types').BatchOp }) =>
   invokeCmd<import('../types').BatchPreviewRow[]>('batch_tag_preview_cmd', { req });

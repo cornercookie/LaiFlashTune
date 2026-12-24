@@ -6911,12 +6911,16 @@ fn prepare_track_for_request(path: &str, cue: CuePlaybackInfo, song_id: i64, seq
     // 虛擬識別只供快照與 seek 重建；開檔、ffprobe／ffmpeg 一律用 DB 的實體路徑。
     let source_path = cue.physical_path(path);
     let absolute_ms = cue.absolute_position_ms(0);
-    let path_buf = std::path::PathBuf::from(source_path);
+    // P3-6：MIDI 換成合成好的 WAV（identity 仍用原本的 .mid）。
+    let is_midi_source = std::path::Path::new(source_path).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| crate::midi::is_midi_ext(&e.to_ascii_lowercase()));
+    let rendered_source = crate::midi::playable_source(source_path)?;
+    let path_buf = std::path::PathBuf::from(&rendered_source);
 
     // 使用 handle 持有機制：開啟並驗證檔案，回傳持有的 handle
     let mut file = open_validated_file(&path_buf)?;
     let final_path = get_final_path_from_handle(&file)?;
-    let identity_path = if is_cue { path.to_string() } else { final_path.clone() };
+    let identity_path = if is_cue || is_midi_source { path.to_string() } else { final_path.clone() };
 
     // 複製 handle 供長檔延後串流使用（若需要）
     let file_for_stream = file.try_clone().map_err(|e| format!("複製 handle 失敗: {e}"))?;
@@ -13288,5 +13292,34 @@ mod tests {
         assert_eq!(diag3.b_eof, None, "不可信 duration_ms 不得提前觸發 BReader::eof_idx");
         assert_eq!(entries3.len() as u64, expected3, "B 應完整播放 96000 幀而非在 1000ms 被截斷");
         assert!((out3.len() as i64 - expected3 as i64).abs() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod midi_tests {
+    use super::*;
+
+    /// P3-6：.mid 走播放管線時先合成成 WAV，再由 symphonia 解碼；識別路徑仍是原本的 .mid。
+    #[test]
+    fn midi_is_rendered_then_decoded_by_symphonia() {
+        let _l = crate::midi::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mid = dir.path().join("song.mid");
+        std::fs::write(&mid, crate::midi::testdata::midi(960)).unwrap();
+        let sf = dir.path().join("t.sf2");
+        std::fs::write(&sf, crate::midi::testdata::soundfont()).unwrap();
+
+        crate::midi::set_soundfont(None);
+        let err = prepare_track_with_pcm_limit(mid.to_str().unwrap(), CuePlaybackInfo::default(), 1, 1, 1, None, None, None, None, false, crate::player::PCM_MAX_BYTES).err().unwrap();
+        assert!(err.contains("音色檔"), "{err}");
+
+        crate::midi::set_soundfont(Some(sf));
+        let track = prepare_track_with_pcm_limit(mid.to_str().unwrap(), CuePlaybackInfo::default(), 1, 1, 1, None, None, None, None, false, crate::player::PCM_MAX_BYTES).unwrap();
+        crate::midi::set_soundfont(None);
+        assert_eq!(track.decoder, "symphonia");
+        assert_eq!(track.rate, crate::midi::SAMPLE_RATE);
+        assert_eq!(track.channels, 2);
+        assert!(track.duration_ms >= 1000 && track.duration_ms < 4500, "{}", track.duration_ms);
+        assert_eq!(track.path, mid.to_str().unwrap(), "識別路徑要是原本的 .mid");
     }
 }

@@ -32,6 +32,7 @@ mod convert;
 mod radiorec;
 mod schedule;
 mod spectrum;
+mod midi;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -87,6 +88,12 @@ fn main() {
 
     // 載入設定（在音訊執行緒啟動前讀取，啟動後套用）
     let config = crate::db::load_config(&db_conn).unwrap_or_default();
+    // P3-6：MIDI 音色檔只記路徑，第一次播 MIDI 時才讀。
+    if let Ok(Some(sf)) = crate::db::get_config_value(&db_conn, crate::midi::SOUNDFONT_KEY) {
+        if !sf.trim().is_empty() {
+            crate::midi::set_soundfont(Some(std::path::PathBuf::from(sf.trim())));
+        }
+    }
 
     let output_pref = crate::db::load_audio_output_pref(&db_conn).ok().flatten().unwrap_or_default();
     let output_db = crate::db::open_connection(&db_path()).and_then(|conn| {
@@ -240,6 +247,9 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::pick_soundfont_cmd,
+                    commands::midi_set_soundfont_cmd,
+                    commands::midi_info_cmd,
                     commands::player_spectrum_cmd,
                     commands::player_spectrum_enable_cmd,
                     commands::system_suspend_cmd,

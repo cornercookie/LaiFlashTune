@@ -503,6 +503,9 @@ impl Drop for NextCoordinator {
 fn prepare_track(path: &str, song_id: i64, cancel: Arc<std::sync::atomic::AtomicBool>, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>) -> Result<PreparedTrack, String> {
     // S1: 驗證本機路徑並取得 handle（NT6: TOCTOU 緩解）
     validate_local_path(Path::new(path))?;
+    // P3-6：MIDI 換成合成好的 WAV。
+    let rendered = crate::midi::playable_source(path)?;
+    let path = rendered.as_str();
     let mut file = std::fs::File::open(path).map_err(|e| format!("開啟檔案失敗: {e}"))?;
     
     let ext = Path::new(path)

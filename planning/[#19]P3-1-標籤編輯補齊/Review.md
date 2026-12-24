@@ -36,6 +36,15 @@
 | 偶發失敗 | 整套平行跑時，`playback_pipeline` 兩個交叉淡化測試（`crossfade_mid_playback_disable_memory_b_and_stream_a_ring_no_skip`、`crossfade_case2_stream_to_stream_playback_core`）在 4 核心的 Wine 環境偶爾失敗（這次 7 輪有 4 輪多 1 個失敗）；單獨跑 5 輪全過。這兩個測試等背景執行緒填資料，跟這次的改動沒有共用程式；加了新測試之後整套比較忙才出現 |
 | 實機 | 沒做：真實音樂、MP4 與 Opus 的 ReplayGain 標籤、多聲道檔案 |
 
+## E 簡繁轉換：實測（2026-12-24）
+
+| 項目 | 結果 |
+| --- | --- |
+| 套件 | `ferrous-opencc` =0.4.0（Apache-2.0），只開簡繁兩個 feature；新增的相依：fst、rkyv 與它的 derive 等 |
+| 測試 | `chinese_conversion_uses_phrases_not_just_characters` 通過（Wine） |
+| 全部測試 | node 17 檔全過；cargo test（Wine）417 passed、4 failed（junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
+| 實機 | 沒做：真實曲庫的專有名詞轉換結果 |
+
 ## Design／實作審查
 
 待進行。

@@ -8,7 +8,7 @@
 | --- | --- |
 | 基準 | `main@5ed40a7` |
 | 版本 | v1（2026-12-24） |
-| 分段 | A 欄位、封面、格式限制；B 批次工具；C BPM、CUE 分軌點；D ReplayGain 計算、簡繁轉換 |
+| 分段 | A 欄位、封面、格式限制；B 批次工具；C BPM、CUE 分軌點；D ReplayGain 計算；E 簡繁轉換 |
 
 ## 1. 預審意見怎麼處理
 
@@ -79,9 +79,15 @@ flowchart LR
 3. 寫入：REPLAYGAIN_TRACK_GAIN／PEAK、REPLAYGAIN_ALBUM_GAIN／PEAK（格式「-6.25 dB」、「0.987654」）。ID3v2 寫成 TXXX（lofty 0.9 從通用標籤轉換會失敗，所以直接組 ID3v2 標籤）；MP4 寫 `----:com.apple.iTunes:` freeform；Opus 另外寫 R128_TRACK_GAIN／R128_ALBUM_GAIN（Q7.8，對 −23 LUFS）。只算單首時清掉舊的專輯值。寫入成功同時更新資料庫的四個欄位，播放馬上用新值。CUE 分軌只算不寫。
 4. 批次工具多一個「ReplayGain」：預覽只算、執行才寫，各算一次。command `replaygain_calc_cmd`，不在主執行緒跑。
 
-## 5.3 做法：E 簡繁轉換（待決定）
+## 5.3 做法：E 簡繁轉換
 
-需要詞彙級對照（預審 #16），要加詞庫套件或詞庫資料，先問使用者。候選：`ferrous-opencc`（Apache-2.0，純 Rust 的 OpenCC）。`zhconv` 是 GPL-2.0，不建議。
+使用者 2026-12-24 同意加 `ferrous-opencc`（=0.4.0，Apache-2.0，純 Rust 的 OpenCC）。只開 `s2t-conversion`、`t2s-conversion`，不開日文與命令列。詞庫在編譯時嵌進執行檔，不用另外下載，也不連網。
+
+- 放在批次工具裡，新的 `BatchOp::Chinese { fields, mode }`，跟大小寫一樣先預覽再執行，沿用 B 的寫入、CUE／WMA 唯讀規則。
+- 方式四種：`s2twp`（簡→繁，台灣用詞，例如「软件」→「軟體」）、`s2t`（簡→繁，只換字）、`tw2sp`（繁→簡，台灣用詞轉回）、`t2s`（繁→簡）。預設 `s2twp`。
+- 欄位只能是歌名、歌手、專輯、專輯歌手、曲風；其他欄位或方式一律拒絕。
+- 轉換器第一次用時才建立，之後重用（`OnceLock`）。
+- 限制：OpenCC 是詞庫對照，人名、團名這類專有名詞偶爾會轉錯，所以一定要先看預覽。
 
 ## 6. 資料變更
 
@@ -104,6 +110,7 @@ flowchart LR
 | AC11 | ReplayGain 響度跟 ffmpeg 6.1.1 `ebur128` 相差 0.1 以內（48 kHz、44.1 kHz 立體聲、48 kHz 單聲道、兩段接起來的專輯） | `rgcalc::tests::loudness_matches_ffmpeg_ebur128_within_0_1`；參考值與產生方式在 `src-tauri/tests/fixtures/rg/` |
 | AC12 | ReplayGain 標籤寫進 MP3（TXXX）與 FLAC，P1-1 讀的鍵讀得回來；只算單首時清掉專輯值；專輯分組 | `tags_round_trip_through_p1_1_scanner_keys`、`album_grouping_and_compute_on_fixtures` |
 | AC13 | cargo test、node 測試全過；release exe 建置 | Docker（Review.md） |
+| AC14 | 簡繁轉換是詞彙級（「软件」→「軟體」、「头发」→「頭髮」），四種方式來回正確；只改勾選的欄位；不合法的欄位或方式拒絕 | `batchtag::tests::chinese_conversion_uses_phrases_not_just_characters` |
 
 ## 8. 風險
 

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-midi-set-soundfont-cmd"
+description = "Enables the midi_set_soundfont_cmd command without any pre-configured scope."
+commands.allow = ["midi_set_soundfont_cmd"]
+
+[[permission]]
+identifier = "deny-midi-set-soundfont-cmd"
+description = "Denies the midi_set_soundfont_cmd command without any pre-configured scope."
+commands.deny = ["midi_set_soundfont_cmd"]

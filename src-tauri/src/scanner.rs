@@ -74,6 +74,9 @@ const FORMAT_MATRIX: &[FormatEntry] = &[
     FormatEntry { ext: "mtm", backend: Backend::Ffmpeg, meta: MetaBackend::Ffprobe, tier: Tier::P0 },
     FormatEntry { ext: "umx", backend: Backend::Ffmpeg, meta: MetaBackend::Ffprobe, tier: Tier::P0 },
     FormatEntry { ext: "mo3", backend: Backend::Ffmpeg, meta: MetaBackend::Ffprobe, tier: Tier::P0 },
+    // MIDI（P3-6）：用使用者選的 SoundFont 先合成成 WAV，再走 symphonia。
+    FormatEntry { ext: "mid", backend: Backend::Symphonia, meta: MetaBackend::Midi, tier: Tier::P0 },
+    FormatEntry { ext: "midi", backend: Backend::Symphonia, meta: MetaBackend::Midi, tier: Tier::P0 },
     // 壓縮模組
     FormatEntry { ext: "mdz", backend: Backend::Ffmpeg, meta: MetaBackend::Ffprobe, tier: Tier::P0 },
     FormatEntry { ext: "s3z", backend: Backend::Ffmpeg, meta: MetaBackend::Ffprobe, tier: Tier::P0 },
@@ -93,6 +96,8 @@ pub enum Backend {
 pub enum MetaBackend {
     Lofty,
     Ffprobe,
+    /// MIDI：只讀長度（rustysynth），沒有標籤。
+    Midi,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -683,7 +688,7 @@ fn lofty_meta_for_scan(path: &Path, masked: &str) -> Result<Option<FfprobeMeta>,
             .and_then(|e| e.to_str())
             .map(|e| e.to_lowercase())
             .and_then(|e| meta_backend_for(&e)),
-        Some(MetaBackend::Ffprobe),
+        Some(MetaBackend::Ffprobe | MetaBackend::Midi),
     );
 
     if native.is_none() && use_legacy_lofty {
@@ -1607,7 +1612,7 @@ fn process_single_file(path: &Path) -> ScanResult {
         Err(outcome) => return outcome,
     };
     let use_legacy_lofty = !matches!(
-        format.as_deref().and_then(meta_backend_for), Some(MetaBackend::Ffprobe),
+        format.as_deref().and_then(meta_backend_for), Some(MetaBackend::Ffprobe | MetaBackend::Midi),
     );
     if native.is_none() && use_legacy_lofty {
         // SE7：封面預檢（在 lofty::read_from_path 之前偵測嵌入圖片；偵測到則直接拒絕入庫）
@@ -1726,8 +1731,24 @@ fn process_single_file(path: &Path) -> ScanResult {
         false
     };
 
+    // MIDI（P3-6）：長度由 rustysynth 解析；合成固定 44.1 kHz 雙聲道。沒有標籤，歌名用檔名。
+    let is_midi = format.as_deref().and_then(meta_backend_for) == Some(MetaBackend::Midi);
+    if is_midi {
+        match crate::midi::probe_duration_ms(path) {
+            Ok(ms) => {
+                duration_ms = ms;
+                sample_rate = Some(crate::midi::SAMPLE_RATE as i32);
+                channels = Some(2);
+            }
+            Err(reason) => {
+                errors.push(ScanError { path: masked_path.clone(), reason });
+                return ScanResult::Rejected(errors);
+            }
+        }
+    }
+
     // ffprobe 後備（lofty 失敗或 >50 MB；標籤套用相同 4 KB/16 KB 預算，SE2）
-    if !lofty_ok {
+    if !lofty_ok && !is_midi {
         match ffprobe_meta_limited(path) {
             Ok((meta, tag_errors)) => {
                 errors.extend(tag_errors);
@@ -1942,8 +1963,28 @@ mod tests {
         
         // 受阻格式不應該在
         assert!(!exts.contains(&"ofr"));
-        assert!(!exts.contains(&"mid"));
+        assert!(exts.contains(&"mid"), "P3-6 起 MIDI 可掃描");
         assert!(!exts.contains(&"cda"));
+    }
+
+    #[test]
+    fn midi_scans_with_duration_and_filename_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let mid = dir.path().join("小步舞曲.mid");
+        std::fs::write(&mid, crate::midi::testdata::midi(960)).unwrap();
+        match process_single_file(&mid) {
+            ScanResult::Song(song, errs) => {
+                assert!(errs.is_empty(), "{errs:?}");
+                assert_eq!(song.duration_ms, 1000);
+                assert_eq!(song.title.as_deref(), Some("小步舞曲"));
+            }
+            other => panic!("MIDI 應該入庫：{:?}", match other { ScanResult::Rejected(e) | ScanResult::Skipped(e) => e, _ => vec![] }),
+        }
+        let bad = dir.path().join("bad.mid");
+        std::fs::write(&bad, b"MThd\0\0").unwrap();
+        assert!(matches!(process_single_file(&bad), ScanResult::Rejected(_)));
+        assert_eq!(playback_backend_for("mid"), Some(Backend::Symphonia));
+        assert_eq!(meta_backend_for("midi"), Some(MetaBackend::Midi));
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn is_audio(path: &Path) -> bool {
                 | "aiff" | "aif" | "wv" | "tta" | "mp2" | "mp1" | "spx" | "m4b" | "alac"
                 | "tak" | "mpc" | "dsf" | "dff" | "ac3" | "dts" | "mka" | "webm"
                 | "aa3" | "at3" | "oma" | "mod" | "xm" | "it" | "s3m" | "mtm" | "umx" | "mo3"
-                | "mdz" | "s3z" | "xmz" | "itz"
+                | "mdz" | "s3z" | "xmz" | "itz" | "mid" | "midi"
         )
     )
 }

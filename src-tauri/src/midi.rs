@@ -1,0 +1,496 @@
+//! P3-6 MIDI 播放：用 rustysynth（MIT）把 .mid 依使用者選的 SoundFont（.sf2）合成成 WAV，
+//! 再交給既有的 symphonia 播放路徑。
+//!
+//! 為什麼先合成成檔案：播放管線（預載、交叉淡化、seek、ReplayGain、頻譜）都以「開一個音訊檔」為單位，
+//! 預先合成能讓 MIDI 沿用同一條路，不用再多一個解碼後端。代價是第一次播放要等合成（通常幾秒），
+//! 合成結果放在 data/midi-cache/，之後再播就直接用。
+//!
+//! 音色檔不隨程式附帶：GM 音色檔多半很大，授權也各不相同，由使用者自行選擇。
+
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
+
+/// 設定鍵：使用者選的音色檔完整路徑。
+pub const SOUNDFONT_KEY: &str = "midi_soundfont";
+/// 合成取樣率。
+pub const SAMPLE_RATE: u32 = 44_100;
+/// MIDI 檔上限（正常的 MIDI 檔都在幾百 KB 內）。
+pub const MAX_MIDI_BYTES: u64 = 8 * 1024 * 1024;
+/// 音色檔上限：整個會讀進記憶體。
+pub const MAX_SOUNDFONT_BYTES: u64 = 1024 * 1024 * 1024;
+/// 單首最長 30 分鐘，避免異常檔案合成出巨大的 WAV。
+pub const MAX_SECONDS: f64 = 30.0 * 60.0;
+/// 音符放開後的殘響，最多再多算 3 秒，之後把尾端靜音裁掉。
+const TAIL_SECONDS: f64 = 3.0;
+/// 快取最多留幾首，超過就刪最舊的。
+const CACHE_KEEP: usize = 64;
+
+pub fn is_midi_ext(ext: &str) -> bool {
+    matches!(ext, "mid" | "midi")
+}
+
+fn is_midi_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).is_some_and(|e| is_midi_ext(&e))
+}
+
+fn read_limited(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("讀不到{what}：{e}"))?;
+    if meta.len() > max {
+        return Err(format!("{what}太大（上限 {} MB）", max / 1024 / 1024));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)
+        .map_err(|e| format!("開不了{what}：{e}"))?
+        .take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("讀不了{what}：{e}"))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{what}太大（上限 {} MB）", max / 1024 / 1024));
+    }
+    Ok(buf)
+}
+
+/// 解析 MIDI，回傳長度（毫秒）。掃描入庫用，不需要音色檔。
+pub fn probe_duration_ms(path: &Path) -> Result<i64, String> {
+    let bytes = read_limited(path, MAX_MIDI_BYTES, " MIDI 檔")?;
+    let midi = MidiFile::new(&mut bytes.as_slice()).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?;
+    let len = midi.get_length();
+    if !len.is_finite() || len <= 0.0 {
+        return Err("MIDI 檔沒有內容".into());
+    }
+    if len > MAX_SECONDS {
+        return Err("MIDI 檔超過 30 分鐘，不支援".into());
+    }
+    Ok((len * 1000.0).round() as i64)
+}
+
+// ---------- 音色檔 ----------
+
+struct LoadedFont {
+    path: PathBuf,
+    stamp: (u64, i64),
+    font: Arc<SoundFont>,
+}
+
+fn configured() -> &'static Mutex<Option<PathBuf>> {
+    static CELL: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+fn loaded() -> &'static Mutex<Option<LoadedFont>> {
+    static CELL: OnceLock<Mutex<Option<LoadedFont>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+fn file_stamp(path: &Path) -> Result<(u64, i64), String> {
+    let m = std::fs::metadata(path).map_err(|e| format!("讀不到音色檔：{e}"))?;
+    let mtime = m.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok((m.len(), mtime))
+}
+
+/// 檢查音色檔：要是本機磁碟上的 .sf2，而且 rustysynth 讀得懂。
+pub fn check_soundfont(path: &Path) -> Result<Arc<SoundFont>, String> {
+    if !path.is_absolute() {
+        return Err("音色檔要用完整路徑".into());
+    }
+    let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("sf2"));
+    if !ext_ok {
+        return Err("音色檔要是 .sf2".into());
+    }
+    crate::open_with::validate_local_path(path)?;
+    let bytes = read_limited(path, MAX_SOUNDFONT_BYTES, "音色檔")?;
+    let font = SoundFont::new(&mut bytes.as_slice()).map_err(|e| format!("音色檔格式錯誤：{e}"))?;
+    if font.get_presets().is_empty() {
+        return Err("音色檔裡沒有任何音色".into());
+    }
+    Ok(Arc::new(font))
+}
+
+/// 設定（或清除）使用中的音色檔。只記路徑，第一次播 MIDI 時才讀檔。
+pub fn set_soundfont(path: Option<PathBuf>) {
+    *configured().lock().unwrap_or_else(|e| e.into_inner()) = path;
+    *loaded().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn soundfont_path() -> Option<PathBuf> {
+    configured().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn current_font() -> Result<(PathBuf, (u64, i64), Arc<SoundFont>), String> {
+    let Some(path) = soundfont_path() else {
+        return Err("播 MIDI 要先在「設定」選一個音色檔（.sf2）".into());
+    };
+    let stamp = file_stamp(&path)?;
+    let mut guard = loaded().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = guard.as_ref() {
+        if l.path == path && l.stamp == stamp {
+            return Ok((path, stamp, l.font.clone()));
+        }
+    }
+    let font = check_soundfont(&path)?;
+    *guard = Some(LoadedFont { path: path.clone(), stamp, font: font.clone() });
+    Ok((path, stamp, font))
+}
+
+// ---------- 合成 ----------
+
+/// 把 MIDI 合成成交錯的雙聲道 f32。尾端多算最多 3 秒殘響，再裁掉靜音。
+pub fn render(midi_bytes: &[u8], font: &Arc<SoundFont>, sample_rate: u32) -> Result<Vec<f32>, String> {
+    let midi = Arc::new(MidiFile::new(&mut &midi_bytes[..]).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?);
+    let len = midi.get_length();
+    if !len.is_finite() || len <= 0.0 {
+        return Err("MIDI 檔沒有內容".into());
+    }
+    if len > MAX_SECONDS {
+        return Err("MIDI 檔超過 30 分鐘，不支援".into());
+    }
+    let settings = SynthesizerSettings::new(sample_rate as i32);
+    let synth = Synthesizer::new(font, &settings).map_err(|e| format!("合成器建立失敗：{e}"))?;
+    let mut seq = MidiFileSequencer::new(synth);
+    seq.play(&midi, false);
+
+    let body = (len * sample_rate as f64).ceil() as usize;
+    let total = body + (TAIL_SECONDS * sample_rate as f64) as usize;
+    let block = 4096usize;
+    let mut out = Vec::with_capacity(total * 2);
+    let mut left = vec![0f32; block];
+    let mut right = vec![0f32; block];
+    let mut done = 0usize;
+    while done < total {
+        let n = block.min(total - done);
+        seq.render(&mut left[..n], &mut right[..n]);
+        for i in 0..n {
+            out.push(left[i]);
+            out.push(right[i]);
+        }
+        done += n;
+    }
+    // 樂曲本體之後的殘響，從尾端往回裁到聽不到為止（-80 dBFS 左右）。
+    let mut end = out.len() / 2;
+    while end > body && out[(end - 1) * 2].abs() < 1e-4 && out[(end - 1) * 2 + 1].abs() < 1e-4 {
+        end -= 1;
+    }
+    out.truncate(end * 2);
+    Ok(out)
+}
+
+/// 寫成 16-bit PCM WAV（超出 ±1 直接夾住）。
+pub fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+    let data_len = (samples.len() * 2) as u32;
+    let f = std::fs::File::create(path).map_err(|e| format!("寫不了暫存檔：{e}"))?;
+    let mut w = BufWriter::new(f);
+    let mut put = |b: &[u8]| w.write_all(b).map_err(|e| format!("寫不了暫存檔：{e}"));
+    put(b"RIFF")?;
+    put(&(36 + data_len).to_le_bytes())?;
+    put(b"WAVEfmt ")?;
+    put(&16u32.to_le_bytes())?;
+    put(&1u16.to_le_bytes())?;
+    put(&2u16.to_le_bytes())?;
+    put(&sample_rate.to_le_bytes())?;
+    put(&(sample_rate * 4).to_le_bytes())?;
+    put(&4u16.to_le_bytes())?;
+    put(&16u16.to_le_bytes())?;
+    put(b"data")?;
+    put(&data_len.to_le_bytes())?;
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        put(&v.to_le_bytes())?;
+    }
+    drop(put);
+    w.flush().map_err(|e| format!("寫不了暫存檔：{e}"))
+}
+
+pub fn cache_dir() -> PathBuf {
+    let dir = crate::db::db_path().parent().map(|p| p.join("midi-cache")).unwrap_or_else(|| PathBuf::from("midi-cache"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// 快取檔名：MIDI 路徑、大小、修改時間，加上音色檔的路徑、大小、修改時間，任何一個變了就重新合成。
+fn cache_name(midi: &Path, midi_stamp: (u64, i64), font: &Path, font_stamp: (u64, i64)) -> String {
+    // FNV-1a 64-bit：只用來當檔名，不需要抗碰撞。
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: &[u8]| for x in b { h ^= *x as u64; h = h.wrapping_mul(0x100_0000_01b3); };
+    eat(midi.to_string_lossy().to_lowercase().as_bytes());
+    eat(&midi_stamp.0.to_le_bytes());
+    eat(&midi_stamp.1.to_le_bytes());
+    eat(font.to_string_lossy().to_lowercase().as_bytes());
+    eat(&font_stamp.0.to_le_bytes());
+    eat(&font_stamp.1.to_le_bytes());
+    format!("{h:016x}.wav")
+}
+
+fn prune_cache(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wav"))
+        .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    for (_, p) in files.iter().take(files.len() - keep) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// 同一首同時只合成一次（預載與正式播放可能同時要）。
+fn render_lock() -> &'static Mutex<()> {
+    static CELL: OnceLock<Mutex<()>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(()))
+}
+
+/// 取得 MIDI 合成好的 WAV 路徑；沒有快取就先合成。
+pub fn rendered_in(dir: &Path, midi_path: &Path) -> Result<PathBuf, String> {
+    crate::open_with::validate_local_path(midi_path)?;
+    let (font_path, font_stamp, font) = current_font()?;
+    let midi_stamp = file_stamp(midi_path).map_err(|_| "讀不到 MIDI 檔".to_string())?;
+    let target = dir.join(cache_name(midi_path, midi_stamp, &font_path, font_stamp));
+    let _guard = render_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if target.is_file() {
+        return Ok(target);
+    }
+    let bytes = read_limited(midi_path, MAX_MIDI_BYTES, " MIDI 檔")?;
+    let samples = render(&bytes, &font, SAMPLE_RATE)?;
+    let tmp = target.with_extension("tmp");
+    write_wav(&tmp, &samples, SAMPLE_RATE)?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("寫不了暫存檔：{e}")
+    })?;
+    prune_cache(dir, CACHE_KEEP);
+    Ok(target)
+}
+
+/// 播放管線開檔前呼叫：MIDI 換成合成好的 WAV，其他檔案原樣回傳。
+pub fn playable_source(path: &str) -> Result<String, String> {
+    let p = Path::new(path);
+    if !is_midi_path(p) {
+        return Ok(path.to_string());
+    }
+    rendered_in(&cache_dir(), p).map(|t| t.to_string_lossy().into_owned())
+}
+
+/// 音色檔設定是全域的，動到它的測試要排隊。
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: Mutex<()> = Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) mod testdata {
+    //! 測試用的最小 SoundFont 與 MIDI，直接在程式裡產生，不放二進位檔。
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = id.to_vec();
+        v.extend((body.len() as u32).to_le_bytes());
+        v.extend(body);
+        if body.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    }
+
+    fn list(kind: &[u8; 4], parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = kind.to_vec();
+        for p in parts {
+            body.extend(p);
+        }
+        chunk(b"LIST", &body)
+    }
+
+    fn name20(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.resize(20, 0);
+        v
+    }
+
+    /// 一個音色（bank 0 / program 0），裡面是一段 441 Hz 的循環正弦波，原始音高設成 A4（69）。
+    pub fn soundfont() -> Vec<u8> {
+        let period = 100usize; // 44100 / 441
+        let n = period * 44;
+        let mut smpl = Vec::new();
+        for i in 0..n {
+            let v = ((i as f64 / period as f64) * std::f64::consts::TAU).sin() * 16000.0;
+            smpl.extend((v as i16).to_le_bytes());
+        }
+        smpl.extend(vec![0u8; 46 * 2]);
+
+        let mut phdr = Vec::new();
+        for (name, preset, bag) in [("Sine", 0u16, 0u16), ("EOP", 0, 1)] {
+            phdr.extend(name20(name));
+            phdr.extend(preset.to_le_bytes());
+            phdr.extend(0u16.to_le_bytes());
+            phdr.extend(bag.to_le_bytes());
+            phdr.extend([0u8; 12]);
+        }
+        let pbag = [0u16, 0, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let pmod = vec![0u8; 10];
+        let pgen = [41u16, 0, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut inst = Vec::new();
+        for (name, bag) in [("Sine", 0u16), ("EOI", 1)] {
+            inst.extend(name20(name));
+            inst.extend(bag.to_le_bytes());
+        }
+        let ibag = [0u16, 0, 2, 0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let imod = vec![0u8; 10];
+        let igen = [54u16, 1, 53, 0, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut shdr = Vec::new();
+        for (name, end, sr, ty) in [("Sine", n as u32, 44_100u32, 1u16), ("EOS", 0, 0, 0)] {
+            shdr.extend(name20(name));
+            shdr.extend(0u32.to_le_bytes()); // start
+            shdr.extend(end.to_le_bytes()); // end
+            shdr.extend(0u32.to_le_bytes()); // loop start
+            shdr.extend(end.to_le_bytes()); // loop end
+            shdr.extend(sr.to_le_bytes());
+            shdr.push(if ty == 0 { 0 } else { 69 });
+            shdr.push(0);
+            shdr.extend(0u16.to_le_bytes());
+            shdr.extend(ty.to_le_bytes());
+        }
+
+        let info = list(b"INFO", &[
+            chunk(b"ifil", &[2, 0, 1, 0]),
+            chunk(b"isng", b"EMU8000\0"),
+            chunk(b"INAM", b"Test\0\0"),
+        ]);
+        let sdta = list(b"sdta", &[chunk(b"smpl", &smpl)]);
+        let pdta = list(b"pdta", &[
+            chunk(b"phdr", &phdr), chunk(b"pbag", &pbag), chunk(b"pmod", &pmod), chunk(b"pgen", &pgen),
+            chunk(b"inst", &inst), chunk(b"ibag", &ibag), chunk(b"imod", &imod), chunk(b"igen", &igen),
+            chunk(b"shdr", &shdr),
+        ]);
+        let mut body = b"sfbk".to_vec();
+        body.extend(info);
+        body.extend(sdta);
+        body.extend(pdta);
+        chunk(b"RIFF", &body)
+    }
+
+    /// 一個音軌：A4（69）彈 `ticks` 個 tick，預設速度 120 BPM、每拍 480 tick，所以 480 tick = 0.5 秒。
+    pub fn midi(ticks: u32) -> Vec<u8> {
+        fn vlq(mut v: u32) -> Vec<u8> {
+            let mut out = vec![(v & 0x7f) as u8];
+            v >>= 7;
+            while v > 0 {
+                out.insert(0, ((v & 0x7f) as u8) | 0x80);
+                v >>= 7;
+            }
+            out
+        }
+        let mut trk = vec![0x00, 0x90, 69, 100];
+        trk.extend(vlq(ticks));
+        trk.extend([0x80, 69, 0]);
+        trk.extend([0x00, 0xff, 0x2f, 0x00]);
+        let mut v = b"MThd".to_vec();
+        v.extend(6u32.to_be_bytes());
+        v.extend(0u16.to_be_bytes());
+        v.extend(1u16.to_be_bytes());
+        v.extend(480u16.to_be_bytes());
+        v.extend(b"MTrk");
+        v.extend((trk.len() as u32).to_be_bytes());
+        v.extend(trk);
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn font() -> Arc<SoundFont> {
+        Arc::new(SoundFont::new(&mut testdata::soundfont().as_slice()).unwrap())
+    }
+
+    #[test]
+    fn renders_a_note_at_the_right_pitch_and_length() {
+        let out = render(&testdata::midi(480), &font(), SAMPLE_RATE).unwrap();
+        let frames = out.len() / 2;
+        // 樂曲 0.5 秒，加上放開後的殘響（測試音色沒有設 release，很快就靜下來）
+        assert!(frames >= 22_050 && frames <= 22_050 + 3 * 44_100, "長度 {frames}");
+        // 0.1–0.4 秒之間：有聲音，左聲道的過零次數對應約 440 Hz
+        let left: Vec<f32> = out.chunks(2).map(|c| c[0]).collect();
+        let seg = &left[4_410..17_640];
+        let rms = (seg.iter().map(|s| s * s).sum::<f32>() / seg.len() as f32).sqrt();
+        assert!(rms > 0.01, "rms {rms}");
+        let crossings = seg.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        let hz = crossings as f64 / 2.0 / (seg.len() as f64 / 44_100.0);
+        assert!((hz - 440.0).abs() < 15.0, "頻率 {hz}");
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn rejects_garbage_and_empty() {
+        assert!(render(b"not midi", &font(), SAMPLE_RATE).is_err());
+        assert!(SoundFont::new(&mut &b"RIFF\0\0\0\0junk"[..]).is_err());
+    }
+
+    #[test]
+    fn probe_and_cache_and_wav() {
+        let _l = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mid = dir.path().join("a.mid");
+        std::fs::write(&mid, testdata::midi(960)).unwrap();
+        assert_eq!(probe_duration_ms(&mid).unwrap(), 1000);
+        let bad = dir.path().join("b.mid");
+        std::fs::write(&bad, b"MThd").unwrap();
+        assert!(probe_duration_ms(&bad).is_err());
+
+        // 沒設音色檔：給看得懂的錯誤
+        set_soundfont(None);
+        let err = rendered_in(dir.path(), &mid).unwrap_err();
+        assert!(err.contains("音色檔"), "{err}");
+
+        let sf = dir.path().join("t.sf2");
+        std::fs::write(&sf, testdata::soundfont()).unwrap();
+        assert!(check_soundfont(&sf).is_ok());
+        assert!(check_soundfont(&dir.path().join("a.mid")).is_err(), "副檔名不對");
+        set_soundfont(Some(sf.clone()));
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let wav = rendered_in(&cache, &mid).unwrap();
+        let first = std::fs::metadata(&wav).unwrap().modified().unwrap();
+        // 第二次直接用快取
+        assert_eq!(rendered_in(&cache, &mid).unwrap(), wav);
+        assert_eq!(std::fs::metadata(&wav).unwrap().modified().unwrap(), first);
+
+        // 合成出來的 WAV 用 symphonia 讀得回來
+        use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+        let file = std::fs::File::open(&wav).unwrap();
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).unwrap();
+        let params = &probed.format.default_track().unwrap().codec_params;
+        assert_eq!(params.sample_rate, Some(SAMPLE_RATE));
+        assert_eq!(params.channels.unwrap().count(), 2);
+        assert!(params.n_frames.unwrap() >= 44_100);
+
+        // 非 MIDI 原樣回傳
+        assert_eq!(playable_source(r"C:\m\a.flac").unwrap(), r"C:\m\a.flac");
+        set_soundfont(None);
+    }
+
+    #[test]
+    fn prune_keeps_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("{i}.wav")), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        prune_cache(dir.path(), 2);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, vec!["3.wav", "4.wav"]);
+    }
+}

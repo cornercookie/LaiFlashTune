@@ -8,6 +8,7 @@ const KINDS: { kind: Kind; label: string }[] = [
   { kind: 'number', label: '自動編號' },
   { kind: 'fromFilename', label: '從檔名填標籤' },
   { kind: 'case', label: '大小寫' },
+  { kind: 'chinese', label: '簡繁轉換' },
   { kind: 'bpm', label: '偵測 BPM' },
   { kind: 'replaygain', label: 'ReplayGain' },
 ];
@@ -21,6 +22,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
   const [pattern, setPattern] = useState('%artist% - %title%');
   const [fields, setFields] = useState<string[]>(['title']);
   const [mode, setMode] = useState('title');
+  const [zhMode, setZhMode] = useState('s2twp');
   const [rows, setRows] = useState<BatchPreviewRow[] | null>(null);
   const [result, setResult] = useState<BatchResult | null>(null);
   const [error, setError] = useState('');
@@ -35,6 +37,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
       case 'number': return { kind };
       case 'fromFilename': return { kind, pattern };
       case 'bpm': return { kind };
+      case 'chinese': return { kind, fields, mode: zhMode };
       case 'replaygain': return { kind: 'number' }; // 不會用到：ReplayGain 走自己的 command
       default: return { kind: 'case', fields, mode };
     }
@@ -119,6 +122,24 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
               <option value="upper">全部大寫</option>
               <option value="lower">全部小寫</option>
             </select>
+          </div>
+        )}
+        {kind === 'chinese' && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap gap-3 items-center">
+              {[['title', '歌名'], ['artist', '歌手'], ['album', '專輯'], ['album_artist', '專輯歌手'], ['genre', '曲風']].map(([f, l]) => (
+                <label key={f} className="flex items-center gap-1 text-xs">
+                  <input type="checkbox" checked={fields.includes(f)} onChange={(e) => { setFields(e.target.checked ? [...fields, f] : fields.filter((x) => x !== f)); reset(); }} />{l}
+                </label>
+              ))}
+              <select className="field w-auto" aria-label="簡繁轉換方式" value={zhMode} onChange={(e) => { setZhMode(e.target.value); reset(); }}>
+                <option value="s2twp">簡體 → 繁體（台灣用詞）</option>
+                <option value="s2t">簡體 → 繁體（只換字）</option>
+                <option value="tw2sp">繁體 → 簡體（台灣用詞轉回）</option>
+                <option value="t2s">繁體 → 簡體（只換字）</option>
+              </select>
+            </div>
+            <p className="text-xs text-[#8a847a]">用 OpenCC 詞庫逐詞轉換，例如「软件」會變「軟體」。專有名詞偶爾會轉錯，執行前請看一下預覽。</p>
           </div>
         )}
         <div className="flex gap-2">

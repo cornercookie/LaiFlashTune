@@ -26,6 +26,28 @@ pub enum BatchOp {
     Case { fields: Vec<String>, mode: String },
     /// 偵測 BPM 寫進 BPM 欄（P3-1 C）。
     Bpm,
+    /// 簡繁轉換（P3-1 E），OpenCC 詞彙級對照。mode：s2twp（簡→繁，台灣用詞）、s2t（簡→繁）、tw2sp（繁→簡，台灣用詞轉回）、t2s（繁→簡）。
+    #[serde(rename_all = "camelCase")]
+    Chinese { fields: Vec<String>, mode: String },
+}
+
+/// 取得（並快取）OpenCC 轉換器。詞典在編譯時就嵌進執行檔，不用另外下載。
+pub fn opencc(mode: &str) -> Result<&'static ferrous_opencc::OpenCC, String> {
+    use ferrous_opencc::config::BuiltinConfig;
+    use std::sync::OnceLock;
+    static S2TWP: OnceLock<Result<ferrous_opencc::OpenCC, String>> = OnceLock::new();
+    static S2T: OnceLock<Result<ferrous_opencc::OpenCC, String>> = OnceLock::new();
+    static TW2SP: OnceLock<Result<ferrous_opencc::OpenCC, String>> = OnceLock::new();
+    static T2S: OnceLock<Result<ferrous_opencc::OpenCC, String>> = OnceLock::new();
+    let (cell, cfg) = match mode {
+        "s2twp" => (&S2TWP, BuiltinConfig::S2twp),
+        "s2t" => (&S2T, BuiltinConfig::S2t),
+        "tw2sp" => (&TW2SP, BuiltinConfig::Tw2sp),
+        "t2s" => (&T2S, BuiltinConfig::T2s),
+        _ => return Err("簡繁轉換方式只能是簡→繁（台灣用詞）、簡→繁、繁→簡（台灣用詞轉回）、繁→簡".into()),
+    };
+    cell.get_or_init(|| ferrous_opencc::OpenCC::from_config(cfg).map_err(|e| format!("簡繁轉換詞典載入失敗：{e}")))
+        .as_ref().map_err(|e| e.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -411,6 +433,12 @@ pub fn plan_tags_with(ctx: &Ctx, op: &BatchOp, detect: impl Fn(&Song) -> Result<
     if let BatchOp::FromFilename { pattern } = op {
         parse_pattern(pattern)?;
     }
+    if let BatchOp::Chinese { fields, mode } = op {
+        opencc(mode)?;
+        if fields.is_empty() || fields.iter().any(|f| !matches!(f.as_str(), "title" | "artist" | "album" | "album_artist" | "genre")) {
+            return Err("簡繁轉換只能改歌名、歌手、專輯、專輯歌手、曲風".into());
+        }
+    }
     let total = ctx.songs.len() as i32;
     let mut out = Vec::new();
     for (i, (song, edit)) in ctx.songs.iter().zip(&ctx.tags).enumerate() {
@@ -448,6 +476,12 @@ pub fn plan_tags_with(ctx: &Ctx, op: &BatchOp, detect: impl Fn(&Song) -> Result<
                     Ok(Some(bpm)) => sets.push(("bpm".into(), format!("{}", bpm.round() as i32))),
                     Ok(None) => { row.status = "skip".into(); row.reason = Some("偵測不到穩定的節奏".into()); }
                     Err(e) => { row.status = "skip".into(); row.reason = Some(e); }
+                }
+            }
+            BatchOp::Chinese { fields, mode } => {
+                let cc = opencc(mode)?;
+                for f in fields {
+                    sets.push((f.clone(), cc.convert(&field_get(edit, f))));
                 }
             }
             BatchOp::Rename { .. } => return Err("改檔名不是標籤工具".into()),
@@ -657,5 +691,23 @@ mod tests {
         assert_eq!(b[0].1.bpm, Some(128));
         assert_eq!(b[0].0.changes, vec![("BPM".to_string(), String::new(), "128".to_string())]);
         assert_eq!(b[1].0.status, "skip");
+    }
+
+    #[test]
+    fn chinese_conversion_uses_phrases_not_just_characters() {
+        // 詞彙級：「软件」→「軟體」、「头发」→「頭髮」（單字對照會變成「軟件」「頭發」）
+        let cc = opencc("s2twp").unwrap();
+        assert_eq!(cc.convert("软件"), "軟體");
+        assert_eq!(cc.convert("头发"), "頭髮");
+        assert_eq!(opencc("t2s").unwrap().convert("頭髮"), "头发");
+        assert_eq!(opencc("tw2sp").unwrap().convert("軟體"), "软件");
+        assert!(opencc("x").is_err());
+        let roots: Vec<String> = Vec::new();
+        let ctx = Ctx { songs: vec![song(1, r"C:\m\a.mp3")], tags: vec![tag("后来", "刘若英", "我等你", None)], roots: &roots };
+        let plan = plan_tags(&ctx, &BatchOp::Chinese { fields: vec!["title".into(), "artist".into()], mode: "s2twp".into() }).unwrap();
+        assert_eq!(plan[0].1.title, "後來");
+        assert_eq!(plan[0].1.artist, "劉若英");
+        assert_eq!(plan[0].1.album, "我等你", "沒選的欄位不動");
+        assert!(plan_tags(&ctx, &BatchOp::Chinese { fields: vec!["path".into()], mode: "s2t".into() }).is_err());
     }
 }

@@ -8,7 +8,7 @@ import type { RecordOptions, RecordStatus, Song, TagEdit } from '../types';
 import {
   addMusicFolder, browseFolder, convertAudio, ffmpegAvailable, listMusicFolders, readTags,
   removeMusicFolder, scanFolders, writeTags, playerPlayUrl, playerSetCrossfade,
-  setCover, removeCover, exportCover, pickImage, pickSaveImage, detectBpm, radioResolve, radioRecordStart, radioRecordStop, radioRecordStatus,
+  setCover, removeCover, exportCover, pickImage, midiInfo, midiSetSoundfont, pickSoundfont, pickSaveImage, detectBpm, radioResolve, radioRecordStart, radioRecordStop, radioRecordStatus,
   eqResponse,
   listRadio, saveRadio, renameRadio, deleteRadio,
 } from '../lib/api';
@@ -1039,6 +1039,47 @@ export function SettingsView({ onScanned, audio }: { onScanned: () => void; audi
       }}>掃描</button>
       {msg && <p className="text-sm text-[#8a847a]">{msg}</p>}
       <AudioOutputSettings audio={audio} />
+      <MidiSettings />
+    </div>
+  );
+}
+
+/** P3-6：播 MIDI 用的音色檔。程式不附音色檔，由使用者自己選一個 .sf2。 */
+function MidiSettings() {
+  const [font, setFont] = useState<string | null>(null);
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { midiInfo().then((i) => setFont(i.soundfont)).catch((e) => setMsg(String(e))); }, []);
+  const apply = async (path: string | null) => {
+    setBusy(true);
+    setMsg(path ? '檢查音色檔中' : '');
+    try {
+      await midiSetSoundfont(path);
+      setFont(path);
+      setMsg(path ? '已設定，之後播 MIDI 會用這個音色檔' : '已清除');
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-2 pt-4">
+      <h2 className="text-[26px] font-bold">MIDI 音色檔</h2>
+      <p className="text-sm text-[#8a847a]">播 .mid 要有一個 SoundFont 音色檔（.sf2）。第一次播一首 MIDI 會先合成，要等幾秒，之後再播就很快。</p>
+      <p className="text-sm truncate">{font ?? '還沒選'}</p>
+      <div className="flex gap-2">
+        <button type="button" className="round w-auto px-3 text-sm" disabled={busy} onClick={async () => {
+          try {
+            const picked = await pickSoundfont();
+            if (picked) await apply(picked);
+          } catch (e) {
+            setMsg(e instanceof Error ? e.message : String(e));
+          }
+        }}>選擇音色檔</button>
+        {font && <button type="button" className="round w-auto px-3 text-sm" disabled={busy} onClick={() => void apply(null)}>清除</button>}
+      </div>
+      {msg && <p className="text-sm text-[#8a847a]">{msg}</p>}
     </div>
   );
 }

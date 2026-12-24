@@ -659,6 +659,44 @@ pub fn pick_save_image_cmd() -> Result<Option<String>, String> {
     powershell_dialog("$d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = 'cover'; $d.Filter = '圖片|*.jpg;*.png'; $d.OverwritePrompt = $false; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }")
 }
 
+/// MIDI 音色檔設定（P3-6）。
+#[derive(serde::Serialize)]
+pub struct MidiInfo {
+    pub soundfont: Option<String>,
+    pub cache_dir: String,
+}
+
+#[tauri::command]
+pub fn midi_info_cmd() -> MidiInfo {
+    MidiInfo {
+        soundfont: crate::midi::soundfont_path().map(|p| p.to_string_lossy().into_owned()),
+        cache_dir: crate::midi::cache_dir().to_string_lossy().into_owned(),
+    }
+}
+
+/// 設定播 MIDI 用的音色檔（.sf2）；傳 None 清除。設定前會先讀一次檢查格式。
+/// 要讀整個音色檔（可能幾百 MB），不在主執行緒跑。
+#[tauri::command(async)]
+pub fn midi_set_soundfont_cmd(state: State<'_, DbState>, path: Option<String>) -> Result<(), String> {
+    let path = path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    if let Some(p) = &path {
+        crate::midi::check_soundfont(p)?;
+    }
+    let value = path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    {
+        let conn = db_lock(&state);
+        crate::db::save_config_kv(&conn, crate::midi::SOUNDFONT_KEY, &value).map_err(|e| e.to_string())?;
+    }
+    crate::midi::set_soundfont(path);
+    Ok(())
+}
+
+/// 選音色檔（P3-6）。按取消回 None。
+#[tauri::command]
+pub fn pick_soundfont_cmd() -> Result<Option<String>, String> {
+    powershell_dialog("$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'SoundFont (*.sf2)|*.sf2'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }")
+}
+
 fn powershell_dialog(script: &str) -> Result<Option<String>, String> {
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command"])

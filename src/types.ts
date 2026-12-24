@@ -321,7 +321,8 @@ export type BatchOp =
   | { kind: 'number' }
   | { kind: 'fromFilename'; pattern: string }
   | { kind: 'case'; fields: string[]; mode: string }
-  | { kind: 'bpm' };
+  | { kind: 'bpm' }
+  | { kind: 'chinese'; fields: string[]; mode: string };
 
 export interface BatchPreviewRow {
   songId: number;

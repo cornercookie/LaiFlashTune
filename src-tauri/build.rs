@@ -75,6 +75,8 @@ const COMMANDS: &[&str] = &[
     "schedule_list_cmd", "schedule_save_cmd", "schedule_delete_cmd", "system_suspend_cmd",
     // P3-5 頻譜
     "player_spectrum_enable_cmd", "player_spectrum_cmd",
+    // midi
+    "midi_info_cmd", "midi_set_soundfont_cmd", "pick_soundfont_cmd",
 ];
 
 fn main() {

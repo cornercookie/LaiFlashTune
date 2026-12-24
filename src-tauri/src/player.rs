@@ -75,6 +75,8 @@ fn ffmpeg_track_paths(path: &str, cue: &CuePlaybackInfo) -> (String, String) {
 
 fn open_source_handle_for_decode(path: &str, cue: &CuePlaybackInfo) -> Result<(std::fs::File, String, String), String> {
     let (identity_path, source_path) = ffmpeg_track_paths(path, cue);
+    // P3-6：MIDI 換成合成好的 WAV；identity 仍是原本的 .mid，快照／seek 會再回到這裡。
+    let source_path = crate::midi::playable_source(&source_path)?;
     let path_buf = Path::new(&source_path).to_path_buf();
     let file = crate::open_with::open_validated_file(&path_buf)?;
     let final_path = crate::open_with::get_final_path_from_handle(&file)?;

@@ -1222,6 +1222,8 @@ pub(crate) fn check_public_config_key(key: &str) -> Result<(), String> {
     if key.trim() == crate::output_control::PREF_KEY { return Err("reserved_config_key".into()); }
     // P3-2：外部編碼器會被執行，只能從專用的 command 設定（會檢查路徑與參數），不能用通用設定改。
     if key.trim() == crate::convert::EXTERNAL_KEY { return Err("reserved_config_key".into()); }
+    // P3-6：音色檔要先檢查格式，只能從 midi_set_soundfont_cmd 設定。
+    if key.trim() == crate::midi::SOUNDFONT_KEY { return Err("reserved_config_key".into()); }
     Ok(())
 }
 
@@ -1570,7 +1572,7 @@ mod tests {
         let groups = similar_playlist_items(&conn, pl).unwrap();
         assert_eq!(groups.len(), 1, "只有 a／b 是疑似重複：{groups:?}");
         let ids: std::collections::HashSet<i64> = groups[0].iter().map(|i| i.song_id).collect();
-        assert_eq!(ids, [a, b].into_iter().collect());
+        assert_eq!(ids, [a, b].into_iter().collect::<std::collections::HashSet<i64>>());
 
         let removed = remove_exact_duplicates(&mut conn, pl).unwrap();
         assert_eq!(removed, 2);
