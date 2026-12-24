@@ -82,7 +82,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
         </div>
         <div className="flex gap-2">
           {KINDS.map((k) => (
-            <button key={k.kind} type="button" className={`round w-auto px-3 text-xs ${kind === k.kind ? 'text-[#e23b2f] border-[#e23b2f]' : ''}`} onClick={() => { setKind(k.kind); reset(); }}>{k.label}</button>
+            <button key={k.kind} type="button" className={`round w-auto px-3 text-xs ${kind === k.kind ? 'text-[#e23b2f] border-[#e23b2f]' : ''}`} onClick={() => { setKind(k.kind); setFields(['title']); reset(); }}>{k.label}</button>
           ))}
         </div>
         {kind === 'rename' && (
@@ -144,7 +144,7 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
         )}
         <div className="flex gap-2">
           <button type="button" className="round w-auto px-4 text-sm" disabled={busy} onClick={() => void preview()}>預覽</button>
-          <button type="button" className="round w-auto px-4 text-sm text-[#e23b2f] border-[#e23b2f]" disabled={busy || !rows || changes === 0} onClick={() => void apply()}>執行（{changes} 首）</button>
+          <button type="button" className="round w-auto px-4 text-sm text-[#e23b2f] border-[#e23b2f]" disabled={busy || (kind === 'replaygain' ? !rgRows : !rows) || changes === 0} onClick={() => void apply()}>執行（{changes} 首）</button>
         </div>
         {error && <p className="text-[#e23b2f]">{error}</p>}
         {result && (

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { ConvertInfo, ConvertOptions, ConvertProgress, ConvertSummary, ExternalEncoder, Song } from '../types';
 import { browseFolder, convertCancel, convertInfo, convertStart, onConvertDone, onConvertProgress, setExternalEncoders, shutdownNow } from '../lib/api';
 
@@ -6,7 +7,7 @@ const RATES = [44100, 48000, 88200, 96000, 192000, 32000, 22050];
 const SHUTDOWN_SECONDS = 60;
 
 /** 批次轉檔（P3-2）：多首一起轉、真實進度、可以取消、失敗逐一列出；完成後可選擇關機（有倒數可取消）。 */
-export function BatchConvert({ songs }: { songs: Song[] }) {
+export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeShutdown?: () => Promise<void> }) {
   const [info, setInfo] = useState<ConvertInfo | null>(null);
   const [error, setError] = useState('');
   const [o, setO] = useState<ConvertOptions>({
@@ -36,7 +37,15 @@ export function BatchConvert({ songs }: { songs: Song[] }) {
   }, []);
   useEffect(() => {
     if (countdown === null) return;
-    if (countdown <= 0) { setCountdown(null); shutdownNow().catch((e) => setError(String(e))); return; }
+    if (countdown <= 0) {
+      setCountdown(null);
+      // 跟排程的關機一樣，先把播放進度與佇列寫好再關機
+      void (async () => {
+        try { await beforeShutdown?.(); } catch { /* 寫不了也照樣關機，使用者已經等了 60 秒 */ }
+        await shutdownNow();
+      })().catch((e) => setError(String(e)));
+      return;
+    }
     const t = setTimeout(() => setCountdown((c) => (c === null ? null : c - 1)), 1000);
     return () => clearTimeout(t);
   }, [countdown]);
@@ -158,11 +167,13 @@ export function BatchConvert({ songs }: { songs: Song[] }) {
         <button type="button" className="round w-auto px-3 text-xs" disabled={batch !== null} onClick={() => setEditExt(editExt ? null : info.externals)}>外部編碼器…</button>
       </div>
       {error && <p className="text-[#e23b2f] break-all">{error}</p>}
-      {countdown !== null && (
-        <div className="border border-[#e23b2f] p-3 flex items-center gap-3">
-          <span>{countdown} 秒後關機。</span>
+      {/* 掛在 body 上：使用者切到別的畫面時這個元件是藏起來的，倒數還是要看得到、取消得了 */}
+      {countdown !== null && createPortal(
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 bg-[#1c1b18] border border-[#e23b2f] p-3 flex items-center gap-3 text-sm" role="alertdialog" aria-label="轉檔完成後關機">
+          <span>批次轉檔完成，{countdown} 秒後關機。</span>
           <button type="button" className="round w-auto px-4" onClick={() => { setCountdown(null); setShutdownAfter(false); }}>取消關機</button>
-        </div>
+        </div>,
+        document.body,
       )}
       {(batch !== null || list.length > 0) && (
         <div className="space-y-1">

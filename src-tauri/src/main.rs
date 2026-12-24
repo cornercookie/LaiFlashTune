@@ -147,6 +147,8 @@ fn main() {
             // destroy 權限一旦漏掉，叉叉和系統匣「結束」都會沒反應。這裡在關閉請求後
             // 最多再等 3 秒，視窗還在就強制結束，避免程序關不掉。
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                // P3-3：正在錄的電台先寫好關檔（不轉檔，原檔保留）。
+                radiorec::stop_for_exit();
                 let app = window.app_handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));

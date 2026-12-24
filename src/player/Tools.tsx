@@ -796,9 +796,9 @@ function RadioRecorder() {
           : <button type="button" className="round w-auto px-4 text-[#e23b2f] border-[#e23b2f]" onClick={() => { radioRecordStop().then(setSt).catch((e) => setErr(String(e))); }}>停止錄音</button>}
       </div>
       {st?.recording && <p>錄音中 {mmss(st.elapsedMs)}　{st.file?.split(/[\\/]/).pop()}</p>}
-      {!st?.recording && st?.message && <p className="text-[#8a847a]">{st.message}</p>}
+      {st?.message && <p className="text-[#8a847a]">{st.message}</p>}
       {!st?.recording && st && st.files.length > 0 && <ul className="text-xs text-[#8a847a] break-all">{st.files.slice(-10).map((f) => <li key={f}>{f}</li>)}</ul>}
-      <p className="text-xs text-[#8a847a]">停止播放、換台、關掉程式時錄音會自動收尾。依標題分檔要電台有送曲目標題（ICY）；沒有的話就照時間分。</p>
+      <p className="text-xs text-[#8a847a]">停止播放、換台、關掉程式時錄音會自動收尾；關掉程式時不轉檔，錄好的原檔會留著。依曲目分檔要電台有送曲目標題（ICY），電台沒送標題就不會切檔。只有 MP3、AAC 電台能分檔，其他格式切開會播不了，所以整段存成一個檔。</p>
       {err && <p className="text-[#e23b2f]">{err}</p>}
     </section>
   );

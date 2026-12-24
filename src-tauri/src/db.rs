@@ -801,6 +801,16 @@ pub fn playlist_locked(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlit
 }
 
 /// 鎖定的歌單不能加、刪、排序、去重、移除缺檔。每個改內容的 command 進來先呼叫這個。
+/// 歌單工具（去重、移除缺檔、鎖定）不給智慧歌單用：智慧歌單的內容是規則算出來的，沒有項目可以改。
+pub fn ensure_not_smart(conn: &rusqlite::Connection, playlist_id: i64) -> Result<(), String> {
+    let smart: i64 = conn.query_row("SELECT COALESCE(is_smart, 0) FROM playlists WHERE id = ?1", [playlist_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if smart != 0 {
+        return Err("智慧歌單不能用這個工具".into());
+    }
+    Ok(())
+}
+
 pub fn ensure_unlocked(conn: &rusqlite::Connection, playlist_id: i64) -> Result<(), String> {
     if playlist_locked(conn, playlist_id).map_err(|e| e.to_string())? {
         return Err(LOCKED_MESSAGE.into());
@@ -1613,6 +1623,9 @@ mod tests {
         assert_eq!(ensure_unlocked(&conn, pl).unwrap_err(), LOCKED_MESSAGE);
         assert_eq!(list_playlists(&conn).unwrap().iter().find(|p| p.id == pl).unwrap().locked, 1);
         set_playlist_locked(&conn, pl, false).unwrap();
+        assert!(ensure_not_smart(&conn, pl).is_ok());
+        conn.execute("INSERT INTO playlists (name, is_smart) VALUES ('智慧', 1)", []).unwrap();
+        assert!(ensure_not_smart(&conn, conn.last_insert_rowid()).is_err(), "智慧歌單後端也擋");
         assert!(ensure_unlocked(&conn, pl).is_ok());
         save_config_kv(&conn, &format!("playlist_view:{pl}"), "{}").unwrap();
         delete_playlist(&conn, pl).unwrap();

@@ -227,17 +227,17 @@ fn build_where(spec: &SmartSpec) -> (String, Vec<rusqlite::types::Value>) {
                 }
             }
             (FieldType::Date, op) => {
-                // 欄位是 RFC 3339 文字；用 date() 取日期部分比較。大於＝那天之後，小於＝那天之前，介於含頭尾兩天。
+                // 欄位是 RFC 3339 文字；用 date(…, 'localtime') 取本機日期比較（跟曲庫統計一致；不然台北 0–8 點加入的歌會差一天）。大於＝那天之後，小於＝那天之前，介於含頭尾兩天。
                 match op {
-                    "gt" => { let p = push(&mut params, Value::Text(rule.value.clone())); format!("date({col}) > {p}") }
-                    "lt" => { let p = push(&mut params, Value::Text(rule.value.clone())); format!("date({col}) < {p}") }
+                    "gt" => { let p = push(&mut params, Value::Text(rule.value.clone())); format!("date({col}, 'localtime') > {p}") }
+                    "lt" => { let p = push(&mut params, Value::Text(rule.value.clone())); format!("date({col}, 'localtime') < {p}") }
                     _ => {
                         let a = rule.value.clone();
                         let b = rule.value2.clone().unwrap_or_else(|| a.clone());
                         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                         let p1 = push(&mut params, Value::Text(lo));
                         let p2 = push(&mut params, Value::Text(hi));
-                        format!("date({col}) BETWEEN {p1} AND {p2}")
+                        format!("date({col}, 'localtime') BETWEEN {p1} AND {p2}")
                     }
                 }
             }

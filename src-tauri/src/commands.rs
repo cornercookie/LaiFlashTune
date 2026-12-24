@@ -735,6 +735,7 @@ pub fn library_stats_cmd(state: State<'_, DbState>) -> Result<crate::stats::Libr
 #[tauri::command]
 pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool) -> Result<(), String> {
     let conn = db_lock(&state);
+    crate::db::ensure_not_smart(&conn, id)?;
     crate::db::set_playlist_locked(&conn, id, locked).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -743,6 +744,7 @@ pub fn set_playlist_locked_cmd(state: State<'_, DbState>, id: i64, locked: bool)
 #[tauri::command]
 pub fn dedupe_playlist_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<usize, String> {
     let mut conn = db_lock(&state);
+    crate::db::ensure_not_smart(&conn, playlist_id)?;
     crate::db::ensure_unlocked(&conn, playlist_id)?;
     crate::db::remove_exact_duplicates(&mut *conn, playlist_id).map_err(|e| e.to_string())
 }
@@ -758,6 +760,7 @@ pub fn similar_playlist_items_cmd(state: State<'_, DbState>, playlist_id: i64) -
 #[tauri::command]
 pub fn remove_missing_from_playlist_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<usize, String> {
     let conn = db_lock(&state);
+    crate::db::ensure_not_smart(&conn, playlist_id)?;
     crate::db::ensure_unlocked(&conn, playlist_id)?;
     crate::db::remove_missing_items(&conn, playlist_id).map_err(|e| e.to_string())
 }

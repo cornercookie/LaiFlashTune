@@ -708,6 +708,13 @@ fn run_job(job: &Job, o: &ConvertOptions, externals: &[ExternalEncoder], ffmpeg:
         handles.push(h);
         paths.push((inp.clone(), p));
     }
+    // 檔名範本可以帶子資料夾（例如 %albumartist%\%album%\…），先建好。
+    // 範本的每一段都經過 sanitize_component，plan 也確認過輸出在選的資料夾底下。
+    for target in [&job.output, &encode_target] {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("建不了輸出資料夾：{e}"))?;
+        }
+    }
     let out_s = encode_target.to_string_lossy().into_owned();
     if job.inputs.len() == 1 {
         let (inp, path) = &paths[0];

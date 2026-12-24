@@ -134,7 +134,12 @@ pub fn for_each_chunk(path: &str, start_ms: i64, len_ms: i64, mut sink: impl FnM
     if len_ms > 0 {
         cmd.arg("-t").arg(format!("{:.3}", len_ms as f64 / 1000.0));
     }
-    cmd.args(["-vn", "-ac", "2", "-ar", &RATE.to_string(), "-f", "f32le", "pipe:1"]);
+    // 單聲道保持單聲道：複製成兩聲道會讓 BS.1770 響度多出約 3 LU。多聲道降成立體聲（Design §5.2）。
+    let ch: u16 = match crate::scanner::probe_channels(Path::new(path)) {
+        Some(1) => 1,
+        _ => 2,
+    };
+    cmd.args(["-vn", "-ac", &ch.to_string(), "-ar", &RATE.to_string(), "-f", "f32le", "pipe:1"]);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).stdin(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|e| format!("ffmpeg 開不起來：{e}"))?;
     let mut out = child.stdout.take().ok_or("沒有輸出")?;
@@ -146,13 +151,14 @@ pub fn for_each_chunk(path: &str, start_ms: i64, len_ms: i64, mut sink: impl FnM
         let n = out.read(&mut raw).map_err(|e| e.to_string())?;
         if n == 0 { break; }
         carry.extend_from_slice(&raw[..n]);
-        let usable = carry.len() / 8 * 8;
+        let frame = 4 * ch as usize;
+        let usable = carry.len() / frame * frame;
         samples.clear();
         samples.extend(carry[..usable].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         carry.drain(..usable);
         if !samples.is_empty() {
             any = true;
-            sink(&samples, 2, RATE);
+            sink(&samples, ch as usize, RATE);
         }
     }
     let _ = child.wait();

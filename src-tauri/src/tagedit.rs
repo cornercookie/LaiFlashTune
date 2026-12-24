@@ -55,6 +55,35 @@ fn number(tag: Option<&Tag>, key: &ItemKey) -> Option<i32> {
     raw.split('/').next()?.trim().parse::<i32>().ok().filter(|n| *n > 0)
 }
 
+/// 年份欄常存完整日期（「2020-05-01」、「2020-05」）；取開頭的四位數。
+fn year(tag: Option<&Tag>) -> Option<i32> {
+    let raw = tag.and_then(|t| t.get_string(&ItemKey::Year))?.trim();
+    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 { return None; }
+    digits[..4].parse::<i32>().ok().filter(|n| *n > 0)
+}
+
+/// 標籤裡現在的值（不含資料庫的後備值），寫入時拿來比對，只改有變的欄位。
+fn current_fields(tag: Option<&Tag>) -> TagEdit {
+    TagEdit {
+        title: text(tag, &ItemKey::TrackTitle),
+        artist: text(tag, &ItemKey::TrackArtist),
+        album: text(tag, &ItemKey::AlbumTitle),
+        genre: text(tag, &ItemKey::Genre),
+        album_artist: text(tag, &ItemKey::AlbumArtist),
+        composer: text(tag, &ItemKey::Composer),
+        comment: text(tag, &ItemKey::Comment),
+        lyrics: text(tag, &ItemKey::Lyrics),
+        year: year(tag),
+        track_number: number(tag, &ItemKey::TrackNumber),
+        track_total: number(tag, &ItemKey::TrackTotal),
+        disc_number: number(tag, &ItemKey::DiscNumber),
+        disc_total: number(tag, &ItemKey::DiscTotal),
+        bpm: bpm(tag),
+        ..Default::default()
+    }
+}
+
 fn bpm(tag: Option<&Tag>) -> Option<i32> {
     let raw = tag.and_then(|t| t.get_string(&ItemKey::BPM))?;
     raw.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| n.round() as i32)
@@ -92,7 +121,7 @@ pub fn read(song: &Song) -> TagEdit {
         edit.artist = text(tag, &ItemKey::TrackArtist);
         edit.album = text(tag, &ItemKey::AlbumTitle);
         edit.genre = text(tag, &ItemKey::Genre);
-        edit.year = number(tag, &ItemKey::Year).or(song.year);
+        edit.year = year(tag).or(song.year);
         edit.track_number = number(tag, &ItemKey::TrackNumber);
         edit.disc_number = number(tag, &ItemKey::DiscNumber);
         edit.has_cover = t.pictures().iter().any(|p| p.pic_type() == PictureType::CoverFront) || !t.pictures().is_empty();
@@ -169,32 +198,52 @@ pub fn write(path: &str, edit: &TagEdit) -> Result<(), String> {
         let kind = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(kind));
     }
+    let old = current_fields(tagged.primary_tag());
     let tag = tagged.primary_tag_mut().ok_or("這個檔案沒有可寫入的標籤")?;
-    set_text(tag, ItemKey::TrackTitle, &edit.title);
-    set_text(tag, ItemKey::TrackArtist, &edit.artist);
-    set_text(tag, ItemKey::AlbumTitle, &edit.album);
-    set_text(tag, ItemKey::Genre, &edit.genre);
-    set_text(tag, ItemKey::AlbumArtist, &edit.album_artist);
-    set_text(tag, ItemKey::Composer, &edit.composer);
-    set_text(tag, ItemKey::Comment, &edit.comment);
-    if edit.lyrics.trim().is_empty() {
-        tag.remove_key(&ItemKey::Lyrics);
-    } else {
-        tag.insert_text(ItemKey::Lyrics, edit.lyrics.clone());
+    // 只動有變的欄位：沒改的欄位保留原本的寫法（例如年份「2020-05-01」不會被改成「2020」、多值欄位不會被合併）。
+    for (key, new, was) in [
+        (ItemKey::TrackTitle, &edit.title, &old.title),
+        (ItemKey::TrackArtist, &edit.artist, &old.artist),
+        (ItemKey::AlbumTitle, &edit.album, &old.album),
+        (ItemKey::Genre, &edit.genre, &old.genre),
+        (ItemKey::AlbumArtist, &edit.album_artist, &old.album_artist),
+        (ItemKey::Composer, &edit.composer, &old.composer),
+        (ItemKey::Comment, &edit.comment, &old.comment),
+    ] {
+        if new.trim() != was.trim() {
+            set_text(tag, key, new);
+        }
     }
-    set_number(tag, ItemKey::Year, edit.year);
+    if edit.lyrics != old.lyrics {
+        if edit.lyrics.trim().is_empty() {
+            tag.remove_key(&ItemKey::Lyrics);
+        } else {
+            tag.insert_text(ItemKey::Lyrics, edit.lyrics.clone());
+        }
+    }
+    if edit.year != old.year {
+        set_number(tag, ItemKey::Year, edit.year);
+    }
     // ID3v2（TRCK／TPOS）與 APE（Track／Disc）把「第幾首／共幾首」存在同一欄，寫成「3/12」；
     // lofty 0.9 轉換時不會自己合併，分開寫會讓總數蓋掉號碼。其他格式（Vorbis、MP4、RIFF INFO）分開存。
+    let track_changed = (edit.track_number, edit.track_total) != (old.track_number, old.track_total);
+    let disc_changed = (edit.disc_number, edit.disc_total) != (old.disc_number, old.disc_total);
     if matches!(tag.tag_type(), lofty::TagType::ID3v2 | lofty::TagType::APE) {
-        set_pair(tag, ItemKey::TrackNumber, ItemKey::TrackTotal, edit.track_number, edit.track_total);
-        set_pair(tag, ItemKey::DiscNumber, ItemKey::DiscTotal, edit.disc_number, edit.disc_total);
+        if track_changed { set_pair(tag, ItemKey::TrackNumber, ItemKey::TrackTotal, edit.track_number, edit.track_total); }
+        if disc_changed { set_pair(tag, ItemKey::DiscNumber, ItemKey::DiscTotal, edit.disc_number, edit.disc_total); }
     } else {
-        set_number(tag, ItemKey::TrackNumber, edit.track_number);
-        set_number(tag, ItemKey::TrackTotal, edit.track_total);
-        set_number(tag, ItemKey::DiscNumber, edit.disc_number);
-        set_number(tag, ItemKey::DiscTotal, edit.disc_total);
+        if track_changed {
+            set_number(tag, ItemKey::TrackNumber, edit.track_number);
+            set_number(tag, ItemKey::TrackTotal, edit.track_total);
+        }
+        if disc_changed {
+            set_number(tag, ItemKey::DiscNumber, edit.disc_number);
+            set_number(tag, ItemKey::DiscTotal, edit.disc_total);
+        }
     }
-    set_number(tag, ItemKey::BPM, edit.bpm);
+    if edit.bpm != old.bpm {
+        set_number(tag, ItemKey::BPM, edit.bpm);
+    }
     tagged.save_to_path(path).map_err(|e| format!("寫入標籤失敗：{e}"))
 }
 
@@ -353,12 +402,12 @@ mod tests {
         let mut paths = vec![wav_with_tag(dir.path(), "a.wav")];
         for f in ["sample_44100_stereo.mp3", "sample_44100_stereo.flac"] {
             let src = fixture(f);
-            if !src.exists() { continue; }
+            assert!(src.exists(), "測試檔不見了：{f}");
             let dst = dir.path().join(f);
             std::fs::copy(&src, &dst).unwrap();
             paths.push(dst.to_string_lossy().into_owned());
         }
-        assert!(paths.len() >= 2, "至少要有一個壓縮格式的測試檔");
+        assert_eq!(paths.len(), 3);
         for p in &paths {
             write(p, &full_edit()).unwrap_or_else(|e| panic!("{p}: {e}"));
             let got = read(&song(p));
@@ -384,6 +433,35 @@ mod tests {
             assert_eq!(got.bpm, None, "{p}");
             assert_eq!(got.album_artist, "合輯歌手", "{p}：沒動的欄位要留著");
         }
+    }
+
+    #[test]
+    fn untouched_fields_keep_their_original_form() {
+        // 年份存成完整日期時，只改歌名不會把日期改成「2020」
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d.flac");
+        std::fs::copy(fixture("sample_44100_stereo.flac"), &p).unwrap();
+        let p = p.to_string_lossy().into_owned();
+        {
+            let mut t = lofty::read_from_path(&p).unwrap();
+            if t.primary_tag().is_none() { let k = t.primary_tag_type(); t.insert_tag(Tag::new(k)); }
+            let tag = t.primary_tag_mut().unwrap();
+            tag.insert_text(ItemKey::Year, "2020-05-01".into());
+            tag.insert_text(ItemKey::TrackTitle, "舊".into());
+            t.save_to_path(&p).unwrap();
+        }
+        let mut e = read(&song(&p));
+        assert_eq!(e.year, Some(2020), "讀得出完整日期的年份");
+        e.title = "新".into();
+        write(&p, &e).unwrap();
+        let t = lofty::read_from_path(&p).unwrap();
+        let tag = t.primary_tag().unwrap();
+        assert_eq!(tag.get_string(&ItemKey::TrackTitle), Some("新"));
+        assert_eq!(tag.get_string(&ItemKey::Year), Some("2020-05-01"), "沒動的年份保留原本的寫法");
+        // 真的改了年份才會重寫
+        e.year = Some(1999);
+        write(&p, &e).unwrap();
+        assert_eq!(lofty::read_from_path(&p).unwrap().primary_tag().unwrap().get_string(&ItemKey::Year), Some("1999"));
     }
 
     #[test]

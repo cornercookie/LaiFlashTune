@@ -284,6 +284,9 @@ export default function Shell() {
   const lastFlushRef = useRef(0);
   const flushNowRef = useRef<() => Promise<void>>(async () => {});
   const viewRef = useRef<View>('all');
+  const [convertMounted, setConvertMounted] = useState(false);
+  // 跨歌單篩選時清單混著別的歌單的項目，Delete 不能動它們（右鍵也不給「從歌單移除」）。
+  const searchAllRef = useRef(false);
   const miniRef = useRef(false);
   const selectedRef = useRef<number[]>([]);
   const playlistIdRef = useRef<number | null>(null);
@@ -1218,7 +1221,7 @@ export default function Shell() {
           void playSongRef.current(song, shownRef.current);
         }
       }
-      if (e.code === 'Delete' && viewRef.current === 'playlist' && playlistIdRef.current) {
+      if (e.code === 'Delete' && viewRef.current === 'playlist' && playlistIdRef.current && !searchAllRef.current) {
         e.preventDefault();
         const pid = playlistIdRef.current;
         const ids = new Set(selectedRef.current);
@@ -1677,6 +1680,8 @@ export default function Shell() {
   }, [lyricIndex, activeId]);
 
   viewRef.current = view;
+  if (view === 'convert' && !convertMounted) setConvertMounted(true);
+  searchAllRef.current = searchAll && !!query.trim();
   selectedRef.current = selected;
   playlistIdRef.current = playlistId;
   shownRef.current = ordered;
@@ -2042,7 +2047,12 @@ export default function Shell() {
           {view === 'stats' && <StatsView onError={(text) => setEngineError(text)} />}
           {view === 'radio' && <RadioView onPlay={setRadioTitle} />}
           {view === 'tags' && <TagView song={active} onCoverChanged={(id) => { coverPending.current.delete(id); setCovers((cur) => { const next = { ...cur }; delete next[id]; return next; }); }} />}
-          {view === 'convert' && <BatchConvert songs={convertTargets.length ? convertTargets : active && active.id > 0 ? [active] : []} />}
+          {/* 打開過就一直掛著（切到別的畫面只是藏起來），轉檔進度、取消、完成後關機的倒數才不會因為換畫面而不見 */}
+          {(view === 'convert' || convertMounted) && (
+            <div hidden={view !== 'convert'}>
+              <BatchConvert songs={convertTargets.length ? convertTargets : active && active.id > 0 ? [active] : []} beforeShutdown={() => flushNowRef.current()} />
+            </div>
+          )}
           {view === 'settings' && (
             <div className="flex-1 overflow-y-auto">
               <SettingsView audio={audio} onScanned={() => loadAll(true)} />

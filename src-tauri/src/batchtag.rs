@@ -702,6 +702,10 @@ mod tests {
         assert_eq!(opencc("t2s").unwrap().convert("頭髮"), "头发");
         assert_eq!(opencc("tw2sp").unwrap().convert("軟體"), "软件");
         assert!(opencc("x").is_err());
+        assert_eq!(opencc("s2t").unwrap().convert("后来"), "後來", "只換字的方式");
+        // 來回：台灣用詞轉過去再轉回來
+        let tw = opencc("s2twp").unwrap().convert("我的软件和头发");
+        assert_eq!(opencc("tw2sp").unwrap().convert(&tw), "我的软件和头发");
         let roots: Vec<String> = Vec::new();
         let ctx = Ctx { songs: vec![song(1, r"C:\m\a.mp3")], tags: vec![tag("后来", "刘若英", "我等你", None)], roots: &roots };
         let plan = plan_tags(&ctx, &BatchOp::Chinese { fields: vec!["title".into(), "artist".into()], mode: "s2twp".into() }).unwrap();
@@ -709,5 +713,6 @@ mod tests {
         assert_eq!(plan[0].1.artist, "劉若英");
         assert_eq!(plan[0].1.album, "我等你", "沒選的欄位不動");
         assert!(plan_tags(&ctx, &BatchOp::Chinese { fields: vec!["path".into()], mode: "s2t".into() }).is_err());
+        assert!(plan_tags(&ctx, &BatchOp::Chinese { fields: vec!["title".into()], mode: "zz".into() }).is_err(), "不合法的方式");
     }
 }

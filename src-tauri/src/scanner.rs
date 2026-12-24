@@ -1165,6 +1165,11 @@ fn collect_limited_ffprobe_tags(
 }
 
 /// ffprobe 後備中繼資料（SE6：64 KB / 10 秒上限）
+/// 只要聲道數（P3-1 D：ffmpeg 後備解碼時保留單聲道）。
+pub(crate) fn probe_channels(path: &Path) -> Option<i32> {
+    ffprobe_meta(path).ok().and_then(|m| m.channels)
+}
+
 fn ffprobe_meta(path: &Path) -> Result<FfprobeMeta, String> {
     ffprobe_meta_limited(path).map(|(meta, _)| meta)
 }

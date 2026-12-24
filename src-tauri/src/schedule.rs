@@ -325,7 +325,7 @@ pub fn filetime(local: NaiveDateTime) -> Option<i64> {
 pub fn start(app: tauri::AppHandle, db: std::path::PathBuf) {
     use tauri::Emitter;
     std::thread::Builder::new().name("scheduler".into()).spawn(move || {
-        use windows::Win32::System::Threading::{CreateWaitableTimerW, SetWaitableTimer};
+        use windows::Win32::System::Threading::{CancelWaitableTimer, CreateWaitableTimerW, SetWaitableTimer};
         let timer = unsafe { CreateWaitableTimerW(None, false, windows::core::PCWSTR::null()) }.ok();
         let mut armed: Option<NaiveDateTime> = None;
         let Ok(conn) = rusqlite::Connection::open(&db) else { return };
@@ -337,9 +337,12 @@ pub fn start(app: tauri::AppHandle, db: std::path::PathBuf) {
             }
             let wake = next_wake(&conn, now);
             if wake != armed {
-                if let (Some(t), Some(w)) = (timer, wake.and_then(filetime)) {
-                    let due = w;
-                    let _ = unsafe { SetWaitableTimer(t, &due, 0, None, None, true) };
+                if let Some(t) = timer {
+                    match wake.and_then(filetime) {
+                        Some(due) => { let _ = unsafe { SetWaitableTimer(t, &due, 0, None, None, true) }; }
+                        // 沒有要叫醒的任務了（刪掉、停用、改成不播放的動作）：取消舊的計時器，不然電腦照樣會被叫醒。
+                        None => { let _ = unsafe { CancelWaitableTimer(t) }; }
+                    }
                 }
                 armed = wake;
             }

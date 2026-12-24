@@ -349,11 +349,16 @@ impl Recorder {
         Ok(())
     }
 
+    /// 原樣保存只有 MP3、ADTS AAC 可以從任意位置切開；Ogg、FLAC、WAV 的第二段沒有檔頭，會播不了，所以不分檔。
+    pub fn can_split(&self) -> bool {
+        matches!(self.ext, "mp3" | "aac")
+    }
+
     /// 標題換了。依曲目分檔時切新檔（第一次拿到標題前錄的那一段留在原本的檔）。
     pub fn on_title(&mut self, title: &str) -> Result<(), String> {
         let changed = self.title.as_deref() != Some(title);
         self.title = Some(title.to_string());
-        if changed && self.opts.split == "title" && self.file.is_some() {
+        if changed && self.opts.split == "title" && self.file.is_some() && self.can_split() {
             self.open_new()?;
         }
         Ok(())
@@ -362,6 +367,7 @@ impl Recorder {
     pub fn write(&mut self, audio: &[u8]) -> Result<(), String> {
         if audio.is_empty() { return Ok(()); }
         let rotate = self.opts.split == "minutes"
+            && self.can_split()
             && self.file.is_some()
             && self.file_started.elapsed().as_secs() >= u64::from(self.opts.minutes.unwrap_or(60)) * 60;
         if self.file.is_none() || rotate {
@@ -388,7 +394,8 @@ impl Recorder {
             bytes: self.bytes,
             title: self.title.clone(),
             files: self.files.clone(),
-            message: None,
+            message: (self.opts.split != "none" && !self.can_split())
+                .then(|| format!("這個電台是 {}，切開的檔案會播不了，所以不分檔", self.ext.to_uppercase())),
         }
     }
 
@@ -506,6 +513,15 @@ pub fn stop_recording() -> RecordStatus {
         return st;
     }
     l.last.clone()
+}
+
+/// 關閉程式時呼叫：把正在錄的檔案寫好關上。不轉檔（程式馬上要結束，轉到一半的檔沒有用），原檔保留。
+pub fn stop_for_exit() {
+    let mut l = live().lock().unwrap_or_else(|e| e.into_inner());
+    l.pending = None;
+    if let Some(mut rec) = l.recorder.take() {
+        rec.close();
+    }
 }
 
 pub fn status() -> RecordStatus {
@@ -677,6 +693,25 @@ mod tests {
         assert!(b"111122223333".ends_with(&all), "錄到的是原樣的音訊位元組：{:?}", String::from_utf8_lossy(&all));
         assert!(files.iter().any(|f| f.contains("曲二")), "檔名用標題：{files:?}");
         assert!(start_recording(RecordOptions { output_dir: dir.path().to_string_lossy().into_owned(), split: "none".into(), minutes: None, format: "raw".into() }).is_err(), "沒在播就不能錄");
+    }
+
+    #[test]
+    fn ogg_flac_wav_streams_are_not_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RecordOptions { output_dir: dir.path().to_string_lossy().into_owned(), split: "title".into(), minutes: None, format: "raw".into() };
+        let mut r = Recorder::new(opts.clone(), "台", Some("audio/ogg"), None);
+        r.write(b"OggS....").unwrap();
+        r.on_title("曲二").unwrap();
+        r.write(b"more").unwrap();
+        assert_eq!(r.files().len(), 1, "Ogg 不能從中間切開");
+        assert!(r.status().message.unwrap().contains("OGG"));
+        let mut m = Recorder::new(opts, "台", Some("audio/mpeg"), None);
+        m.write(b"x").unwrap();
+        m.on_title("曲二").unwrap();
+        assert_eq!(m.files().len(), 2, "MP3 照樣依曲目切");
+        assert!(m.status().message.is_none());
+        r.close();
+        m.close();
     }
 
     #[test]

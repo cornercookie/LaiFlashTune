@@ -62,7 +62,7 @@ export function HotkeySettings({ hotkeys, globalFailed, onChange }: {
   return (
     <div className="px-6 pb-6 max-w-2xl space-y-2">
       <h2 className="text-[20px] font-bold">快捷鍵</h2>
-      <p className="text-xs text-[#8a847a]">本機快捷鍵在視窗位於前景時有效；全域快捷鍵在其他程式前景或縮到系統匣時也有效，要加上 Ctrl、Alt 或 Win。媒體鍵交給系統媒體控制，不能設定。Enter、Delete、Ctrl+F 固定不變。</p>
+      <p className="text-xs text-[#8a847a]">本機快捷鍵在視窗位於前景時有效；全域快捷鍵在其他程式前景或縮到系統匣時也有效，要加上 Ctrl、Alt 或 Win（F1–F24 可以單獨用）。媒體鍵交給系統媒體控制，不能設定。Enter、Delete、Ctrl+F 固定不變。</p>
       <label className="flex items-center gap-2 text-sm">
         快轉、倒退
         <input className="field w-20" type="number" min={1} max={600} value={hotkeys.seekSeconds} onChange={(e) => onChange({ ...hotkeys, seekSeconds: Math.min(600, Math.max(1, Math.round(Number(e.target.value) || 5))) })} />

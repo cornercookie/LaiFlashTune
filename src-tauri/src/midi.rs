@@ -140,7 +140,8 @@ fn current_font() -> Result<(PathBuf, (u64, i64), Arc<SoundFont>), String> {
 
 // ---------- 合成 ----------
 
-/// 把 MIDI 合成成交錯的雙聲道 f32。尾端多算最多 3 秒殘響，再裁掉靜音。
+/// 把 MIDI 合成成交錯的雙聲道 f32（測試用的對照；正式路徑用 render_to_wav 邊算邊寫）。
+#[cfg(test)]
 pub fn render(midi_bytes: &[u8], font: &Arc<SoundFont>, sample_rate: u32) -> Result<Vec<f32>, String> {
     let midi = Arc::new(MidiFile::new(&mut &midi_bytes[..]).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?);
     let len = midi.get_length();
@@ -178,32 +179,6 @@ pub fn render(midi_bytes: &[u8], font: &Arc<SoundFont>, sample_rate: u32) -> Res
     }
     out.truncate(end * 2);
     Ok(out)
-}
-
-/// 寫成 16-bit PCM WAV（超出 ±1 直接夾住）。
-pub fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
-    let data_len = (samples.len() * 2) as u32;
-    let f = std::fs::File::create(path).map_err(|e| format!("寫不了暫存檔：{e}"))?;
-    let mut w = BufWriter::new(f);
-    let mut put = |b: &[u8]| w.write_all(b).map_err(|e| format!("寫不了暫存檔：{e}"));
-    put(b"RIFF")?;
-    put(&(36 + data_len).to_le_bytes())?;
-    put(b"WAVEfmt ")?;
-    put(&16u32.to_le_bytes())?;
-    put(&1u16.to_le_bytes())?;
-    put(&2u16.to_le_bytes())?;
-    put(&sample_rate.to_le_bytes())?;
-    put(&(sample_rate * 4).to_le_bytes())?;
-    put(&4u16.to_le_bytes())?;
-    put(&16u16.to_le_bytes())?;
-    put(b"data")?;
-    put(&data_len.to_le_bytes())?;
-    for s in samples {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        put(&v.to_le_bytes())?;
-    }
-    drop(put);
-    w.flush().map_err(|e| format!("寫不了暫存檔：{e}"))
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -249,6 +224,73 @@ fn render_lock() -> &'static Mutex<()> {
     CELL.get_or_init(|| Mutex::new(()))
 }
 
+/// 邊合成邊寫 WAV：記憶體只留一個區塊（30 分鐘的歌全部留著會要 600 MB 以上）。
+/// 樂曲本體之後的殘響最多 3 秒，遇到聽不到（約 -80 dBFS）的區塊就停。
+pub fn render_to_wav(midi_bytes: &[u8], font: &Arc<SoundFont>, sample_rate: u32, out: &Path) -> Result<u64, String> {
+    let midi = Arc::new(MidiFile::new(&mut &midi_bytes[..]).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?);
+    let len = midi.get_length();
+    if !len.is_finite() || len <= 0.0 {
+        return Err("MIDI 檔沒有內容".into());
+    }
+    if len > MAX_SECONDS {
+        return Err("MIDI 檔超過 30 分鐘，不支援".into());
+    }
+    let settings = SynthesizerSettings::new(sample_rate as i32);
+    let synth = Synthesizer::new(font, &settings).map_err(|e| format!("合成器建立失敗：{e}"))?;
+    let mut seq = MidiFileSequencer::new(synth);
+    seq.play(&midi, false);
+    let body = (len * sample_rate as f64).ceil() as u64;
+    let total = body + (TAIL_SECONDS * sample_rate as f64) as u64;
+
+    let io = |e: std::io::Error| format!("寫不了暫存檔：{e}");
+    let mut w = BufWriter::new(std::fs::File::create(out).map_err(io)?);
+    w.write_all(&wav_header(0, sample_rate)).map_err(io)?;
+    let block = 4096usize;
+    let mut left = vec![0f32; block];
+    let mut right = vec![0f32; block];
+    let mut frames: u64 = 0;
+    let mut buf = Vec::with_capacity(block * 4);
+    while frames < total {
+        let n = block.min((total - frames) as usize);
+        seq.render(&mut left[..n], &mut right[..n]);
+        // 殘響段：整塊都聽不到就停（樂曲本體一定全部寫出去）
+        if frames >= body && left[..n].iter().chain(&right[..n]).all(|v| v.abs() < 1e-4) {
+            break;
+        }
+        buf.clear();
+        for i in 0..n {
+            for v in [left[i], right[i]] {
+                buf.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+            }
+        }
+        w.write_all(&buf).map_err(io)?;
+        frames += n as u64;
+    }
+    let mut f = w.into_inner().map_err(|e| format!("寫不了暫存檔：{e}"))?;
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0)).map_err(io)?;
+    f.write_all(&wav_header((frames * 4) as u32, sample_rate)).map_err(io)?;
+    f.sync_all().map_err(io)?;
+    Ok(frames)
+}
+
+fn wav_header(data_len: u32, sample_rate: u32) -> Vec<u8> {
+    let mut h = Vec::with_capacity(44);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&(36 + data_len).to_le_bytes());
+    h.extend_from_slice(b"WAVEfmt ");
+    h.extend_from_slice(&16u32.to_le_bytes());
+    h.extend_from_slice(&1u16.to_le_bytes());
+    h.extend_from_slice(&2u16.to_le_bytes());
+    h.extend_from_slice(&sample_rate.to_le_bytes());
+    h.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    h.extend_from_slice(&4u16.to_le_bytes());
+    h.extend_from_slice(&16u16.to_le_bytes());
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&data_len.to_le_bytes());
+    h
+}
+
 /// 取得 MIDI 合成好的 WAV 路徑；沒有快取就先合成。
 pub fn rendered_in(dir: &Path, midi_path: &Path) -> Result<PathBuf, String> {
     crate::open_with::validate_local_path(midi_path)?;
@@ -260,9 +302,11 @@ pub fn rendered_in(dir: &Path, midi_path: &Path) -> Result<PathBuf, String> {
         return Ok(target);
     }
     let bytes = read_limited(midi_path, MAX_MIDI_BYTES, " MIDI 檔")?;
-    let samples = render(&bytes, &font, SAMPLE_RATE)?;
     let tmp = target.with_extension("tmp");
-    write_wav(&tmp, &samples, SAMPLE_RATE)?;
+    if let Err(e) = render_to_wav(&bytes, &font, SAMPLE_RATE, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("寫不了暫存檔：{e}")
@@ -427,6 +471,25 @@ mod tests {
         let hz = crossings as f64 / 2.0 / (seg.len() as f64 / 44_100.0);
         assert!((hz - 440.0).abs() < 15.0, "頻率 {hz}");
         assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn streamed_wav_matches_in_memory_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("o.wav");
+        let frames = render_to_wav(&testdata::midi(480), &font(), SAMPLE_RATE, &out).unwrap();
+        let mem = render(&testdata::midi(480), &font(), SAMPLE_RATE).unwrap();
+        // 串流版以 4096 為一塊判斷殘響結束，長度最多差一塊
+        assert!(frames >= 22_050 && (frames as i64 - (mem.len() / 2) as i64).abs() <= 4096, "{frames} vs {}", mem.len() / 2);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as u64, frames * 4, "data 長度有補回去");
+        assert_eq!(bytes.len() as u64, 44 + frames * 4);
+        // 前 0.1 秒的樣本跟記憶體版一樣（16-bit 量化誤差內）
+        for i in 0..4410usize {
+            let a = i16::from_le_bytes([bytes[44 + i * 4], bytes[45 + i * 4]]) as f32 / 32767.0;
+            assert!((a - mem[i * 2].clamp(-1.0, 1.0)).abs() < 1e-3, "樣本 {i}");
+        }
     }
 
     #[test]
