@@ -88,6 +88,8 @@ fn main() {
     check_asio_sdk();
     let attributes = tauri_build::Attributes::default()
         .app_manifest(tauri_build::AppManifest::new().commands(&COMMANDS));
+    // 換圖示時要重跑，不然 exe 裡還是舊的圖示
+    println!("cargo:rerun-if-changed=icons/icon.ico");
     tauri_build::try_build(attributes).expect("tauri build failed");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let manifest = out_dir.join("commands_manifest.rs");
