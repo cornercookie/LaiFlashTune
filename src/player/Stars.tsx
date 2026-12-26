@@ -20,7 +20,7 @@ export function Stars({ manual, auto, showAuto, onRate, size = 13 }: {
           type="button"
           aria-label={`${n} 星`}
           disabled={!onRate}
-          className={`leading-none ${n <= shown ? (isAuto ? 'text-[#7a5a52]' : 'text-[#e23b2f]') : 'text-[#3a3632]'}`}
+          className={`leading-none ${n <= shown ? (isAuto ? 'text-[var(--accent-dim)]' : 'text-[var(--accent)]') : 'text-[var(--line-strong)]'}`}
           style={{ fontSize: size }}
           onClick={() => onRate?.(manual === n ? null : n)}
         >★</button>

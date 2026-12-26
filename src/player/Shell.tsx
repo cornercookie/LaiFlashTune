@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookmarkPlus, Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
+import { BookmarkPlus, Lock, Menu, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
+import { SCHEMES, applyScheme, parseScheme, type Scheme } from './look';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec, ScheduleFire } from '../types';
 import {
   cueAddSplit, playerSpectrumEnable, onScheduleFire, systemSuspend, shutdownNow, powerCancel, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
@@ -158,6 +159,18 @@ export default function Shell() {
   const [acrossRows, setAcrossRows] = useState<Song[]>([]);
   const [collapsed, setCollapsed] = useState<Record<string, string[]>>({});
   const [covers, setCovers] = useState<Record<number, string | null>>({});
+  // 外觀：深色、淺色或跟系統
+  const [scheme, setScheme] = useState<Scheme>(() => parseScheme(localStorage.getItem('sl-scheme')));
+  const [navOpen, setNavOpen] = useState(false);
+  useEffect(() => {
+    applyScheme(scheme);
+    localStorage.setItem('sl-scheme', scheme);
+    if (scheme !== 'system') return;
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+    const on = () => applyScheme(scheme);
+    mq?.addEventListener?.('change', on);
+    return () => mq?.removeEventListener?.('change', on);
+  }, [scheme]);
   const coverPending = useRef(new Set<number>());
   const defaultViewRef = useRef<ViewConfig>(DEFAULT_VIEW);
   defaultViewRef.current = defaultView;
@@ -328,7 +341,7 @@ export default function Shell() {
 
   const active = songs.find((s) => s.id === activeId) ?? order.find((s) => s.id === activeId) ?? null;
   const fileName = active?.path?.split(/[/\\]/).pop() || '';
-  const playingName = radioTitle || fileName || active?.title || '未選擇';
+  const playingName = radioTitle || active?.title || fileName || '未選擇';
   const shown = useMemo(() => {
     if (view === 'playlist' && searchAll && query.trim()) return acrossRows;
     const list = view === 'queue' ? queue : songs;
@@ -1768,9 +1781,9 @@ export default function Shell() {
 
   if (mini) {
     return (
-      <div className="h-screen flex flex-col justify-center gap-2 bg-[#12110f] text-[#f4f0e8] px-3 py-2" style={playing ? { boxShadow: 'inset 0 0 0 1px #e23b2f' } : undefined}>
+      <div className="h-screen flex flex-col justify-center gap-2 bg-[var(--ground)] text-[var(--ink)] px-3 py-2" style={playing ? { boxShadow: 'inset 0 0 0 1px var(--accent)' } : undefined}>
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-[11px] tracking-widest text-[#e23b2f] shrink-0">{radioTitle ? 'LIVE' : catalog(activeId)}</span>
+          <span className="text-[11px] tracking-widest text-[var(--accent)] shrink-0">{radioTitle ? 'LIVE' : catalog(activeId)}</span>
           <div className={`now-title text-[15px] leading-snug font-bold min-w-0 flex-1 ${playing ? 'is-on' : ''}`} title={playingName}>
             <span className="ink-pass" aria-hidden="true">{playingName}</span>
             <span className="face">{playingName}</span>
@@ -1782,7 +1795,7 @@ export default function Shell() {
           <button className="round" aria-label="上一首" onClick={() => step(-1)}><SkipBack size={14} /></button>
           <button className="round" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={14} /> : <Play size={14} />}</button>
           <button className="round" aria-label="下一首" onClick={() => step(1)}><SkipForward size={14} /></button>
-          <span className="num text-[11px] text-[#8a847a] w-10 shrink-0">{radioTitle ? '直播' : fmt(position)}</span>
+          <span className="num text-[11px] text-[var(--muted)] w-10 shrink-0">{radioTitle ? '直播' : fmt(position)}</span>
           <input aria-label="播放位置" type="range" min={0} max={Math.max(duration, 1)} value={Math.min(position, duration || 1)} disabled={!!radioTitle} style={{ ['--pct' as string]: `${duration > 0 ? Math.min(100, (position / duration) * 100) : 0}%` }} onChange={(e) => { const ms = Number(e.target.value); setPosition(ms); positionRef.current = ms; playerSeek(ms); }} className="line flex-1" />
           <button type="button" className="round" aria-label={muted ? '取消靜音' : '靜音'} onClick={toggleMute}>{muted || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}</button>
         </div>
@@ -1791,55 +1804,57 @@ export default function Shell() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-[#12110f] text-[#f4f0e8]" onClick={() => { setMenu(null); setPlMenu(null); setViewOpen(false); setToolsOpen(false); }} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
-      <header className="shrink-0 border-b border-[#2a2723] px-5 py-2">
-        <div className="flex items-center gap-4 min-w-0">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-baseline gap-3 min-w-0">
-              <span className="text-[12px] tracking-widest text-[#e23b2f] shrink-0">{radioTitle ? 'LIVE' : catalog(activeId)}</span>
-              <div className={`now-title text-[18px] leading-snug font-bold min-w-0 flex-1 ${playing ? 'is-on' : ''}`} title={playingName}>
-                <span className="ink-pass" aria-hidden="true">{playingName}</span>
-                <span className="face">{playingName}</span>
-              </div>
-            </div>
-            <div className="text-[12px] text-[#8a847a] truncate" title={active?.artist || ''}>
-              {radioTitle || [active?.artist, active?.album].filter(Boolean).join(' · ') || '尚未播放'}
-              {!radioTitle && active && active.id > 0 && (
-                <span className="ml-3 align-middle"><Stars manual={active.rating} auto={active.auto_rating} showAuto={autoRatingOn} onRate={(n) => { void rate([active], n); }} /></span>
-              )}
-            </div>
+    <div className="app-shell h-screen flex flex-col text-[var(--ink)] relative" onClick={() => { setMenu(null); setPlMenu(null); setViewOpen(false); setToolsOpen(false); setNavOpen(false); }} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
+      <header className="hdr shrink-0">
+        <button type="button" className="round nav-toggle" aria-label="選單" onClick={(e) => { e.stopPropagation(); setNavOpen((v) => !v); }}><Menu size={16} /></button>
+        {activeId && activeId > 0 && !radioTitle && covers[activeId]
+          ? <img src={covers[activeId] ?? undefined} alt="" className="hdr-cover" />
+          : <div className="hdr-cover" aria-hidden="true">{radioTitle ? 'LIVE' : 'SL'}</div>}
+        <div className="hdr-meta">
+          <div className="hdr-kicker">{radioTitle ? 'LIVE' : catalog(activeId)}{active?.format && !radioTitle ? <span className="fmt">{`　${active.format}${active.sample_rate ? ` · ${(active.sample_rate / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : ''}`}</span> : null}</div>
+          <div className={`now-title hdr-title min-w-0 ${playing ? 'is-on' : ''}`} title={playingName}>
+            <span className="ink-pass" aria-hidden="true">{playingName}</span>
+            <span className="face">{playingName}</span>
           </div>
-          <div className="text-right shrink-0">
-            <b className="block text-[16px] text-[#e23b2f] num leading-none">{fmt(totalMs)}</b>
-            <span className="text-[12px] text-[#8a847a]">{shown.length} 首</span>
-            <button type="button" className="round w-auto px-2 text-[11px] mt-1" onClick={() => { toggleMini().catch((e) => setEngineError(String(e))); }}>縮小</button>
+          <div className="hdr-sub">
+            <span className="t" title={active?.artist || ''}>{radioTitle || [active?.artist, active?.album].filter(Boolean).join(' · ') || '尚未播放'}</span>
+            {!radioTitle && active && active.id > 0 && (
+              <span className="shrink-0"><Stars manual={active.rating} auto={active.auto_rating} showAuto={autoRatingOn} onRate={(n) => { void rate([active], n); }} /></span>
+            )}
           </div>
         </div>
+        <div className="hdr-side">
+          <div className="hdr-total">
+            <b>{fmt(totalMs)}</b>
+            <span>{shown.length} 首</span>
+          </div>
+          <button type="button" className="round w-auto px-3 text-[12px]" onClick={() => { toggleMini().catch((e) => setEngineError(String(e))); }}>縮小</button>
+        </div>
       </header>
-      {engineError && <div className="px-5 py-1 text-xs text-[#e23b2f] border-b border-[#2a2723]">{engineError}</div>}
+      {engineError && <div className="px-5 py-1 text-xs text-[var(--accent)] border-b border-[var(--line)]">{engineError}</div>}
       {m3uMissing.length > 0 && (
-        <div className="px-5 py-2 text-xs text-[#e23b2f] border-b border-[#2a2723] max-h-24 overflow-y-auto">
+        <div className="px-5 py-2 text-xs text-[var(--accent)] border-b border-[var(--line)] max-h-24 overflow-y-auto">
           {m3uMissing.map((line) => <div key={line} className="break-all">{line}</div>)}
         </div>
       )}
-      {scan && <div className="px-5 py-1 text-xs text-[#8a847a] border-b border-[#2a2723]">{scan}</div>}
+      {scan && <div className="px-5 py-1 text-xs text-[var(--muted)] border-b border-[var(--line)]">{scan}</div>}
       {scanErrors.length > 0 && (
-        <div className="px-5 py-2 text-xs text-[#e23b2f] border-b border-[#2a2723] max-h-24 overflow-y-auto">
-          <div className="mb-1 font-bold text-[#e23b2f]">掃描失敗：</div>
+        <div className="px-5 py-2 text-xs text-[var(--accent)] border-b border-[var(--line)] max-h-24 overflow-y-auto">
+          <div className="mb-1 font-bold text-[var(--accent)]">掃描失敗：</div>
           {scanErrors.map((e, i) => (
-            <div key={i} className="break-all text-[#f4f0e8]">
+            <div key={i} className="break-all text-[var(--ink)]">
               {e.path} — {e.reason}
             </div>
           ))}
         </div>
       )}
       <div className="flex flex-1 min-h-0">
-        <nav className="w-[208px] shrink-0 border-r border-[#2a2723] py-3 px-2 text-sm overflow-y-auto overflow-x-hidden">
+        <nav className={`app-nav w-[208px] shrink-0 border-r border-[var(--line)] py-3 px-2 text-sm overflow-y-auto overflow-x-hidden ${navOpen ? 'is-open' : ''}`} onClick={(e) => e.stopPropagation()}>
           {([
             ['all', '全部歌曲'], ['artists', '演出者'], ['albums', '專輯'], ['genres', '曲風'], ['folders', '資料夾'],
             ['queue', '播放佇列'], ['recent', '最近播放'], ['bookmarks', '書籤'], ['stats', '統計'],
           ] as [View, string][]).map(([id, label]) => (
-            <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id && !facet ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => {
+            <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id && !facet ? 'bg-[var(--row)] text-[var(--ink)]' : 'text-[var(--muted)]'}`} onClick={() => {
               setQuery('');
               if (id === 'all') void openTab(ALL_TAB);
               else if (id === 'artists') openFacet('artist');
@@ -1851,9 +1866,9 @@ export default function Shell() {
               else setView(id);
             }}>{label}</button>
           ))}
-          <div className="mt-4 mb-1 px-3 text-[11px] tracking-widest text-[#8a847a]">歌單</div>
+          <div className="nav-head mt-4 mb-1 px-3 text-[11px] tracking-widest text-[var(--muted)]">歌單</div>
           {userPlaylists.map((pl) => (
-            <button key={pl.id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${playlistId === pl.id && view === 'playlist' ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => openTab({ key: `pl-${pl.id}`, kind: 'playlist', playlistId: pl.id, name: pl.name })} onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setRenameDraft(pl.name); setConfirmDelete(false); setPlMenu({ x: e.clientX, y: e.clientY, id: pl.id, name: pl.name }); }}>
+            <button key={pl.id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${playlistId === pl.id && view === 'playlist' ? 'bg-[var(--row)] text-[var(--ink)]' : 'text-[var(--muted)]'}`} onClick={() => openTab({ key: `pl-${pl.id}`, kind: 'playlist', playlistId: pl.id, name: pl.name })} onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setRenameDraft(pl.name); setConfirmDelete(false); setPlMenu({ x: e.clientX, y: e.clientY, id: pl.id, name: pl.name }); }}>
               <span className="truncate">{pl.is_smart ? `${pl.name} · 智慧` : pl.name}</span>
             </button>
           ))}
@@ -1868,8 +1883,8 @@ export default function Shell() {
           }}>
             <input className="field" placeholder="新歌單" value={newName} onChange={(e) => setNewName(e.target.value)} />
           </form>
-          <button type="button" className="flex items-center w-full min-h-9 px-3 text-left leading-5 text-[#8a847a]" onClick={() => setSmartEdit({ playlistId: null, name: '', spec: emptySpec() })}>新增智慧歌單</button>
-          <button type="button" className="flex items-center w-full min-h-9 px-3 text-left leading-5 text-[#8a847a]" onClick={async () => {
+          <button type="button" className="flex items-center w-full min-h-9 px-3 text-left leading-5 text-[var(--muted)]" onClick={() => setSmartEdit({ playlistId: null, name: '', spec: emptySpec() })}>新增智慧歌單</button>
+          <button type="button" className="flex items-center w-full min-h-9 px-3 text-left leading-5 text-[var(--muted)]" onClick={async () => {
             try {
               const picked = await pickM3u();
               if (!picked) return;
@@ -1886,17 +1901,17 @@ export default function Shell() {
               setEngineError(e instanceof Error ? e.message : String(e));
             }
           }}>匯入 m3u</button>
-          <div className="mt-4 mb-1 px-3 text-[11px] tracking-widest text-[#8a847a]">工具</div>
+          <div className="mt-4 mb-1 px-3 text-[11px] tracking-widest text-[var(--muted)]">工具</div>
           {(['radio', 'tags', 'convert', 'schedule', 'settings'] as View[]).map((id) => (
-            <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id ? 'bg-[#1c1b18] text-[#f4f0e8]' : 'text-[#8a847a]'}`} onClick={() => { if (id === 'convert') { const picked = new Set(selected); setConvertTargets(ordered.filter((row) => picked.has(rowKey(row)) && row.id > 0)); } setView(id); }}>
+            <button key={id} className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${view === id ? 'bg-[var(--row)] text-[var(--ink)]' : 'text-[var(--muted)]'}`} onClick={() => { if (id === 'convert') { const picked = new Set(selected); setConvertTargets(ordered.filter((row) => picked.has(rowKey(row)) && row.id > 0)); } setView(id); }}>
               {id === 'radio' ? '電台' : id === 'tags' ? '標籤' : id === 'convert' ? '轉檔' : id === 'schedule' ? '鬧鐘與排程' : '資料夾設定'}
             </button>
           ))}
-          <button className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${eqOpen ? 'text-[#e23b2f]' : 'text-[#8a847a]'}`} aria-pressed={eqOpen} onClick={() => setEqOpen((v) => !v)}>等化器{eqEnabled ? '' : '（關）'}</button>
+          <button className={`flex items-center w-full min-h-9 px-3 text-left leading-5 rounded-sm ${eqOpen ? 'text-[var(--accent)]' : 'text-[var(--muted)]'}`} aria-pressed={eqOpen} onClick={() => setEqOpen((v) => !v)}>等化器{eqEnabled ? '' : '（關）'}</button>
         </nav>
-        <main className="flex-1 min-w-0 flex flex-col">
+        <main className="app-main flex-1 min-w-0 flex flex-col">
           {!tool && (
-            <div className="flex items-end gap-1 px-3 border-b border-[#2a2723] overflow-x-auto shrink-0">
+            <div className="flex items-end gap-1 px-3 border-b border-[var(--line)] overflow-x-auto shrink-0">
               {tabs.map((tab) => {
                 const label = tab.kind === 'playlist' ? (playlists.find((row) => row.id === tab.playlistId)?.name || tab.name) : tab.name;
                 return (
@@ -1911,20 +1926,20 @@ export default function Shell() {
           {!tool && facetField && !facet && (
             <div className="overflow-y-auto">
               {facets.map((f) => (
-                <button key={f.key} className="w-full text-left h-8 px-[18px] text-sm border-b border-[#221f1c] flex justify-between" onClick={() => openSongs(facetField, f.key)}>
-                  <span>{f.key}</span><span className="num text-[#e23b2f]">{f.count}</span>
+                <button key={f.key} className="w-full text-left h-8 px-[18px] text-sm border-b border-[var(--line-soft)] flex justify-between" onClick={() => openSongs(facetField, f.key)}>
+                  <span>{f.key}</span><span className="num text-[var(--accent)]">{f.count}</span>
                 </button>
               ))}
-              {facets.length === 0 && <div className="p-6 text-sm text-[#8a847a]">還沒有可分的資料。先到資料夾設定掃描。</div>}
+              {facets.length === 0 && <div className="p-6 text-sm text-[var(--muted)]">還沒有可分的資料。先到資料夾設定掃描。</div>}
             </div>
           )}
           {!tool && !(facetField && !facet) && (
             <>
-              <div className="px-5 py-3 border-b border-[#2a2723] flex flex-wrap gap-x-3 gap-y-2 items-center">
-                {view === 'recent' && <span className="shrink-0 text-xs text-[#e23b2f]">最近播放，新的在上</span>}
-                {view === 'playlist' && <span className="shrink-0 text-xs text-[#8a847a]">{smartList ? '智慧歌單，開頁籤時重算，不能拖曳' : plLocked ? '已鎖定，不能改內容' : query.trim() ? '篩選時不能排序' : '拖曳列可調整順序'}</span>}
-                {view === 'queue' && <span className="shrink-0 text-xs text-[#8a847a]">拖曳列可調整佇列。下一首先播佇列</span>}
-                {view === 'all' && searchNote && <span className="shrink-0 text-xs text-[#e23b2f]">{searchNote}</span>}
+              <div className="px-5 py-3 border-b border-[var(--line)] flex flex-wrap gap-x-3 gap-y-2 items-center">
+                {view === 'recent' && <span className="shrink-0 text-xs text-[var(--accent)]">最近播放，新的在上</span>}
+                {view === 'playlist' && <span className="shrink-0 text-xs text-[var(--muted)]">{smartList ? '智慧歌單，開頁籤時重算，不能拖曳' : plLocked ? '已鎖定，不能改內容' : query.trim() ? '篩選時不能排序' : '拖曳列可調整順序'}</span>}
+                {view === 'queue' && <span className="shrink-0 text-xs text-[var(--muted)]">拖曳列可調整佇列。下一首先播佇列</span>}
+                {view === 'all' && searchNote && <span className="shrink-0 text-xs text-[var(--accent)]">{searchNote}</span>}
                 <input id="filter" className="field flex-[1_1_180px] min-w-0" placeholder="篩選歌名、歌手、專輯，或搜尋曲庫" value={query} onChange={async (e) => {
                   const v = e.target.value;
                   setQuery(v);
@@ -1951,15 +1966,15 @@ export default function Shell() {
                   }}>編輯規則</button>
                 )}
                 {view === 'playlist' && !smartList && (
-                  <label className="shrink-0 flex items-center gap-1 text-xs text-[#8a847a]">
+                  <label className="shrink-0 flex items-center gap-1 text-xs text-[var(--muted)]">
                     <input type="checkbox" checked={searchAll} onChange={(e) => setSearchAll(e.target.checked)} />
                     篩選所有開著的歌單
                   </label>
                 )}
                 {view === 'playlist' && !smartList && currentPlaylist && (
-                  <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${toolsOpen ? 'text-[#e23b2f]' : ''}`} aria-pressed={toolsOpen} onClick={(e) => { e.stopPropagation(); setViewOpen(false); setToolsOpen((v) => !v); }}>歌單工具</button>
+                  <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${toolsOpen ? 'text-[var(--accent)]' : ''}`} aria-pressed={toolsOpen} onClick={(e) => { e.stopPropagation(); setViewOpen(false); setToolsOpen((v) => !v); }}>歌單工具</button>
                 )}
-                <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${viewOpen ? 'text-[#e23b2f]' : ''}`} aria-pressed={viewOpen} onClick={(e) => { e.stopPropagation(); setToolsOpen(false); setViewOpen((v) => !v); }}>顯示</button>
+                <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${viewOpen ? 'text-[var(--accent)]' : ''}`} aria-pressed={viewOpen} onClick={(e) => { e.stopPropagation(); setToolsOpen(false); setViewOpen((v) => !v); }}>顯示</button>
                 {view === 'queue' && (
                   <>
                     <input className="field shrink-0" style={{ width: 112 }} aria-label="佇列歌單名稱" placeholder="歌單名稱" value={queueName} onChange={(e) => setQueueName(e.target.value)} />
@@ -2091,16 +2106,17 @@ export default function Shell() {
           )}
         </main>
         {lyricsOpen && (
-        <aside className="w-[260px] shrink-0 border-l border-[#2a2723] overflow-y-auto overflow-x-hidden">
+        <aside className="app-aside w-[260px] shrink-0 border-l border-[var(--line)] overflow-y-auto overflow-x-hidden">
           {(
-            <div className="px-5 py-4">
-              <div className="text-[12px] tracking-widest text-[#e23b2f]">{catalog(activeId)}</div>
-              <h2 className="text-[16px] leading-snug font-bold mt-2 mb-2 break-words">{playingName}</h2>
-              {active?.path && <p className="text-[11px] leading-5 text-[#8a847a] break-all mb-4">{active.path}</p>}
+            <div className="px-5 py-5">
+              {activeId && activeId > 0 && !radioTitle && covers[activeId] && <img src={covers[activeId] ?? undefined} alt="" className="aside-cover" />}
+              <div className="text-[12px] tracking-widest text-[var(--accent)]">{catalog(activeId)}</div>
+              <h2 className="text-[18px] leading-snug font-bold mt-1 break-words">{playingName}</h2>
+              <p className="text-[12px] leading-5 text-[var(--muted)] mb-4 break-words" title={active?.path || ''}>{[active?.artist, active?.album, active?.year].filter(Boolean).join(' · ')}</p>
               {lines.length > 0 && (
                 <div className="flex flex-wrap gap-1 mb-3">
                   {[[-1000, '−1 秒'], [-100, '−0.1 秒'], [100, '+0.1 秒'], [1000, '+1 秒']].map(([delta, label]) => (
-                    <button key={label} type="button" className="round w-auto px-2 text-[11px]" onClick={async () => {
+                    <button key={label} type="button" className="chip" onClick={async () => {
                       if (!activeId) return;
                       const next = lyricOffset + Number(delta);
                       try {
@@ -2111,7 +2127,7 @@ export default function Shell() {
                       }
                     }}>{label}</button>
                   ))}
-                  <span className="num text-[11px] text-[#8a847a] self-center">{lyricOffset === 0 ? '未偏移' : `${lyricOffset > 0 ? '+' : ''}${(lyricOffset / 1000).toFixed(1)} 秒`}</span>
+                  <span className="num text-[11px] text-[var(--muted)] self-center">{lyricOffset === 0 ? '未偏移' : `${lyricOffset > 0 ? '+' : ''}${(lyricOffset / 1000).toFixed(1)} 秒`}</span>
                 </div>
               )}
               {lines.length === 0 && active && (
@@ -2130,14 +2146,14 @@ export default function Shell() {
                     setEngineError(err instanceof Error ? err.message : String(err));
                   }
                 }}>
-                  <p className="text-sm text-[#8a847a]">這首沒有歌詞。可貼上 LRC。</p>
+                  <p className="text-sm text-[var(--muted)]">這首沒有歌詞。可貼上 LRC。</p>
                   <textarea className="field min-h-24" aria-label="貼上歌詞" value={lyricDraft} onChange={(e) => setLyricDraft(e.target.value)} />
                   <button className="round w-auto px-3 text-xs" type="submit">存入歌詞</button>
                 </form>
               )}
-              {lines.length === 0 && !active && <p className="text-sm text-[#8a847a]">這首沒有歌詞。</p>}
+              {lines.length === 0 && !active && <p className="text-sm text-[var(--muted)]">這首沒有歌詞。</p>}
               {lines.map((line, i) => (
-                <button key={`${line.time_ms}-${i}`} data-lyric-now={i === lyricIndex ? '1' : undefined} className={`block text-left w-full py-0.5 text-sm ${i === lyricIndex ? 'lyric-now' : 'text-[#8a847a]'}`} onClick={() => { const ms = lyricAt(line); positionRef.current = ms; setPosition(ms); playerSeek(ms); }}>
+                <button key={`${line.time_ms}-${i}`} data-lyric-now={i === lyricIndex ? '1' : undefined} className={`block text-left w-full py-0.5 text-sm ${i === lyricIndex ? 'lyric-now' : 'text-[var(--muted)]'}`} onClick={() => { const ms = lyricAt(line); positionRef.current = ms; setPosition(ms); playerSeek(ms); }}>
                   {line.text}
                 </button>
               ))}
@@ -2147,50 +2163,49 @@ export default function Shell() {
         )}
       </div>
       {shutdownIn !== null && (
-        <div className="shrink-0 border-t border-[#e23b2f] px-4 py-2 flex items-center gap-3 text-sm" role="alert">
+        <div className="shrink-0 border-t border-[var(--accent)] px-4 py-2 flex items-center gap-3 text-sm" role="alert">
           <span>排程：{shutdownIn} 秒後關機。</span>
           <button type="button" className="round w-auto px-4" onClick={() => { setShutdownIn(null); setScan('已取消關機'); powerCancel().catch(() => {}); }}>取消關機</button>
         </div>
       )}
-      <footer className="shrink-0 border-t border-[#2a2723] px-4 py-2">
+      <footer className="app-foot shrink-0 border-t border-[var(--line)] px-4 py-2">
         <div className="flex items-center gap-3 min-w-0">
           {spectrumOn && <Spectrum active={playing} />}
-          {activeId && activeId > 0 && !radioTitle && covers[activeId] ? <img src={covers[activeId] ?? undefined} alt="" className="w-9 h-9 object-cover shrink-0" /> : null}
           <button className="round" aria-label="上一首" onClick={() => step(-1)}><SkipBack size={16} /></button>
-          <button className="round" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); void flushNowRef.current().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
+          <button className="round play-main" aria-label={playing ? '暫停' : '播放'} onClick={() => { if (playing) { playerPause().catch((e) => setEngineError(String(e))); void flushNowRef.current().catch((e) => setEngineError(String(e))); } else playerPlay().catch((e) => setEngineError(String(e))); }}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
           <button className="round" aria-label="下一首" onClick={() => step(1)}><SkipForward size={16} /></button>
           <button className="round" aria-label="在目前位置加書籤" title="在目前位置加書籤" disabled={!activeId || activeId <= 0 || !!radioTitle} onClick={() => { void addBookmarkHere(); }}><BookmarkPlus size={16} /></button>
           <div className="flex-1 flex items-center gap-3 min-w-0">
-            <span className="num text-xs text-[#8a847a] w-12 shrink-0">{radioTitle ? '直播' : fmt(position)}</span>
+            <span className="num text-xs text-[var(--muted)] w-12 shrink-0">{radioTitle ? '直播' : fmt(position)}</span>
             <input aria-label="播放位置" type="range" min={0} max={Math.max(duration, 1)} value={Math.min(position, duration || 1)} disabled={!!radioTitle} style={{ ['--pct' as string]: `${duration > 0 ? Math.min(100, (position / duration) * 100) : 0}%` }} onChange={(e) => { const ms = Number(e.target.value); setPosition(ms); positionRef.current = ms; playerSeek(ms); }} className="line flex-1 min-w-0 w-0" />
-            <span className="num text-xs text-[#8a847a] w-12 shrink-0">{radioTitle ? '' : fmt(duration)}</span>
+            <span className="num text-xs text-[var(--muted)] w-12 shrink-0">{radioTitle ? '' : fmt(duration)}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <button type="button" className="round" aria-label={modeInfo.title} title={modeInfo.title} onClick={cycleMode} style={mode === 'Sequence' ? { color: '#8a847a' } : { color: '#e23b2f', borderColor: '#e23b2f' }}>
+            <button type="button" className="round" aria-label={modeInfo.title} title={modeInfo.title} onClick={cycleMode} style={mode === 'Sequence' ? { color: 'var(--muted)' } : { color: 'var(--accent)', borderColor: 'var(--accent)' }}>
               {mode === 'Random' ? <Shuffle size={15} /> : mode === 'Single' ? <Repeat1 size={15} /> : <Repeat size={15} />}
             </button>
-            <span className="text-[11px] w-8 shrink-0" style={{ color: mode === 'Sequence' ? '#8a847a' : '#e23b2f' }}>{modeInfo.short}</span>
+            <span className="foot-wide text-[11px] w-8 shrink-0" style={{ color: mode === 'Sequence' ? 'var(--muted)' : 'var(--accent)' }}>{modeInfo.short}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0" onWheel={(e) => userSetVolume((muted ? 0 : volume) + (e.deltaY < 0 ? 0.05 : -0.05))}>
-            <button type="button" className="round" aria-label={muted ? '取消靜音' : '靜音'} aria-pressed={muted} title={muted ? '取消靜音' : '靜音'} onClick={toggleMute} style={muted || volume === 0 ? { color: '#e23b2f', borderColor: '#e23b2f' } : undefined}>
+            <button type="button" className="round" aria-label={muted ? '取消靜音' : '靜音'} aria-pressed={muted} title={muted ? '取消靜音' : '靜音'} onClick={toggleMute} style={muted || volume === 0 ? { color: 'var(--accent)', borderColor: 'var(--accent)' } : undefined}>
               {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
             </button>
             <input aria-label="音量" aria-valuemin={0} aria-valuemax={100} aria-valuenow={volumePct} aria-valuetext={muted || volume === 0 ? '靜音' : `${volumePct}%`} type="range" min={0} max={1} step={0.01} value={muted ? 0 : volume} className="line w-28" style={{ ['--pct' as string]: `${volumePct}%` }} onChange={(e) => userSetVolume(Number(e.target.value))} />
-            <span className="num text-[11px] w-9 shrink-0 text-right text-[#8a847a]">{muted || volume === 0 ? '靜音' : `${volumePct}%`}</span>
-            <span className="num text-[11px] shrink-0 text-[#8a847a] ml-1">{volumeDb === null ? '靜音' : `${volumeDb.toFixed(1)} dB`}</span>
+            <span className="num text-[11px] w-9 shrink-0 text-right text-[var(--muted)]">{muted || volume === 0 ? '靜音' : `${volumePct}%`}</span>
+            <span className="foot-wide num text-[11px] shrink-0 text-[var(--muted)] ml-1">{volumeDb === null ? '靜音' : `${volumeDb.toFixed(1)} dB`}</span>
           </div>
         </div>
         <div className="mt-1.5 flex flex-nowrap items-center gap-2 min-w-0 whitespace-nowrap">
-          <div className="relative group min-w-0 flex-1 text-[12px] leading-5 text-[#c8c2b8]" tabIndex={0} aria-describedby="footer-file-detail">
+          <div className="relative group min-w-0 flex-1 text-[12px] leading-5 text-[var(--ink-2)]" tabIndex={0} aria-describedby="footer-file-detail">
             <div className="truncate">{radioTitle ? `直播　${radioTitle}` : (active ? `${techLine(active)}　${active.path}` : '尚未選擇檔案')}</div>
             <div id="footer-file-detail" className="output-tooltip left-0 max-w-[min(560px,85vw)] [overflow-wrap:anywhere]">
               {radioTitle || active?.path || '尚未選擇檔案'}
-              {!radioTitle && (rgSource === 'RG_None' || (hasRg && appliedRgDb !== null)) && <div className="mt-1 text-[#ef8a81]">ReplayGain {rgSource === 'RG_None' ? '（無標籤）' : appliedRgDb === null ? '' : appliedRgDb.toFixed(2) + ' dB'}｜來源 {rgSource}｜模式 {rgMode}｜正規化 {volumeNormMode}｜專輯上下文 {isAlbumContext ? '開' : '關'}</div>}
+              {!radioTitle && (rgSource === 'RG_None' || (hasRg && appliedRgDb !== null)) && <div className="mt-1 text-[var(--accent-soft)]">ReplayGain {rgSource === 'RG_None' ? '（無標籤）' : appliedRgDb === null ? '' : appliedRgDb.toFixed(2) + ' dB'}｜來源 {rgSource}｜模式 {rgMode}｜正規化 {volumeNormMode}｜專輯上下文 {isAlbumContext ? '開' : '關'}</div>}
             </div>
           </div>
           <OutputBadge audio={audio} />
-          <OutputDeviceSelect audio={audio} compact />
-          <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => void audio.refresh(false)} disabled={audio.busy}
+          <span className="foot-wide contents"><OutputDeviceSelect audio={audio} compact /></span>
+          <button type="button" className="foot-wide round w-auto px-3 text-xs shrink-0" onClick={() => void audio.refresh(false)} disabled={audio.busy}
             title={audio.issue || undefined}>重整裝置</button>
           <details className="relative shrink-0" onKeyDown={event => {
             if (event.key === 'Escape') {
@@ -2201,7 +2216,7 @@ export default function Shell() {
             if ((event.target as HTMLElement).closest('button')) event.currentTarget.open = false;
           }}>
             <summary className="round flex cursor-pointer items-center w-auto px-3 text-xs list-none">更多</summary>
-            <div className="absolute right-0 bottom-full z-30 mb-2 flex flex-col gap-1 rounded border border-[#3a3632] bg-[#1c1b18] p-2 shadow-lg">
+            <div className="absolute right-0 bottom-full z-30 mb-2 flex flex-col gap-1 rounded border border-[var(--line-strong)] bg-[var(--row)] p-2 shadow-lg">
           <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => { void playerSetDefaultPlayer(!defaultPlayer).then(() => setDefaultPlayer(!defaultPlayer)).catch((err) => setEngineError(String(err))); }}>{defaultPlayer ? '取消預設播放器' : '設為預設播放器'}</button>
           <button type="button" className="round w-auto px-3 text-xs shrink-0" onClick={() => {
             if (!lyricsOpen) {
@@ -2212,18 +2227,20 @@ export default function Shell() {
               saveConfig('lyrics_open', '0').catch(() => {});
             }
           }}>{lyricsOpen ? '收歌詞' : '歌詞'}</button>
-          <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${sleepSeconds > 0 ? 'text-[#e23b2f]' : ''}`} onClick={() => {
+          <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${sleepSeconds > 0 ? 'text-[var(--accent)]' : ''}`} onClick={() => {
             const m = window.prompt('睡眠計時：幾分鐘後暫停（輸入 0 取消）', sleepSeconds > 0 ? String(Math.round(sleepSeconds / 60)) : '');
             const n = Number(m);
             if (!Number.isFinite(n)) return;
             setStopAfterCurrent(false);
             setSleepSeconds(n > 0 ? n * 60 : 0);
           }}>{sleepSeconds > 0 ? `睡眠 ${Math.ceil(sleepSeconds / 60)} 分鐘` : '睡眠計時'}</button>
-          <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${stopAfterCurrent ? 'text-[#e23b2f]' : ''}`} onClick={() => {
+          <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${stopAfterCurrent ? 'text-[var(--accent)]' : ''}`} onClick={() => {
             setStopAfterCurrent(!stopAfterCurrent);
             if (!stopAfterCurrent) setSleepSeconds(0);
           }} title="這首播完不再播下一首">{stopAfterCurrent ? '結束後不播下一首 ✔' : '結束後不播下一首'}</button>
-              <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${spectrumOn ? 'text-[#e23b2f]' : ''}`} onClick={toggleSpectrum} title="在底部顯示頻譜（預設關）">{spectrumOn ? '頻譜 ✔' : '頻譜'}</button>
+              <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${spectrumOn ? 'text-[var(--accent)]' : ''}`} onClick={toggleSpectrum} title="在底部顯示頻譜（預設關）">{spectrumOn ? '頻譜 ✔' : '頻譜'}</button>
+              <div className="mt-1 pt-2 border-t border-[var(--line)] text-[11px] text-[var(--muted)] px-1">外觀</div>
+              <div className="flex gap-1">{SCHEMES.map(([k, label]) => <button key={k} type="button" className={`round w-auto px-3 text-xs ${scheme === k ? 'text-[var(--accent)]' : ''}`} onClick={() => setScheme(k)}>{label}</button>)}</div>
             </div>
           </details>
         </div>
@@ -2232,7 +2249,7 @@ export default function Shell() {
         const targets = actedSongs(menu.song);
         const many = targets.length > 1 ? `（${targets.length} 首）` : '';
         return (
-        <div className="fixed z-20 bg-[#1c1b18] border border-[#3a3632] text-sm min-w-[200px]" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
+        <div className="fixed z-20 bg-[var(--row)] border border-[var(--line-strong)] text-sm min-w-[200px]" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
           {targets.length > 1 && (
             <form className="px-3 py-2 space-y-2" onSubmit={async (e) => {
               e.preventDefault();
@@ -2254,21 +2271,21 @@ export default function Shell() {
                 setEngineError(e instanceof Error ? e.message : String(e));
               }
             }}>
-              <div className="text-xs text-[#8a847a] mb-1">批次標籤（${targets.length} 首）</div>
+              <div className="text-xs text-[var(--muted)] mb-1">批次標籤（${targets.length} 首）</div>
               <input className="field" placeholder="歌手（空白不改）" value={batchDraft.artist} onChange={(e) => setBatchDraft({ ...batchDraft, artist: e.target.value })} />
               <input className="field" placeholder="專輯（空白不改）" value={batchDraft.album} onChange={(e) => setBatchDraft({ ...batchDraft, album: e.target.value })} />
               <input className="field" placeholder="曲風（空白不改）" value={batchDraft.genre} onChange={(e) => setBatchDraft({ ...batchDraft, genre: e.target.value })} />
               <input className="field" placeholder="年份（空白不改）" value={batchDraft.year} onChange={(e) => setBatchDraft({ ...batchDraft, year: e.target.value })} />
-              <button className="block w-full text-left text-[#e23b2f]" type="submit">套用批次標籤</button>
+              <button className="block w-full text-left text-[var(--accent)]" type="submit">套用批次標籤</button>
             </form>
           )}
           {targets.length === 1 && (
-            <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { playSong(targets[0], targets); setMenu(null); }}>播放{many}</button>
+            <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { playSong(targets[0], targets); setMenu(null); }}>播放{many}</button>
           )}
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { putQueue(targets, 'next'); setMenu(null); }}>下一首播放{many}</button>
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { putQueue(targets, 'end'); setMenu(null); }}>加入佇列{many}</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { putQueue(targets, 'next'); setMenu(null); }}>下一首播放{many}</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { putQueue(targets, 'end'); setMenu(null); }}>加入佇列{many}</button>
           {userPlaylists.filter((pl) => !pl.locked).map((pl) => (
-            <button key={pl.id} className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
+            <button key={pl.id} className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={async () => {
               try {
                 for (const song of targets) await addSongToPlaylist({ playlist_id: pl.id, song_id: song.id, position: 0 });
                 if (playlistId === pl.id) await openPlaylist(pl.id);
@@ -2279,7 +2296,7 @@ export default function Shell() {
             }}>加入「{pl.name}」{many}</button>
           ))}
           {view === 'playlist' && !plLocked && !searchAll && targets.some((song) => song.item_id) && (
-            <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
+            <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={async () => {
               try {
                 for (const song of targets) {
                   if (song.item_id) await removeFromPlaylist(song.item_id, playlistId ?? undefined);
@@ -2292,19 +2309,19 @@ export default function Shell() {
             }}>從歌單移除{many}</button>
           )}
           {targets.length === 1 && menu.song.id === activeId && menu.song.id > 0 && !radioTitle && (
-            <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { void addBookmarkHere(); setMenu(null); }}>在目前位置（{fmt(position)}）加書籤</button>
+            <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { void addBookmarkHere(); setMenu(null); }}>在目前位置（{fmt(position)}）加書籤</button>
           )}
           {targets.length === 1 && menu.song.id === activeId && menu.song.id > 0 && !radioTitle && (
-            <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" title="存成同資料夾的 .cue；重新掃描後出現分軌" onClick={() => {
+            <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" title="存成同資料夾的 .cue；重新掃描後出現分軌" onClick={() => {
               const at = positionRef.current;
               setMenu(null);
               cueAddSplit(menu.song.id, at).then((m) => { setEngineError(''); setScan(m); }).catch((e) => setEngineError(e instanceof Error ? e.message : String(e)));
             }}>在目前位置（{fmt(position)}）加 CUE 分軌點</button>
           )}
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { revealInExplorer(menu.song.path).catch((e) => setEngineError(String(e))); setMenu(null); }}>在檔案總管顯示</button>
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setActiveId(menu.song.id); setView('tags'); setMenu(null); }}>編輯標籤</button>
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setBatchTools(targets.filter((s) => s.id > 0)); setMenu(null); }}>批次標籤工具{many}…</button>
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={() => { setConvertTargets(targets.filter((s) => s.id > 0)); setView('convert'); setMenu(null); }}>轉檔{many}…</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { revealInExplorer(menu.song.path).catch((e) => setEngineError(String(e))); setMenu(null); }}>在檔案總管顯示</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { setActiveId(menu.song.id); setView('tags'); setMenu(null); }}>編輯標籤</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { setBatchTools(targets.filter((s) => s.id > 0)); setMenu(null); }}>批次標籤工具{many}…</button>
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={() => { setConvertTargets(targets.filter((s) => s.id > 0)); setView('convert'); setMenu(null); }}>轉檔{many}…</button>
         </div>
         );
       })()}
@@ -2378,7 +2395,7 @@ export default function Shell() {
         />
       )}
       {plMenu && (
-        <div className="fixed z-20 bg-[#1c1b18] border border-[#3a3632] text-sm min-w-[200px]" style={{ left: plMenu.x, top: plMenu.y }} onClick={(e) => e.stopPropagation()}>
+        <div className="fixed z-20 bg-[var(--row)] border border-[var(--line-strong)] text-sm min-w-[200px]" style={{ left: plMenu.x, top: plMenu.y }} onClick={(e) => e.stopPropagation()}>
           <form className="px-3 py-2 space-y-2" onSubmit={async (e) => {
             e.preventDefault();
             const name = renameDraft.trim();
@@ -2395,9 +2412,9 @@ export default function Shell() {
             }
           }}>
             <input className="field" aria-label="歌單名稱" value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} />
-            <button className="block w-full text-left text-[#e23b2f]" type="submit">改名</button>
+            <button className="block w-full text-left text-[var(--accent)]" type="submit">改名</button>
           </form>
-          <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
+          <button className="block w-full text-left px-3 py-2 hover:text-[var(--accent)]" onClick={async () => {
             if (!confirmDelete) { setConfirmDelete(true); return; }
             try {
               await deletePlaylist(plMenu.id);

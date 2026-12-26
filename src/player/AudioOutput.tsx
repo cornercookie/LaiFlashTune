@@ -74,14 +74,14 @@ export function OutputDetails({ status, playbackState }: { status: OutputStatus;
   const standbyPlayback = playbackState === 'Paused' ? '暫停' : playbackState === 'WaitingForNext' ? '等待下一首' : '';
   return (
     <dl className="space-y-1 text-xs leading-relaxed [overflow-wrap:anywhere]">
-      <div><dt className="inline text-[#a8a197]">選用模式　</dt><dd className="inline">{modeLabel[status.requestedMode]}</dd></div>
-      <div><dt className="inline text-[#a8a197]">實際模式　</dt><dd className="inline">{status.activeMode ? modeLabel[status.activeMode] : '—'}</dd></div>
-      <div><dt className="inline text-[#a8a197]">實際裝置　</dt><dd className="inline">{status.activeDeviceLabel ?? '—'}</dd></div>
-      {status.state === 'standby' && <div><dt className="inline text-[#a8a197]">待播　</dt><dd className="inline">已選用，播放時占用裝置{standbyPlayback && `（${standbyPlayback}）`}</dd></div>}
-      <div><dt className="inline text-[#a8a197]">來源格式　</dt><dd className="inline">{formatDetails(status.sourceFormat)}</dd></div>
-      <div><dt className="inline text-[#a8a197]">輸出格式　</dt><dd className="inline">{formatDetails(status.activeFormat)}</dd></div>
-      {status.issue && <div className="text-[#ef8a81]"><dt className="inline">狀態　</dt><dd className="inline">{status.issue.message}</dd></div>}
-      <div><dt className="inline text-[#a8a197]">位元完美　</dt><dd className="inline">{status.bitPerfect ? '已啟用' : status.bitPerfectReason?.message ?? '—'}</dd></div>
+      <div><dt className="inline text-[var(--ink-2)]">選用模式　</dt><dd className="inline">{modeLabel[status.requestedMode]}</dd></div>
+      <div><dt className="inline text-[var(--ink-2)]">實際模式　</dt><dd className="inline">{status.activeMode ? modeLabel[status.activeMode] : '—'}</dd></div>
+      <div><dt className="inline text-[var(--ink-2)]">實際裝置　</dt><dd className="inline">{status.activeDeviceLabel ?? '—'}</dd></div>
+      {status.state === 'standby' && <div><dt className="inline text-[var(--ink-2)]">待播　</dt><dd className="inline">已選用，播放時占用裝置{standbyPlayback && `（${standbyPlayback}）`}</dd></div>}
+      <div><dt className="inline text-[var(--ink-2)]">來源格式　</dt><dd className="inline">{formatDetails(status.sourceFormat)}</dd></div>
+      <div><dt className="inline text-[var(--ink-2)]">輸出格式　</dt><dd className="inline">{formatDetails(status.activeFormat)}</dd></div>
+      {status.issue && <div className="text-[var(--accent-soft)]"><dt className="inline">狀態　</dt><dd className="inline">{status.issue.message}</dd></div>}
+      <div><dt className="inline text-[var(--ink-2)]">位元完美　</dt><dd className="inline">{status.bitPerfect ? '已啟用' : status.bitPerfectReason?.message ?? '—'}</dd></div>
     </dl>
   );
 }
@@ -91,10 +91,10 @@ export function OutputBadge({ audio }: { audio: AudioOutputState }) {
   return (
     <div className="relative group shrink-0" tabIndex={0} aria-label="音訊輸出詳情" aria-describedby="footer-output-detail">
       <div className="flex items-center gap-1.5 whitespace-nowrap text-[11px]">
-        <span className="text-[#f4f0e8]">{info.mode}</span>
-        {info.shortFormat && <span className="num text-[#a8a197]">{info.shortFormat}</span>}
-        {info.bitPerfect && <span className="rounded border border-[#4f6856] px-1 text-[#acd0b5]">位元完美</span>}
-        {info.issue && <span className="text-[#ef8a81]">{info.issue}</span>}
+        <span className="text-[var(--ink)]">{info.mode}</span>
+        {info.shortFormat && <span className="num text-[var(--ink-2)]">{info.shortFormat}</span>}
+        {info.bitPerfect && <span className="rounded border border-[var(--ok)] px-1 text-[var(--ok)]">位元完美</span>}
+        {info.issue && <span className="text-[var(--accent-soft)]">{info.issue}</span>}
       </div>
       <div id="footer-output-detail" className="output-tooltip right-0 w-[300px]"><OutputDetails status={audio.status} playbackState={audio.playbackState} /></div>
     </div>

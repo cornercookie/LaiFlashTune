@@ -75,38 +75,38 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
 
   return (
     <div className="fixed inset-0 z-40 bg-black/50 flex items-start justify-center pt-12" onClick={() => { if (!busy) onClose(); }}>
-      <div className="w-[820px] max-w-[94vw] max-h-[84vh] overflow-y-auto bg-[#1c1b18] border border-[#3a3632] p-4 text-sm space-y-3" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="批次標籤工具">
+      <div className="w-[820px] max-w-[94vw] max-h-[84vh] overflow-y-auto bg-[var(--row)] border border-[var(--line-strong)] p-4 text-sm space-y-3" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="批次標籤工具">
         <div className="flex items-center justify-between">
-          <span className="text-xs tracking-widest text-[#e23b2f]">批次標籤工具（{songs.length} 首）</span>
-          <button type="button" className="text-xs text-[#8a847a] hover:text-[#e23b2f]" onClick={onClose}>關閉</button>
+          <span className="text-xs tracking-widest text-[var(--accent)]">批次標籤工具（{songs.length} 首）</span>
+          <button type="button" className="text-xs text-[var(--muted)] hover:text-[var(--accent)]" onClick={onClose}>關閉</button>
         </div>
         <div className="flex gap-2">
           {KINDS.map((k) => (
-            <button key={k.kind} type="button" className={`round w-auto px-3 text-xs ${kind === k.kind ? 'text-[#e23b2f] border-[#e23b2f]' : ''}`} onClick={() => { setKind(k.kind); setFields(['title']); reset(); }}>{k.label}</button>
+            <button key={k.kind} type="button" className={`round w-auto px-3 text-xs ${kind === k.kind ? 'text-[var(--accent)] border-[var(--accent)]' : ''}`} onClick={() => { setKind(k.kind); setFields(['title']); reset(); }}>{k.label}</button>
           ))}
         </div>
         {kind === 'rename' && (
           <div className="space-y-2">
             <input className="field font-mono" aria-label="檔名範本" value={template} onChange={(e) => { setTemplate(e.target.value); reset(); }} />
-            <p className="text-xs text-[#8a847a]">變數：%title% %artist% %album% %albumartist% %genre% %year% %track% %disc% %filename%。用 \ 分資料夾；副檔名保留原本的。不能用的字元換成 _，撞名的不改也不覆蓋，同名的 .lrc 一起搬。CUE 分軌不動。</p>
+            <p className="text-xs text-[var(--muted)]">變數：%title% %artist% %album% %albumartist% %genre% %year% %track% %disc% %filename%。用 \ 分資料夾；副檔名保留原本的。不能用的字元換成 _，撞名的不改也不覆蓋，同名的 .lrc 一起搬。CUE 分軌不動。</p>
             <div className="flex gap-2 items-center">
               <input className="field" aria-label="目的資料夾" placeholder="目的資料夾（空白＝每首原本的資料夾）" value={baseDir} onChange={(e) => { setBaseDir(e.target.value); reset(); }} />
               <button type="button" className="round w-auto px-3 text-xs" onClick={async () => { const d = await browseFolder().catch(() => null); if (d) { setBaseDir(d); reset(); } }}>選擇…</button>
             </div>
           </div>
         )}
-        {kind === 'bpm' && <p className="text-xs text-[#8a847a]">每首解碼約 60 秒（跳過開頭）算出 60–200 BPM，寫進 BPM 欄。預覽跟執行都會各算一次，歌多會比較久。偵測不到穩定節奏的歌會列出來不改。</p>}
+        {kind === 'bpm' && <p className="text-xs text-[var(--muted)]">每首解碼約 60 秒（跳過開頭）算出 60–200 BPM，寫進 BPM 欄。預覽跟執行都會各算一次，歌多會比較久。偵測不到穩定節奏的歌會列出來不改。</p>}
         {kind === 'replaygain' && (
-          <div className="space-y-1 text-xs text-[#8a847a]">
+          <div className="space-y-1 text-xs text-[var(--muted)]">
             <label className="flex items-center gap-1 text-sm text-inherit"><input type="checkbox" checked={rgAlbum} onChange={(e) => { setRgAlbum(e.target.checked); reset(); }} />同一張專輯的歌一起算專輯值（依專輯歌手或歌手＋專輯名稱分組）</label>
             <p>EBU R128 響度，參考 −18 LUFS（ReplayGain 2.0），峰值是取樣峰值。寫入的就是播放時讀的那組標籤；不勾專輯時會清掉舊的專輯值。每首都要整首解碼，預覽跟執行各算一次。CUE 分軌只算不寫。</p>
           </div>
         )}
-        {kind === 'number' && <p className="text-xs text-[#8a847a]">照清單目前的順序把音軌號填成 1 到 {songs.length}，總音軌數填 {songs.length}。</p>}
+        {kind === 'number' && <p className="text-xs text-[var(--muted)]">照清單目前的順序把音軌號填成 1 到 {songs.length}，總音軌數填 {songs.length}。</p>}
         {kind === 'fromFilename' && (
           <div className="space-y-2">
             <input className="field font-mono" aria-label="檔名樣式" value={pattern} onChange={(e) => { setPattern(e.target.value); reset(); }} />
-            <p className="text-xs text-[#8a847a]">變數：%title% %artist% %album% %albumartist% %genre% %year% %track% %disc%，%ignore% 表示略過那一段。兩個變數中間要有分隔文字。對不上的檔名會列出來不改。</p>
+            <p className="text-xs text-[var(--muted)]">變數：%title% %artist% %album% %albumartist% %genre% %year% %track% %disc%，%ignore% 表示略過那一段。兩個變數中間要有分隔文字。對不上的檔名會列出來不改。</p>
           </div>
         )}
         {kind === 'case' && (
@@ -139,31 +139,31 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
                 <option value="t2s">繁體 → 簡體（只換字）</option>
               </select>
             </div>
-            <p className="text-xs text-[#8a847a]">用 OpenCC 詞庫逐詞轉換，例如「软件」會變「軟體」。專有名詞偶爾會轉錯，執行前請看一下預覽。</p>
+            <p className="text-xs text-[var(--muted)]">用 OpenCC 詞庫逐詞轉換，例如「软件」會變「軟體」。專有名詞偶爾會轉錯，執行前請看一下預覽。</p>
           </div>
         )}
         <div className="flex gap-2">
           <button type="button" className="round w-auto px-4 text-sm" disabled={busy} onClick={() => void preview()}>預覽</button>
-          <button type="button" className="round w-auto px-4 text-sm text-[#e23b2f] border-[#e23b2f]" disabled={busy || (kind === 'replaygain' ? !rgRows : !rows) || changes === 0} onClick={() => void apply()}>執行（{changes} 首）</button>
+          <button type="button" className="round w-auto px-4 text-sm text-[var(--accent)] border-[var(--accent)]" disabled={busy || (kind === 'replaygain' ? !rgRows : !rows) || changes === 0} onClick={() => void apply()}>執行（{changes} 首）</button>
         </div>
-        {error && <p className="text-[#e23b2f]">{error}</p>}
+        {error && <p className="text-[var(--accent)]">{error}</p>}
         {result && (
           <div className="space-y-1">
             <p>改好 {result.changed} 首，不用改 {result.unchanged} 首，失敗或沒改 {result.failed.length} 首。</p>
-            {result.failed.length > 0 && <ul className="text-xs text-[#e23b2f] list-disc pl-5">{result.failed.map((f, i) => <li key={i}>{f}</li>)}</ul>}
+            {result.failed.length > 0 && <ul className="text-xs text-[var(--accent)] list-disc pl-5">{result.failed.map((f, i) => <li key={i}>{f}</li>)}</ul>}
           </div>
         )}
         {rgRows && (
           <table className="w-full text-xs">
-            <thead><tr className="text-left text-[#8a847a]"><th className="py-1 pr-2">歌</th><th className="pr-2">響度</th><th className="pr-2">曲目增益／峰值</th><th className="pr-2">專輯增益／峰值</th><th>狀態</th></tr></thead>
+            <thead><tr className="text-left text-[var(--muted)]"><th className="py-1 pr-2">歌</th><th className="pr-2">響度</th><th className="pr-2">曲目增益／峰值</th><th className="pr-2">專輯增益／峰值</th><th>狀態</th></tr></thead>
             <tbody>
               {rgRows.map((r) => (
-                <tr key={r.songId} className="border-t border-[#2a2723] align-top">
+                <tr key={r.songId} className="border-t border-[var(--line)] align-top">
                   <td className="py-1 pr-2 max-w-[200px] truncate">{r.name}</td>
                   <td className="pr-2 num">{r.track ? `${r.track.loudness.toFixed(1)} LUFS` : ''}</td>
                   <td className="pr-2 num">{r.track ? `${r.track.gainDb >= 0 ? '+' : ''}${r.track.gainDb.toFixed(2)} dB／${r.track.peak.toFixed(3)}` : ''}</td>
                   <td className="pr-2 num">{r.album ? `${r.album.gainDb >= 0 ? '+' : ''}${r.album.gainDb.toFixed(2)} dB／${r.album.peak.toFixed(3)}` : ''}</td>
-                  <td className={r.error ? 'text-[#e23b2f]' : ''}>{r.error ?? (r.written ? '已寫入' : rgDone ? '' : '會寫入')}</td>
+                  <td className={r.error ? 'text-[var(--accent)]' : ''}>{r.error ?? (r.written ? '已寫入' : rgDone ? '' : '會寫入')}</td>
                 </tr>
               ))}
             </tbody>
@@ -171,16 +171,16 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
         )}
         {rows && (
           <table className="w-full text-xs">
-            <thead><tr className="text-left text-[#8a847a]"><th className="py-1 pr-2">歌</th><th className="pr-2">狀態</th><th>內容</th></tr></thead>
+            <thead><tr className="text-left text-[var(--muted)]"><th className="py-1 pr-2">歌</th><th className="pr-2">狀態</th><th>內容</th></tr></thead>
             <tbody>
               {rows.map((r) => (
-                <tr key={r.songId} className="border-t border-[#2a2723] align-top">
+                <tr key={r.songId} className="border-t border-[var(--line)] align-top">
                   <td className="py-1 pr-2 max-w-[180px] truncate">{r.name}</td>
-                  <td className={`pr-2 whitespace-nowrap ${r.status === 'skip' ? 'text-[#e23b2f]' : r.status === 'same' ? 'text-[#8a847a]' : ''}`}>{STATUS[r.status] ?? r.status}</td>
+                  <td className={`pr-2 whitespace-nowrap ${r.status === 'skip' ? 'text-[var(--accent)]' : r.status === 'same' ? 'text-[var(--muted)]' : ''}`}>{STATUS[r.status] ?? r.status}</td>
                   <td className="break-all">
-                    {r.reason && <div className="text-[#e23b2f]">{r.reason}</div>}
+                    {r.reason && <div className="text-[var(--accent)]">{r.reason}</div>}
                     {r.changes.map(([field, from, to], i) => (
-                      <div key={i}>{field === 'path' ? '' : `${field}：`}<span className="text-[#8a847a] line-through">{from || '（空）'}</span> → {to || '（空）'}</div>
+                      <div key={i}>{field === 'path' ? '' : `${field}：`}<span className="text-[var(--muted)] line-through">{from || '（空）'}</span> → {to || '（空）'}</div>
                     ))}
                   </td>
                 </tr>

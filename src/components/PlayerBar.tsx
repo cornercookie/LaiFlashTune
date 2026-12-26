@@ -44,27 +44,27 @@ export function PlayerBar({
   };
 
   return (
-    <div className="h-16 border-t border-[#252733] bg-[#0a0a0f] flex items-center gap-3 px-4 select-none z-20">
-      <button onClick={onPrev} className="w-8 h-8 rounded-full text-[#9aa3ad] hover:text-white hover:bg-[#1b1c25] transition-colors flex items-center justify-center">⏮</button>
-      <button onClick={onToggle} className="w-10 h-10 rounded-full flex items-center justify-center text-2xl bg-[#3b82f6] text-white shadow-[0_0_20px_rgba(59,130,246,0.4)]">
+    <div className="h-16 border-t border-[var(--line)] bg-[var(--ground)] flex items-center gap-3 px-4 select-none z-20">
+      <button onClick={onPrev} className="w-8 h-8 rounded-full text-[var(--muted)] hover:text-white hover:bg-[var(--row)] transition-colors flex items-center justify-center">⏮</button>
+      <button onClick={onToggle} className="w-10 h-10 rounded-full flex items-center justify-center text-2xl bg-[var(--accent)] text-white shadow-[0_0_20px_rgba(59,130,246,0.4)]">
         {isPlaying ? '⏸' : '▶'}
       </button>
-      <button onClick={onNext} className="w-8 h-8 rounded-full text-[#9aa3ad] hover:text-white hover:bg-[#1b1c25] transition-colors flex items-center justify-center">⏭</button>
+      <button onClick={onNext} className="w-8 h-8 rounded-full text-[var(--muted)] hover:text-white hover:bg-[var(--row)] transition-colors flex items-center justify-center">⏭</button>
 
       <div className="flex-1 min-w-0 flex items-center gap-3">
         {song?.cover_path ? (
-          <img src={song.cover_path} className="w-10 h-10 rounded-lg object-cover border border-[#252733] shadow-lg" alt="cover" />
+          <img src={song.cover_path} className="w-10 h-10 rounded-lg object-cover border border-[var(--line)] shadow-lg" alt="cover" />
         ) : (
-          <div className="w-10 h-10 rounded-lg bg-[#1b1c25] flex items-center justify-center text-xs border border-[#252733]">🎵</div>
+          <div className="w-10 h-10 rounded-lg bg-[var(--row)] flex items-center justify-center text-xs border border-[var(--line)]">🎵</div>
         )}
         <div className="min-w-0 flex flex-col">
           <div className="text-sm font-medium text-white truncate" title={title}>{title}</div>
-          <div className="text-xs text-[#9aa3ad] truncate" title={artist}>{artist}</div>
+          <div className="text-xs text-[var(--muted)] truncate" title={artist}>{artist}</div>
         </div>
       </div>
 
       <div className="w-48 flex flex-col items-center gap-1">
-        <div className="flex gap-1 text-[10px] text-[#6b7280] tabular-nums font-mono">
+        <div className="flex gap-1 text-[10px] text-[var(--muted)] tabular-nums font-mono">
           <span>{currentTime}</span> <span>/</span> <span>{totalTime}</span>
         </div>
         <input
@@ -73,16 +73,16 @@ export function PlayerBar({
           max={Math.max(duration, 1)}
           value={position}
           onChange={(e) => onSeek(Number(e.target.value))}
-          className="w-full accent-[#3b82f6] cursor-pointer"
+          className="w-full accent-[var(--accent)] cursor-pointer"
           style={{ WebkitAppearance: 'none' }}
         />
-        <div className="w-full h-[2px] bg-[#3b82f6]/30 relative overflow-hidden">
-          <div className="h-full bg-[#3b82f6]" style={{ width: `${pct}%` }} />
+        <div className="w-full h-[2px] bg-[var(--accent)]/30 relative overflow-hidden">
+          <div className="h-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
         </div>
       </div>
 
       <div className="flex items-center gap-2">
-        <button onClick={handleMode} className="w-8 h-8 rounded-full text-[#9aa3ad] hover:text-[#3b82f6] hover:bg-[#1b1c25] transition-colors flex items-center justify-center">
+        <button onClick={handleMode} className="w-8 h-8 rounded-full text-[var(--muted)] hover:text-[var(--accent)] hover:bg-[var(--row)] transition-colors flex items-center justify-center">
           {mode === 'Sequence' ? '🔁' : mode === 'All' ? '🔁🔁' : mode === 'Random' ? '🔀' : '🔂'}
         </button>
         <input
@@ -90,7 +90,7 @@ export function PlayerBar({
           min="0" max="1" step="0.05"
           value={volume}
           onChange={(e) => onSetVolume(Number(e.target.value))}
-          className="w-24 accent-[#3b82f6] cursor-pointer"
+          className="w-24 accent-[var(--accent)] cursor-pointer"
           style={{ WebkitAppearance: 'none' }}
         />
       </div>

@@ -18,11 +18,11 @@ export function BookmarksView({ nonce, onPlay, onError }: {
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="px-5 py-3 border-b border-[#2a2723] text-xs text-[#8a847a]">書籤：點一下從那個位置開始播。快捷鍵或右鍵選單「在目前位置加書籤」可以新增。</div>
-      {rows.length === 0 && <div className="px-5 py-10 text-sm text-[#8a847a]">還沒有書籤。</div>}
+      <div className="px-5 py-3 border-b border-[var(--line)] text-xs text-[var(--muted)]">書籤：點一下從那個位置開始播。快捷鍵或右鍵選單「在目前位置加書籤」可以新增。</div>
+      {rows.length === 0 && <div className="px-5 py-10 text-sm text-[var(--muted)]">還沒有書籤。</div>}
       {rows.map((b) => (
-        <div key={b.id} className="flex items-center gap-3 px-5 min-h-10 border-b border-[#221f1c] text-sm">
-          <span className="num text-[12px] text-[#e23b2f] w-16 shrink-0">{fmtDuration(b.position_ms)}</span>
+        <div key={b.id} className="flex items-center gap-3 px-5 min-h-10 border-b border-[var(--line-soft)] text-sm">
+          <span className="num text-[12px] text-[var(--accent)] w-16 shrink-0">{fmtDuration(b.position_ms)}</span>
           {editing === b.id ? (
             <form className="flex-1 flex gap-2" onSubmit={async (e) => {
               e.preventDefault();
@@ -34,14 +34,14 @@ export function BookmarksView({ nonce, onPlay, onError }: {
             </form>
           ) : (
             <button type="button" className="flex-1 min-w-0 text-left py-1" disabled={!!b.missing} onClick={() => onPlay(b)} title={b.path}>
-              <span className={`block truncate ${b.missing ? 'line-through text-[#8a847a]' : ''}`}>{b.label}{b.missing ? '　缺檔' : ''}</span>
-              <span className="block truncate text-[11px] text-[#8a847a]">{[b.title || '未命名', b.artist || '未知歌手'].join(' · ')}</span>
+              <span className={`block truncate ${b.missing ? 'line-through text-[var(--muted)]' : ''}`}>{b.label}{b.missing ? '　缺檔' : ''}</span>
+              <span className="block truncate text-[11px] text-[var(--muted)]">{[b.title || '未命名', b.artist || '未知歌手'].join(' · ')}</span>
             </button>
           )}
           {editing !== b.id && (
             <>
-              <button type="button" className="text-xs text-[#8a847a] hover:text-[#e23b2f] shrink-0" onClick={() => { setEditing(b.id); setDraft(b.label); }}>改名</button>
-              <button type="button" className="text-xs text-[#8a847a] hover:text-[#e23b2f] shrink-0" onClick={async () => {
+              <button type="button" className="text-xs text-[var(--muted)] hover:text-[var(--accent)] shrink-0" onClick={() => { setEditing(b.id); setDraft(b.label); }}>改名</button>
+              <button type="button" className="text-xs text-[var(--muted)] hover:text-[var(--accent)] shrink-0" onClick={async () => {
                 try { await deleteBookmark(b.id); await reload(); } catch (err) { onError(err instanceof Error ? err.message : String(err)); }
               }}>刪除</button>
             </>

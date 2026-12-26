@@ -1,0 +1,86 @@
+/*
+ * 外觀「封底曲目」：<html data-scheme="dark|light">。
+ * 元件只用變數，不寫死顏色；深淺兩套在這裡定義。
+ */
+
+/* ---------- 深色（預設） ---------- */
+:root {
+  --ground: #12110f; --panel: #171614; --well: #0d0c0b;
+  --row: #1f1d1a; --row-on: #2b211c; --row-sel: #1b1916; --row-hover: #191816;
+  --ink: #f4f0e8; --ink-2: #c8c2b8; --muted: #8f897f; --faint: #625d55;
+  --line: #2a2723; --line-soft: #211f1c; --line-strong: #3a3632;
+  --accent: #e23b2f; --accent-soft: #ef8a81; --accent-dim: #7a5a52; --on-accent: #12110f;
+  --ok: #8fc59c; --ok-bg: #1b2b1f; --bad: #f08a80; --bad-bg: #3a1c19;
+  --radius: 2px; --radius-btn: 17px;
+  --font: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", "Noto Sans CJK TC", "Segoe UI", sans-serif;
+  --font-num: var(--font);
+  --hdr-bg: var(--ground);
+  --nav-bg: var(--ground);
+  --aside-bg: var(--ground);
+  --foot-bg: var(--ground);
+  color-scheme: dark;
+}
+[data-scheme="light"] {
+  --ground: #f2eee5; --panel: #e9e4d9; --well: #e2dccf;
+  --row: #e4ddcf; --row-on: #f0d6cf; --row-sel: #e9e2d5; --row-hover: #ece6da;
+  --ink: #1a1815; --ink-2: #3f3a33; --muted: #6f695f; --faint: #a39c90;
+  --line: #d4ccbd; --line-soft: #e0d9cc; --line-strong: #bdb4a3;
+  --accent: #c42a1f; --accent-soft: #c4574d; --accent-dim: #b08a82; --on-accent: #f2eee5;
+  --ok: #2f6b3d; --ok-bg: #d8e8d9; --bad: #a3261c; --bad-bg: #f3d6d2;
+  color-scheme: light;
+}
+
+/* ---------- 共通 ---------- */
+html, body, #root { font-family: var(--font); }
+.num { font-family: var(--font-num); }
+.app-shell { background: var(--ground); }
+.hdr { background: var(--hdr-bg); }
+.app-nav { background: var(--nav-bg); }
+.app-aside { background: var(--aside-bg); }
+.app-foot { background: var(--foot-bg); }
+
+.hdr { display: flex; align-items: center; gap: 16px; padding: 14px 20px; min-width: 0; }
+.hdr-cover { width: 64px; height: 64px; flex: none; object-fit: cover; border-radius: var(--radius); background: var(--row); border: 1px solid var(--line); display: grid; place-items: center; color: var(--accent); font-size: 11px; letter-spacing: 0.12em; overflow: hidden; }
+.hdr-meta { min-width: 0; flex: 1; }
+.hdr-kicker { font-size: 12px; letter-spacing: 0.14em; color: var(--accent); }
+.hdr-kicker .fmt { color: var(--muted); letter-spacing: 0.06em; }
+.hdr-title { font-size: 26px; line-height: 1.15; font-weight: 700; color: var(--ink); }
+.hdr-sub { font-size: 13px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.hdr-sub > .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.hdr-side { flex: none; display: flex; align-items: center; gap: 14px; }
+.hdr-total { text-align: right; line-height: 1.1; }
+.hdr-total b { display: block; font-size: 18px; color: var(--accent); font-family: var(--font-num); font-variant-numeric: tabular-nums; }
+.hdr-total span { font-size: 12px; color: var(--muted); }
+.row-hover:hover { background: var(--row-hover); }
+
+/* 選單鍵只在窄視窗出現 */
+.nav-toggle { display: none !important; }
+
+/* 窄視窗：右欄收起，左欄變窄，再窄就藏起來（用標題列的選單鍵打開） */
+@media (max-width: 1180px) { .app-aside { display: none; } }
+@media (max-width: 960px) { .app-nav { width: 168px !important; } .foot-wide { display: none !important; } }
+@media (max-width: 780px) {
+  .app-nav { display: none; }
+  .app-nav.is-open { display: block; position: absolute; z-index: 40; top: 0; bottom: 0; left: 0; width: 220px !important; box-shadow: 8px 0 24px rgb(0 0 0 / 0.35); background: var(--panel); }
+  .nav-toggle { display: inline-flex !important; }
+  .hdr-title { font-size: 20px; }
+  .hdr-cover { width: 48px; height: 48px; }
+  .foot-mid { display: none !important; }
+}
+
+/* ---------- 封底曲目的細節 ---------- */
+.hdr { padding: 18px 24px 16px; border-bottom: 1px solid var(--line); }
+.hdr-cover { width: 76px; height: 76px; border-radius: 0; box-shadow: 0 0 0 4px var(--ground), 0 0 0 5px var(--line-strong); }
+.hdr-title { font-size: 30px; letter-spacing: 0.01em; }
+.hdr-total b { font-size: 22px; }
+.app-nav .nav-head { color: var(--accent); }
+@media (max-width: 780px) { .hdr-title { font-size: 21px; } .hdr-cover { width: 52px; height: 52px; } }
+
+/* 右欄：封面像封底的照片框；歌詞微調是小字鍵，不搶歌詞 */
+.aside-cover { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; margin-bottom: 14px; box-shadow: 0 0 0 4px var(--ground), 0 0 0 5px var(--line-strong); }
+.chip { height: 24px; padding: 0 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.chip:hover { color: var(--ink); border-color: var(--line-strong); }
+/* 導覽：選到的那一項左邊一條白油墨線（紅色留給資料） */
+.app-nav > button[class*="bg-[var(--row)]"] { box-shadow: inset 2px 0 0 var(--ink); }
+/* 統計卡、工具頁的框跟著主題 */
+.app-main [class*="border-[var(--line)]"][class*="p-3"], .app-main [class*="border-[var(--line)]"][class*="px-3"] { border-radius: var(--radius); }

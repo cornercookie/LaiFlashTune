@@ -28,7 +28,7 @@ function FxSlider({ label, value, min, max, step, fmt, onChange, disabled, title
   const pct = ((value - min) / (max - min)) * 100;
   return (
     <label className={`flex items-center gap-2 text-[12px] ${disabled ? 'opacity-40' : ''}`} title={title}>
-      <span className="w-14 shrink-0 text-[#8a847a]">{label}</span>
+      <span className="w-14 shrink-0 text-[var(--muted)]">{label}</span>
       <input
         type="range" min={min} max={max} step={step} value={value} disabled={disabled}
         onChange={(e) => onChange(Number(e.target.value))}
@@ -43,11 +43,11 @@ function FxCard({ title, on, onToggle, note, children }: {
   title: string; on?: boolean; onToggle?: (v: boolean) => void; note?: string; children?: React.ReactNode;
 }) {
   return (
-    <div className={`border rounded-sm px-3 py-2 ${on ? 'border-[#e23b2f]/60' : 'border-[#2a2723]'}`}>
+    <div className={`border rounded-sm px-3 py-2 ${on ? 'border-[var(--accent)]/60' : 'border-[var(--line)]'}`}>
       <div className="flex items-center gap-2 mb-1">
-        {onToggle && <input type="checkbox" checked={!!on} onChange={(e) => onToggle(e.target.checked)} className="accent-[#e23b2f]" aria-label={title} />}
-        <span className={`text-[13px] font-bold ${on ? 'text-[#f4f0e8]' : 'text-[#c9c3b8]'}`}>{title}</span>
-        {note && <span className="ml-auto text-[10px] text-[#8a847a] text-right">{note}</span>}
+        {onToggle && <input type="checkbox" checked={!!on} onChange={(e) => onToggle(e.target.checked)} className="accent-[var(--accent)]" aria-label={title} />}
+        <span className={`text-[13px] font-bold ${on ? 'text-[var(--ink)]' : 'text-[var(--ink-2)]'}`}>{title}</span>
+        {note && <span className="ml-auto text-[10px] text-[var(--muted)] text-right">{note}</span>}
       </div>
       <div className="space-y-1">{children}</div>
     </div>
@@ -202,16 +202,16 @@ export function EqPanel({
   const bindValue = bindKind === 'file' ? song?.path : bindKind === 'album' ? song?.album : bindKind === 'genre' ? song?.genre : '';
   const bindLabel = (b?: PresetBind) => !b ? '' : b.kind === 'file' ? '・綁檔案' : b.kind === 'album' ? `・綁專輯 ${b.value}` : `・綁曲風 ${b.value}`;
 
-  const vslider = 'eq-v accent-[#e23b2f]';
+  const vslider = 'eq-v accent-[var(--accent)]';
   const style = pos
     ? { left: pos.x, top: pos.y }
     : { left: '50%', top: 48, transform: 'translateX(-50%)' };
   const tabBtn = (id: PanelTab, label: string, badge?: string) => (
     <button
       type="button" role="tab" aria-selected={tab === id}
-      className={`h-10 px-3 text-[13px] border-b-2 ${tab === id ? 'border-[#e23b2f] text-[#f4f0e8] font-bold' : 'border-transparent text-[#8a847a]'}`}
+      className={`h-10 px-3 text-[13px] border-b-2 ${tab === id ? 'border-[var(--accent)] text-[var(--ink)] font-bold' : 'border-transparent text-[var(--muted)]'}`}
       onClick={() => setTab(id)}
-    >{label}{badge ? <span className="ml-1 text-[10px] text-[#e23b2f]">{badge}</span> : null}</button>
+    >{label}{badge ? <span className="ml-1 text-[10px] text-[var(--accent)]">{badge}</span> : null}</button>
   );
 
   return (
@@ -219,11 +219,11 @@ export function EqPanel({
       ref={boxRef}
       role="dialog"
       aria-label="音效與等化器"
-      className="fixed z-50 bg-[#12110f] border border-[#2a2723] shadow-[0_12px_40px_rgba(0,0,0,0.6)] rounded-sm select-none"
+      className="fixed z-50 bg-[var(--ground)] border border-[var(--line)] shadow-[0_12px_40px_rgba(0,0,0,0.6)] rounded-sm select-none"
       style={{ ...style, width: 'min(860px, calc(100vw - 24px))', maxHeight: 'calc(100vh - 64px)', overflowY: 'auto' }}
     >
       <div
-        className="flex items-center gap-1 px-2 border-b border-[#2a2723] cursor-move sticky top-0 bg-[#12110f] z-10"
+        className="flex items-center gap-1 px-2 border-b border-[var(--line)] cursor-move sticky top-0 bg-[var(--ground)] z-10"
         onPointerDown={(e) => {
           if ((e.target as HTMLElement).closest('button,input,select,label')) return;
           const r = boxRef.current?.getBoundingClientRect();
@@ -245,7 +245,7 @@ export function EqPanel({
                 {tabBtn('suggest', '建議')}
                 {tabBtn('replaygain', 'ReplayGain', hasRg ? '有' : '無')}
               </div>
-        <span className="ml-2 text-[11px] text-[#8a847a] truncate min-w-0">
+        <span className="ml-2 text-[11px] text-[var(--muted)] truncate min-w-0">
           {activeFx.length ? `作用中：${activeFx.join('、')}` : '音效全關'}
         </span>
         <button type="button" className="round ml-auto shrink-0" aria-label="關閉音效面板" title="關閉（Esc）" onClick={onClose}>✕</button>
@@ -255,30 +255,30 @@ export function EqPanel({
         <>
           <div className="flex flex-wrap items-center gap-3 px-4 pt-3 text-[12px]">
             <label className="flex items-center gap-2 cursor-pointer">
-              <input type="checkbox" checked={enabled} onChange={(e) => onEnabled(e.target.checked)} className="accent-[#e23b2f]" />
+              <input type="checkbox" checked={enabled} onChange={(e) => onEnabled(e.target.checked)} className="accent-[var(--accent)]" />
               等化器{enabled ? '已啟用' : '已關閉'}
             </label>
-            <span className="text-[11px] text-[#8a847a]">20 段 · ±15 dB · 本地檔與電台皆套用 · 雙擊推桿歸零</span>
-            <span className="text-[11px] text-[#8a847a]" title="停用段判定與曲線所用的等化器實際取樣率">
+            <span className="text-[11px] text-[var(--muted)]">20 段 · ±15 dB · 本地檔與電台皆套用 · 雙擊推桿歸零</span>
+            <span className="text-[11px] text-[var(--muted)]" title="停用段判定與曲線所用的等化器實際取樣率">
               {rateKnown ? `等化器取樣率 ${formatKhz(effectiveRate)}` : `尚未播放，以 ${formatKhz(effectiveRate)} 顯示`}
             </span>
             <button type="button" className="round w-auto px-3 text-xs ml-auto" onClick={() => { onBands(Array(bands.length).fill(0)); onPreamp(0); }}>歸零</button>
           </div>
           <div className={`px-4 pt-2 ${enabled ? '' : 'opacity-50'}`}>
-            <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-[88px] block bg-[#0d0c0b] border border-[#2a2723]" aria-label="頻率響應曲線">
+            <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-[88px] block bg-[var(--well)] border border-[var(--line)]" aria-label="頻率響應曲線">
               {[-15, 0, 15].map((db) => (
-                <line key={db} x1={0} x2={W} y1={yOf(db)} y2={yOf(db)} stroke={db === 0 ? '#3a3631' : '#221f1c'} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+                <line key={db} x1={0} x2={W} y1={yOf(db)} y2={yOf(db)} stroke={db === 0 ? 'var(--line-strong)' : 'var(--line-soft)'} strokeWidth={1} vectorEffect="non-scaling-stroke" />
               ))}
               {EQ_HZ.map((f, i) => (
                 <line
                   key={f} x1={xOf(f)} x2={xOf(f)} y1={0} y2={H}
-                  stroke={usable[i] ? '#1c1a17' : '#3a3631'} strokeWidth={1}
+                  stroke={usable[i] ? 'var(--line-soft)' : 'var(--line-strong)'} strokeWidth={1}
                   strokeDasharray={usable[i] ? undefined : '3 3'} vectorEffect="non-scaling-stroke"
                 />
               ))}
-              {path && <path d={path} fill="none" stroke="#e23b2f" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
+              {path && <path d={path} fill="none" stroke="var(--accent)" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>
-            <div className="flex justify-between text-[10px] text-[#8a847a] mt-1">
+            <div className="flex justify-between text-[10px] text-[var(--muted)] mt-1">
               <span>20 Hz</span>
               <span>{curve.length ? `最高 ${fmt(Math.round(peak * 10) / 10)} dB${peak > 0.5 ? '，過高會削波，可降前級' : ''}` : '曲線不可用'}</span>
               <span>24 kHz</span>
@@ -286,8 +286,8 @@ export function EqPanel({
           </div>
 
           <div className={`px-4 pt-2 pb-3 flex gap-2 ${enabled ? '' : 'opacity-50'}`}>
-            <div className="flex flex-col items-center gap-1 w-12 shrink-0 border-r border-[#2a2723] pr-2">
-              <span className="num text-[10px] text-[#e23b2f] h-4">{fmt(preamp)}</span>
+            <div className="flex flex-col items-center gap-1 w-12 shrink-0 border-r border-[var(--line)] pr-2">
+              <span className="num text-[10px] text-[var(--accent)] h-4">{fmt(preamp)}</span>
               <input
                 aria-label="前級增益" title="前級增益（雙擊歸零）"
                 type="range" min={-EQ_LIMIT} max={EQ_LIMIT} step={0.5} value={preamp}
@@ -295,9 +295,9 @@ export function EqPanel({
                 onDoubleClick={() => onPreamp(0)}
                 className={vslider}
               />
-              <span className="text-[10px] text-[#8a847a]">前級</span>
+              <span className="text-[10px] text-[var(--muted)]">前級</span>
             </div>
-            <div className="flex flex-col justify-between text-[9px] text-[#5d5850] h-[150px] mt-5 shrink-0 text-right">
+            <div className="flex flex-col justify-between text-[9px] text-[var(--faint)] h-[150px] mt-5 shrink-0 text-right">
               <span>+15</span><span>0</span><span>−15</span>
             </div>
             <div className="grid flex-1 min-w-0" style={{ gridTemplateColumns: `repeat(${EQ_LABELS.length}, minmax(0, 1fr))` }}>
@@ -307,7 +307,7 @@ export function EqPanel({
                 const offTitle = `${formatKhz(EQ_HZ[i])}：此取樣率不適用（目前 ${formatKhz(effectiveRate)}，上限 ${formatKhz(usableTopHz)}）`;
                 return (
                   <div key={label} className="flex flex-col items-center gap-1 min-w-0" title={off ? offTitle : undefined}>
-                    <span className={`num text-[10px] h-4 ${off ? 'text-[#5d5850]' : 'text-[#e23b2f]'}`}>{fmt(bands[i] ?? 0)}</span>
+                    <span className={`num text-[10px] h-4 ${off ? 'text-[var(--faint)]' : 'text-[var(--accent)]'}`}>{fmt(bands[i] ?? 0)}</span>
                     <input
                       aria-label={`${label} Hz`} title={off ? offTitle : `${label} Hz（雙擊歸零）`}
                       type="range" min={-EQ_LIMIT} max={EQ_LIMIT} step={0.5}
@@ -317,42 +317,42 @@ export function EqPanel({
                       onDoubleClick={() => set(i, 0)}
                       className={`${vslider} ${off ? 'opacity-30 cursor-not-allowed' : ''}`}
                     />
-                    <span className={`text-[10px] whitespace-nowrap ${off ? 'text-[#5d5850]' : 'text-[#8a847a]'}`}>{label}</span>
-                    {off && <span className="text-[8px] leading-tight text-[#8a847a] text-center break-all">此取樣率不適用</span>}
+                    <span className={`text-[10px] whitespace-nowrap ${off ? 'text-[var(--faint)]' : 'text-[var(--muted)]'}`}>{label}</span>
+                    {off && <span className="text-[8px] leading-tight text-[var(--muted)] text-center break-all">此取樣率不適用</span>}
                   </div>
                 );
               })}
             </div>
           </div>
 
-          <div className="px-4 py-2 border-t border-[#2a2723] flex flex-wrap items-center gap-2 text-[12px]">
-            <span className="text-[11px] tracking-widest text-[#8a847a]">這首建議</span>
+          <div className="px-4 py-2 border-t border-[var(--line)] flex flex-wrap items-center gap-2 text-[12px]">
+            <span className="text-[11px] tracking-widest text-[var(--muted)]">這首建議</span>
             {song?.genre
               ? suggestion
                 ? <>
-                    <span>曲風「{song.genre}」→ <b className="text-[#f4f0e8]">{suggestion}</b></span>
+                    <span>曲風「{song.genre}」→ <b className="text-[var(--ink)]">{suggestion}</b></span>
                     <button type="button" className="round w-auto px-3 text-xs" disabled={!suggestionExists || selectedPreset === suggestion} onClick={() => onApplyPreset(suggestion)}>
                       {selectedPreset === suggestion ? '已套用' : suggestionExists ? '套用' : '這個預設已刪除'}
                     </button>
                   </>
-                : <span className="text-[#8a847a]">曲風「{song.genre}」沒有對應的建議，可存一個預設並綁定這個曲風。</span>
-              : <span className="text-[#8a847a]">{song ? '這首沒有曲風標籤，可在「標籤」補上，或綁定檔案／專輯。' : '尚未播放。'}</span>}
+                : <span className="text-[var(--muted)]">曲風「{song.genre}」沒有對應的建議，可存一個預設並綁定這個曲風。</span>
+              : <span className="text-[var(--muted)]">{song ? '這首沒有曲風標籤，可在「標籤」補上，或綁定檔案／專輯。' : '尚未播放。'}</span>}
           </div>
-          <div className="px-4 py-2 border-t border-[#2a2723] flex flex-wrap items-center gap-2 text-[12px]">
+          <div className="px-4 py-2 border-t border-[var(--line)] flex flex-wrap items-center gap-2 text-[12px]">
             <label className="flex items-center gap-2 cursor-pointer" title="與 參考播放器「依曲目自動調整等化器預設」相同：檔案 → 專輯 → 曲風綁定 → 依曲風建議 → 回退">
-              <input type="checkbox" checked={auto.enabled} onChange={(e) => onAuto({ ...auto, enabled: e.target.checked })} className="accent-[#e23b2f]" />
+              <input type="checkbox" checked={auto.enabled} onChange={(e) => onAuto({ ...auto, enabled: e.target.checked })} className="accent-[var(--accent)]" />
               換歌時自動套用
             </label>
-            <span className="text-[#8a847a]">沒有符合時</span>
+            <span className="text-[var(--muted)]">沒有符合時</span>
             <select className="field min-w-[120px]" style={{ flex: '0 1 160px' }} value={auto.fallback} disabled={!auto.enabled} onChange={(e) => onAuto({ ...auto, fallback: e.target.value })}>
               <option value="">維持目前曲線</option>
               {presets.map((p) => (<option key={p.name} value={p.name}>{p.name}</option>))}
             </select>
-            {auto.enabled && autoNote && <span className="text-[11px] text-[#e23b2f] truncate min-w-0">{autoNote}</span>}
+            {auto.enabled && autoNote && <span className="text-[11px] text-[var(--accent)] truncate min-w-0">{autoNote}</span>}
           </div>
 
-          <div className="px-4 py-3 border-t border-[#2a2723] flex flex-wrap items-center gap-2">
-            <span className="text-[11px] tracking-widest text-[#8a847a]">預設</span>
+          <div className="px-4 py-3 border-t border-[var(--line)] flex flex-wrap items-center gap-2">
+            <span className="text-[11px] tracking-widest text-[var(--muted)]">預設</span>
             <select
               className="field min-w-[140px]" style={{ flex: '0 1 220px' }}
               value={selectedPreset ?? ''}
@@ -361,7 +361,7 @@ export function EqPanel({
               <option value="">{selectedPreset ? '' : '-- 自訂 --'}</option>
               {presets.map((p) => (<option key={p.name} value={p.name}>{p.name}{bindLabel(p.bind)}</option>))}
             </select>
-            <button type="button" className="round w-auto px-3 text-xs text-[#e23b2f]" onClick={() => { if (selectedPreset && window.confirm(`刪除預設「${selectedPreset}」？`)) onDeletePreset(selectedPreset); }} disabled={!selectedPreset}>刪除</button>
+            <button type="button" className="round w-auto px-3 text-xs text-[var(--accent)]" onClick={() => { if (selectedPreset && window.confirm(`刪除預設「${selectedPreset}」？`)) onDeletePreset(selectedPreset); }} disabled={!selectedPreset}>刪除</button>
             <input className="field min-w-[120px]" style={{ flex: '1 1 140px' }} placeholder="預設名稱（同名覆寫）" value={presetDraft} onChange={(e) => onPresetNameChange(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && presetDraft.trim()) onSavePreset(bindKind && bindValue ? { kind: bindKind, value: bindValue } : undefined); }} />
             <select className="field" style={{ flex: '0 1 150px' }} value={bindKind} onChange={(e) => setBindKind(e.target.value as '' | PresetBind['kind'])} aria-label="自動套用綁定">
               <option value="">不綁定</option>
@@ -371,14 +371,14 @@ export function EqPanel({
             </select>
             <button type="button" className="round w-auto px-3 text-xs" onClick={() => onSavePreset(bindKind && bindValue ? { kind: bindKind, value: bindValue } : undefined)} disabled={!presetDraft.trim()}>儲存（含前級）</button>
           </div>
-          <p className="px-4 pb-3 text-xs text-[#8a847a]">內建預設與建議是本播放器自調的曲線，不是 參考播放器 內建預設。</p>
+          <p className="px-4 pb-3 text-xs text-[var(--muted)]">內建預設與建議是本播放器自調的曲線，不是 參考播放器 內建預設。</p>
         </>
       )}
 
       {tab === 'fx' && (
         <div className="px-4 py-3">
           <div className="flex items-center gap-2 mb-3 text-[12px]">
-            <span className="text-[#8a847a]">每種效果都即時作用；設定跟著工作階段保存。</span>
+            <span className="text-[var(--muted)]">每種效果都即時作用；設定跟著工作階段保存。</span>
             <button type="button" className="round w-auto px-3 text-xs ml-auto" onClick={() => onFx({ ...FX_DEFAULT })}>全部關閉並還原</button>
           </div>
           <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))' }}>
@@ -423,12 +423,12 @@ export function EqPanel({
               <FxSlider label="混合" value={fx.reverbMix} min={0} max={1} step={0.01} fmt={pctFmt} onChange={(v) => upd({ reverbMix: v })} disabled={!fx.reverbOn} />
             </FxCard>
             <FxCard title="人聲消除" on={fx.voiceRemover} onToggle={(v) => upd({ voiceRemover: v })} note="只對立體聲有效">
-              <p className="text-[11px] text-[#8a847a]">消掉錄在正中央的聲音（多半是主唱），保留 160Hz 以下的低音。</p>
+              <p className="text-[11px] text-[var(--muted)]">消掉錄在正中央的聲音（多半是主唱），保留 160Hz 以下的低音。</p>
             </FxCard>
           </div>
-          <div className="mt-3 pt-3 border-t border-[#2a2723] flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+          <div className="mt-3 pt-3 border-t border-[var(--line)] flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={normalize} onChange={(e) => onNormalize(e.target.checked)} className="accent-[#e23b2f]" />
+              <input type="checkbox" checked={normalize} onChange={(e) => onNormalize(e.target.checked)} className="accent-[var(--accent)]" />
               峰值正規化{normalize ? `（目前增益 ${gain.toFixed(2)}）` : ''}
             </label>
             <label className="flex items-center gap-2 flex-1 min-w-[240px]">
@@ -439,26 +439,26 @@ export function EqPanel({
                 className="line min-w-0 w-0 flex-1" style={{ ['--pct' as string]: `${(crossfade / 8000) * 100}%` }}
               />
             </label>
-            <p className="w-full text-xs text-[#8a847a]">交叉淡化需要下一首已預載，記憶體軌與串流軌都適用；停頓開啟時、同檔相鄰分軌與電台不作用。</p>
+            <p className="w-full text-xs text-[var(--muted)]">交叉淡化需要下一首已預載，記憶體軌與串流軌都適用；停頓開啟時、同檔相鄰分軌與電台不作用。</p>
           </div>
         </div>
       )}
 
       {tab === 'suggest' && (
         <div className="px-4 py-3">
-          <p className="text-[12px] text-[#8a847a] mb-3">依聆聽情境一鍵套用等化器、前級與音效。套用後仍可在「等化器」「音效」微調。這些是本播放器的建議值，不是 參考播放器 內建。</p>
+          <p className="text-[12px] text-[var(--muted)] mb-3">依聆聽情境一鍵套用等化器、前級與音效。套用後仍可在「等化器」「音效」微調。這些是本播放器的建議值，不是 參考播放器 內建。</p>
           <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))' }}>
             {SCENES.map((scene) => {
               const extra = fxActive(sceneFx(scene));
               return (
                 <button
                   key={scene.id} type="button"
-                  className="text-left border border-[#2a2723] hover:border-[#e23b2f] rounded-sm px-3 py-2"
+                  className="text-left border border-[var(--line)] hover:border-[var(--accent)] rounded-sm px-3 py-2"
                   onClick={() => onScene(scene)}
                 >
-                  <div className="text-[13px] font-bold text-[#f4f0e8]">{scene.name}</div>
-                  <div className="text-[11px] text-[#8a847a] mt-1 leading-4">{scene.why}</div>
-                  <div className="text-[10px] text-[#e23b2f] mt-1">
+                  <div className="text-[13px] font-bold text-[var(--ink)]">{scene.name}</div>
+                  <div className="text-[11px] text-[var(--muted)] mt-1 leading-4">{scene.why}</div>
+                  <div className="text-[10px] text-[var(--accent)] mt-1">
                     {scene.id === 'reset' ? '全部歸零' : [`前級 ${fmt(scene.preamp)} dB`, ...extra].join(' · ')}
                   </div>
                 </button>
@@ -470,27 +470,27 @@ export function EqPanel({
 
             {tab === 'replaygain' && (
               <div className="px-4 py-3">
-                <div className="mb-3 p-3 bg-[#12110f] border border-[#2a2723] rounded-sm">
+                <div className="mb-3 p-3 bg-[var(--ground)] border border-[var(--line)] rounded-sm">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-[13px] font-bold text-[#f4f0e8]">ReplayGain 狀態</span>
-                    <span className={`text-[11px] px-2 py-0.5 rounded ${(rgSource === 'RG_Track' || rgSource === 'RG_Album' || rgSource === 'RG_Track_Fallback') ? 'bg-[#1a3a1a] text-[#4ade80]' : 'bg-[#3a1a1a] text-[#f87171]'}`}>
+                    <span className="text-[13px] font-bold text-[var(--ink)]">ReplayGain 狀態</span>
+                    <span className={`text-[11px] px-2 py-0.5 rounded ${(rgSource === 'RG_Track' || rgSource === 'RG_Album' || rgSource === 'RG_Track_Fallback') ? 'bg-[var(--ok-bg)] text-[var(--ok)]' : 'bg-[var(--bad-bg)] text-[var(--bad)]'}`}>
                       {(rgSource === 'RG_Track' || rgSource === 'RG_Album' || rgSource === 'RG_Track_Fallback') ? `正在套用 ${rgSource}` : rgSource === 'RG_None' ? '套用無標籤前級' : '未套用 RG'}
                     </span>
                   </div>
-                  <div className="grid gap-1 text-[12px] text-[#c8c2b8]" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
-                    <div>套用增益：<span className="text-[#e23b2f] font-mono">{appliedRgDb !== null ? `${appliedRgDb > 0 ? '+' : ''}${appliedRgDb.toFixed(2)} dB` : '—'}</span></div>
-                    <div>來源：<span className="text-[#e23b2f] font-mono">{rgSource || '—'}</span></div>
-                    <div>模式：<span className="text-[#e23b2f] font-mono">{rgMode}</span></div>
-                    <div>音量正規化：<span className="text-[#e23b2f] font-mono">{volumeNormMode}</span></div>
-                    <div>專輯播放上下文：<span className="text-[#e23b2f] font-mono">{isAlbumContext ? '開' : '關'}</span></div>
-                    <div>RG 前級：<span className="text-[#e23b2f] font-mono">{appliedPreampDb !== null && appliedPreampDb !== undefined ? `${appliedPreampDb > 0 ? '+' : ''}${appliedPreampDb.toFixed(2)} dB` : '—'}</span></div>
-                    {rgSource === 'RG_None' && <div className="col-span-2 text-[#e23b2f] text-[11px]">無標籤：僅套用無標籤前級</div>}
+                  <div className="grid gap-1 text-[12px] text-[var(--ink-2)]" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+                    <div>套用增益：<span className="text-[var(--accent)] font-mono">{appliedRgDb !== null ? `${appliedRgDb > 0 ? '+' : ''}${appliedRgDb.toFixed(2)} dB` : '—'}</span></div>
+                    <div>來源：<span className="text-[var(--accent)] font-mono">{rgSource || '—'}</span></div>
+                    <div>模式：<span className="text-[var(--accent)] font-mono">{rgMode}</span></div>
+                    <div>音量正規化：<span className="text-[var(--accent)] font-mono">{volumeNormMode}</span></div>
+                    <div>專輯播放上下文：<span className="text-[var(--accent)] font-mono">{isAlbumContext ? '開' : '關'}</span></div>
+                    <div>RG 前級：<span className="text-[var(--accent)] font-mono">{appliedPreampDb !== null && appliedPreampDb !== undefined ? `${appliedPreampDb > 0 ? '+' : ''}${appliedPreampDb.toFixed(2)} dB` : '—'}</span></div>
+                    {rgSource === 'RG_None' && <div className="col-span-2 text-[var(--accent)] text-[11px]">無標籤：僅套用無標籤前級</div>}
                   </div>
                 </div>
 
                 <div className="space-y-3">
-                  <div className="border border-[#2a2723] rounded-sm p-3">
-                    <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">ReplayGain 模式</div>
+                  <div className="border border-[var(--line)] rounded-sm p-3">
+                    <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">ReplayGain 模式</div>
                     <div className="flex flex-wrap gap-2">
                       {(['off', 'track', 'album', 'auto'] as ReplayGainMode[]).map((m) => (
                         <button
@@ -498,8 +498,8 @@ export function EqPanel({
                           type="button"
                           className={`px-3 py-1.5 rounded-sm text-[12px] transition-colors ${
                             rgMode === m
-                              ? 'bg-[#e23b2f] text-[#f4f0e8] border-[#e23b2f]'
-                              : 'bg-[#12110f] text-[#c8c2b8] border-[#2a2723]'
+                              ? 'bg-[var(--accent)] text-[var(--ink)] border-[var(--accent)]'
+                              : 'bg-[var(--ground)] text-[var(--ink-2)] border-[var(--line)]'
                           }`}
                           onClick={() => onRgModeChange(m)}
                         >
@@ -509,8 +509,8 @@ export function EqPanel({
                     </div>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
-                    <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">音量正規化模式</div>
+                  <div className="border border-[var(--line)] rounded-sm p-3">
+                    <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">音量正規化模式</div>
                     <div className="flex flex-wrap gap-2">
                       {(['replaygain', 'peak', 'off'] as VolumeNormalization[]).map((m) => (
                         <button
@@ -518,8 +518,8 @@ export function EqPanel({
                           type="button"
                           className={`px-3 py-1.5 rounded-sm text-[12px] transition-colors ${
                             volumeNormMode === m
-                              ? 'bg-[#e23b2f] text-[#f4f0e8] border-[#e23b2f]'
-                              : 'bg-[#12110f] text-[#c8c2b8] border-[#2a2723]'
+                              ? 'bg-[var(--accent)] text-[var(--ink)] border-[var(--accent)]'
+                              : 'bg-[var(--ground)] text-[var(--ink-2)] border-[var(--line)]'
                           }`}
                           onClick={() => onVolumeNormModeChange(m)}
                         >
@@ -529,20 +529,20 @@ export function EqPanel({
                     </div>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
+                  <div className="border border-[var(--line)] rounded-sm p-3">
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={isAlbumContext}
                         onChange={(e) => onAlbumContextChange(e.target.checked)}
-                        className="accent-[#e23b2f]"
+                        className="accent-[var(--accent)]"
                       />
-                      <span className="text-[13px] text-[#f4f0e8]">專輯播放上下文（整張專輯連續播放時使用專輯增益）</span>
+                      <span className="text-[13px] text-[var(--ink)]">專輯播放上下文（整張專輯連續播放時使用專輯增益）</span>
                     </label>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
-                    <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">音量曲線</div>
+                  <div className="border border-[var(--line)] rounded-sm p-3">
+                    <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">音量曲線</div>
                     <div className="flex flex-wrap gap-2">
                       {(['log', 'linear'] as VolumeCurve[]).map((c) => (
                         <button
@@ -550,8 +550,8 @@ export function EqPanel({
                           type="button"
                           className={`px-3 py-1.5 rounded-sm text-[12px] transition-colors ${
                             volumeCurve === c
-                              ? 'bg-[#e23b2f] text-[#f4f0e8] border-[#e23b2f]'
-                              : 'bg-[#12110f] text-[#c8c2b8] border-[#2a2723]'
+                              ? 'bg-[var(--accent)] text-[var(--ink)] border-[var(--accent)]'
+                              : 'bg-[var(--ground)] text-[var(--ink-2)] border-[var(--line)]'
                           }`}
                           onClick={() => onVolumeCurveChange(c)}
                         >
@@ -559,55 +559,55 @@ export function EqPanel({
                         </button>
                       ))}
                     </div>
-                    <p className="text-[10px] text-[#8a847a] mt-1">滑桿 0–100% 對應的增益曲線</p>
+                    <p className="text-[10px] text-[var(--muted)] mt-1">滑桿 0–100% 對應的增益曲線</p>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
+                  <div className="border border-[var(--line)] rounded-sm p-3">
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={loudnessCompensation}
                         onChange={(e) => onLoudnessCompensationChange(e.target.checked)}
-                        className="accent-[#e23b2f]"
+                        className="accent-[var(--accent)]"
                       />
-                      <span className="text-[13px] text-[#f4f0e8]">響度補償（音量越小自動增強低頻與高頻）</span>
+                      <span className="text-[13px] text-[var(--ink)]">響度補償（音量越小自動增強低頻與高頻）</span>
                     </label>
-                    <p className="text-[10px] text-[#8a847a] mt-1">100% 時不作用；越小聲自動提升低頻 +10 dB、高頻 +6 dB</p>
+                    <p className="text-[10px] text-[var(--muted)] mt-1">100% 時不作用；越小聲自動提升低頻 +10 dB、高頻 +6 dB</p>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
-                    <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">淡入淡出時間 (ms，0 為關)</div>
+                  <div className="border border-[var(--line)] rounded-sm p-3">
+                    <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">淡入淡出時間 (ms，0 為關)</div>
                     <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[10px] text-[#8a847a]">播放開始</label>
+                        <label className="text-[10px] text-[var(--muted)]">播放開始</label>
                         <input type="number" min="0" max="5000" step="10" value={fadePlayMs} onChange={(e) => onFadePlayMsChange(Number(e.target.value))} className="field text-[12px]" />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[10px] text-[#8a847a]">暫停</label>
+                        <label className="text-[10px] text-[var(--muted)]">暫停</label>
                         <input type="number" min="0" max="5000" step="10" value={fadePauseMs} onChange={(e) => onFadePauseMsChange(Number(e.target.value))} className="field text-[12px]" />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[10px] text-[#8a847a]">繼續播放</label>
+                        <label className="text-[10px] text-[var(--muted)]">繼續播放</label>
                         <input type="number" min="0" max="5000" step="10" value={fadeResumeMs} onChange={(e) => onFadeResumeMsChange(Number(e.target.value))} className="field text-[12px]" />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[10px] text-[#8a847a]">停止</label>
+                        <label className="text-[10px] text-[var(--muted)]">停止</label>
                         <input type="number" min="0" max="5000" step="10" value={fadeStopMs} onChange={(e) => onFadeStopMsChange(Number(e.target.value))} className="field text-[12px]" />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[10px] text-[#8a847a]">拖進度條</label>
+                        <label className="text-[10px] text-[var(--muted)]">拖進度條</label>
                         <input type="number" min="0" max="5000" step="10" value={fadeSeekMs} onChange={(e) => onFadeSeekMsChange(Number(e.target.value))} className="field text-[12px]" />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[10px] text-[#8a847a]">手動切歌</label>
+                        <label className="text-[10px] text-[var(--muted)]">手動切歌</label>
                         <input type="number" min="0" max="5000" step="10" value={fadeSwitchMs} onChange={(e) => onFadeSwitchMsChange(Number(e.target.value))} className="field text-[12px]" />
                       </div>
                     </div>
-                    <p className="text-[10px] text-[#8a847a] mt-1">預設：播放/暫停/繼續/停止 150 ms、進度條 30 ms、切歌 300 ms</p>
+                    <p className="text-[10px] text-[var(--muted)] mt-1">預設：播放/暫停/繼續/停止 150 ms、進度條 30 ms、切歌 300 ms</p>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
-                    <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">曲間停頓</div>
+                  <div className="border border-[var(--line)] rounded-sm p-3">
+                    <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">曲間停頓</div>
                     <div className="flex items-center gap-2">
                       <input
                         type="range"
@@ -616,30 +616,30 @@ export function EqPanel({
                         step="100"
                         value={gapMs}
                         onChange={(e) => onGapMsChange(Number(e.target.value))}
-                        className="line flex-1 accent-[#e23b2f]"
+                        className="line flex-1 accent-[var(--accent)]"
                         style={{ ['--pct' as string]: `${(gapMs / 10000) * 100}%` }}
                       />
-                      <span className="num text-[12px] text-[#e23b2f] w-16 shrink-0 text-right">{gapMs} ms</span>
+                      <span className="num text-[12px] text-[var(--accent)] w-16 shrink-0 text-right">{gapMs} ms</span>
                     </div>
-                    <p className="text-[10px] text-[#8a847a] mt-1">0 為關閉；開啟時自動關閉交叉淡化；停頓期間進度條不前進</p>
+                    <p className="text-[10px] text-[var(--muted)] mt-1">0 為關閉；開啟時自動關閉交叉淡化；停頓期間進度條不前進</p>
                   </div>
 
-                  <div className="border border-[#2a2723] rounded-sm p-3">
+                  <div className="border border-[var(--line)] rounded-sm p-3">
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={silenceRemoval}
                         onChange={(e) => onSilenceRemovalChange(e.target.checked)}
-                        className="accent-[#e23b2f]"
+                        className="accent-[var(--accent)]"
                       />
-                      <span className="text-[13px] text-[#f4f0e8]">去除靜音（頭尾低於 −60 dBFS 的段落）</span>
+                      <span className="text-[13px] text-[var(--ink)]">去除靜音（頭尾低於 −60 dBFS 的段落）</span>
                     </label>
-                    <p className="text-[10px] text-[#8a847a] mt-1">記憶體軌頭尾裁切；長檔串流僅開頭；進度條時間仍對應原檔</p>
+                    <p className="text-[10px] text-[var(--muted)] mt-1">記憶體軌頭尾裁切；長檔串流僅開頭；進度條時間仍對應原檔</p>
                   </div>
 
                   <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
-                    <div className="border border-[#2a2723] rounded-sm p-3">
-                      <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">有 RG 檔案前級</div>
+                    <div className="border border-[var(--line)] rounded-sm p-3">
+                      <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">有 RG 檔案前級</div>
                       <div className="flex items-center gap-2">
                         <input
                           type="range"
@@ -648,15 +648,15 @@ export function EqPanel({
                           step={0.5}
                           value={rgPreampHas}
                           onChange={(e) => onRgPreampHasChange(Number(e.target.value))}
-                          className="line flex-1 accent-[#e23b2f]"
+                          className="line flex-1 accent-[var(--accent)]"
                           style={{ ['--pct' as string]: `${((rgPreampHas + 20) / 40) * 100}%` }}
                         />
-                        <span className="num text-[12px] text-[#e23b2f] w-12 shrink-0 text-right">{rgPreampHas > 0 ? '+' : ''}{rgPreampHas} dB</span>
+                        <span className="num text-[12px] text-[var(--accent)] w-12 shrink-0 text-right">{rgPreampHas > 0 ? '+' : ''}{rgPreampHas} dB</span>
                       </div>
-                      <p className="text-[10px] text-[#8a847a] mt-1">套用於帶有 ReplayGain 標籤的檔案</p>
+                      <p className="text-[10px] text-[var(--muted)] mt-1">套用於帶有 ReplayGain 標籤的檔案</p>
                     </div>
-                    <div className="border border-[#2a2723] rounded-sm p-3">
-                      <div className="text-[11px] tracking-widest text-[#8a847a] mb-2">無 RG 檔案前級</div>
+                    <div className="border border-[var(--line)] rounded-sm p-3">
+                      <div className="text-[11px] tracking-widest text-[var(--muted)] mb-2">無 RG 檔案前級</div>
                       <div className="flex items-center gap-2">
                         <input
                           type="range"
@@ -665,12 +665,12 @@ export function EqPanel({
                           step={0.5}
                           value={rgPreampNone}
                           onChange={(e) => onRgPreampNoneChange(Number(e.target.value))}
-                          className="line flex-1 accent-[#e23b2f]"
+                          className="line flex-1 accent-[var(--accent)]"
                           style={{ ['--pct' as string]: `${((rgPreampNone + 20) / 40) * 100}%` }}
                         />
-                        <span className="num text-[12px] text-[#e23b2f] w-12 shrink-0 text-right">{rgPreampNone > 0 ? '+' : ''}{rgPreampNone} dB</span>
+                        <span className="num text-[12px] text-[var(--accent)] w-12 shrink-0 text-right">{rgPreampNone > 0 ? '+' : ''}{rgPreampNone} dB</span>
                       </div>
-                      <p className="text-[10px] text-[#8a847a] mt-1">套用於沒有 ReplayGain 標籤的檔案（預設 -6 dB）</p>
+                      <p className="text-[10px] text-[var(--muted)] mt-1">套用於沒有 ReplayGain 標籤的檔案（預設 -6 dB）</p>
                     </div>
                   </div>
                 </div>
@@ -701,7 +701,7 @@ export function RadioView({ onPlay }: { onPlay: (url: string) => void }) {
   return (
     <div className="p-6 max-w-xl">
       <h2 className="text-[26px] font-bold">網路電台</h2>
-      <p className="text-sm text-[#8a847a] mt-2 mb-4">只有你自己存過的網址，沒有內建電台目錄。這台電腦要有 ffmpeg 才播得了。</p>
+      <p className="text-sm text-[var(--muted)] mt-2 mb-4">只有你自己存過的網址，沒有內建電台目錄。這台電腦要有 ffmpeg 才播得了。</p>
       <form className="space-y-2 mb-4" onSubmit={async (e) => {
         e.preventDefault();
         setErr(''); setMsg('');
@@ -720,13 +720,13 @@ export function RadioView({ onPlay }: { onPlay: (url: string) => void }) {
         <input className="field" placeholder="電台名稱" value={name} onChange={(e) => setName(e.target.value)} disabled={!!editing} />
         <input className="field" placeholder="https://example.com/stream.mp3" value={url} onChange={(e) => setUrl(e.target.value)} />
         <button className="round w-auto px-4 text-sm" type="submit">{editing ? '儲存改名' : '存入電台'}</button>
-        <button type="button" className="text-xs text-[#8a847a]" onClick={clear}>取消</button>
+        <button type="button" className="text-xs text-[var(--muted)]" onClick={clear}>取消</button>
       </form>
       <ul className="space-y-1">
         {stations.map((s) => (
-          <li key={s.id} className="flex items-center gap-2 border-b border-[#2a2723] py-2">
+          <li key={s.id} className="flex items-center gap-2 border-b border-[var(--line)] py-2">
             <span className="truncate">{s.name}</span>
-            <span className="text-xs text-[#6f6a63] truncate flex-1">{s.url}</span>
+            <span className="text-xs text-[var(--faint)] truncate flex-1">{s.url}</span>
             <button className="round w-6 h-6 px-0" onClick={async () => {
               // P3-3：播放清單網址先解析；之前這顆按鈕只改了畫面上的名稱，沒有真的播（一併修正）
               clear();
@@ -738,15 +738,15 @@ export function RadioView({ onPlay }: { onPlay: (url: string) => void }) {
               } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
             }} title="播放">▶</button>
             <button className="round w-6 h-6 px-0" onClick={() => { setEditing(s); setName(s.name); setUrl(s.url); }} title="改名">✎</button>
-            <button className="round w-6 h-6 px-0 text-[#e23b2f]" onClick={() => { deleteStation(s); }} title="刪除">×</button>
+            <button className="round w-6 h-6 px-0 text-[var(--accent)]" onClick={() => { deleteStation(s); }} title="刪除">×</button>
           </li>
         ))}
-        {stations.length === 0 && <li className="text-xs text-[#8a847a]">還沒有電台。貼上你自己的串流網址。</li>}
+        {stations.length === 0 && <li className="text-xs text-[var(--muted)]">還沒有電台。貼上你自己的串流網址。</li>}
       </ul>
-      <div className="mt-4 text-sm text-[#8a847a]">貼上 http / https 串流網址，存進來後就能在這裡播放。.pls、.m3u、.asx 播放清單會先解析出串流網址；HLS（m3u8 分段串流）還不支援。</div>
+      <div className="mt-4 text-sm text-[var(--muted)]">貼上 http / https 串流網址，存進來後就能在這裡播放。.pls、.m3u、.asx 播放清單會先解析出串流網址；HLS（m3u8 分段串流）還不支援。</div>
       <RadioRecorder />
-      {err && <p className="text-sm text-[#e23b2f] mt-3">{err}</p>}
-      {msg && <p className="text-sm text-[#e23b2f] mt-3">{msg}</p>}
+      {err && <p className="text-sm text-[var(--accent)] mt-3">{err}</p>}
+      {msg && <p className="text-sm text-[var(--accent)] mt-3">{msg}</p>}
     </div>
   );
 }
@@ -765,9 +765,9 @@ function RadioRecorder() {
   }, []);
   const mmss = (ms: number) => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
   return (
-    <section className="mt-6 border-t border-[#2a2723] pt-4 space-y-2 text-sm">
+    <section className="mt-6 border-t border-[var(--line)] pt-4 space-y-2 text-sm">
       <h3 className="text-lg font-bold">錄音</h3>
-      {st?.title && <p className="text-[#8a847a]">目前曲目：{st.title}</p>}
+      {st?.title && <p className="text-[var(--muted)]">目前曲目：{st.title}</p>}
       <fieldset disabled={!!st?.recording} className="space-y-2">
         <div className="flex gap-2 items-center">
           <input className="field" placeholder="錄音資料夾" value={opts.outputDir} onChange={(e) => setOpts({ ...opts, outputDir: e.target.value })} />
@@ -793,13 +793,13 @@ function RadioRecorder() {
       <div className="flex gap-2">
         {!st?.recording
           ? <button type="button" className="round w-auto px-4" onClick={() => { setErr(''); radioRecordStart(opts).catch((e) => setErr(e instanceof Error ? e.message : String(e))); }}>開始錄音</button>
-          : <button type="button" className="round w-auto px-4 text-[#e23b2f] border-[#e23b2f]" onClick={() => { radioRecordStop().then(setSt).catch((e) => setErr(String(e))); }}>停止錄音</button>}
+          : <button type="button" className="round w-auto px-4 text-[var(--accent)] border-[var(--accent)]" onClick={() => { radioRecordStop().then(setSt).catch((e) => setErr(String(e))); }}>停止錄音</button>}
       </div>
       {st?.recording && <p>錄音中 {mmss(st.elapsedMs)}　{st.file?.split(/[\\/]/).pop()}</p>}
-      {st?.message && <p className="text-[#8a847a]">{st.message}</p>}
-      {!st?.recording && st && st.files.length > 0 && <ul className="text-xs text-[#8a847a] break-all">{st.files.slice(-10).map((f) => <li key={f}>{f}</li>)}</ul>}
-      <p className="text-xs text-[#8a847a]">停止播放、換台、關掉程式時錄音會自動收尾；關掉程式時不轉檔，錄好的原檔會留著。依曲目分檔要電台有送曲目標題（ICY），電台沒送標題就不會切檔。只有 MP3、AAC 電台能分檔，其他格式切開會播不了，所以整段存成一個檔。</p>
-      {err && <p className="text-[#e23b2f]">{err}</p>}
+      {st?.message && <p className="text-[var(--muted)]">{st.message}</p>}
+      {!st?.recording && st && st.files.length > 0 && <ul className="text-xs text-[var(--muted)] break-all">{st.files.slice(-10).map((f) => <li key={f}>{f}</li>)}</ul>}
+      <p className="text-xs text-[var(--muted)]">停止播放、換台、關掉程式時錄音會自動收尾；關掉程式時不轉檔，錄好的原檔會留著。依曲目分檔要電台有送曲目標題（ICY），電台沒送標題就不會切檔。只有 MP3、AAC 電台能分檔，其他格式切開會播不了，所以整段存成一個檔。</p>
+      {err && <p className="text-[var(--accent)]">{err}</p>}
     </section>
   );
 }
@@ -837,7 +837,7 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
     if (!song) return;
     void reload(song.id);
   }, [song?.id]);
-  if (!song || !form || form.song_id !== song.id) return <div className="p-6 text-sm text-[#8a847a]">先在清單選一首歌，再改標籤。{msg && <span className="block mt-2 text-[#e23b2f]">{msg}</span>}</div>;
+  if (!song || !form || form.song_id !== song.id) return <div className="p-6 text-sm text-[var(--muted)]">先在清單選一首歌，再改標籤。{msg && <span className="block mt-2 text-[var(--accent)]">{msg}</span>}</div>;
   const readOnly = !!form.read_only_reason;
   const setText = (k: (typeof TAG_TEXT)[number]['key'] | 'lyrics', v: string) => setForm({ ...form, [k]: v });
   const setNum = (k: (typeof TAG_NUM)[number]['key'], v: string) => {
@@ -856,9 +856,9 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
       void run('寫入', async () => { await writeTags(form); await reload(song.id); return '已寫入檔案與資料庫'; });
     }}>
       <h2 className="text-[26px] font-bold">標籤</h2>
-      <p className="text-sm text-[#8a847a] break-all">{song.path}</p>
-      <p className="text-xs text-[#8a847a]">{form.tag_format ? `標籤格式：${form.tag_format}` : ''}</p>
-      {readOnly && <p className="text-sm text-[#e23b2f]">唯讀：{form.read_only_reason}</p>}
+      <p className="text-sm text-[var(--muted)] break-all">{song.path}</p>
+      <p className="text-xs text-[var(--muted)]">{form.tag_format ? `標籤格式：${form.tag_format}` : ''}</p>
+      {readOnly && <p className="text-sm text-[var(--accent)]">唯讀：{form.read_only_reason}</p>}
       <fieldset disabled={readOnly || busy} className="space-y-3">
         <div className="grid grid-cols-2 gap-3">
           {TAG_TEXT.map(({ key, label }) => (
@@ -887,7 +887,7 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
         </label>
         <button className="round w-auto px-4 text-sm" type="submit">寫入標籤</button>
       </fieldset>
-      <div className="border-t border-[#2a2723] pt-3 space-y-2">
+      <div className="border-t border-[var(--line)] pt-3 space-y-2">
         <div className="text-sm">封面：{form.has_cover ? '檔案裡有嵌入封面' : '檔案裡沒有嵌入封面'}</div>
         <div className="flex flex-wrap gap-2">
           <button type="button" className="round w-auto px-3 text-sm" disabled={readOnly || busy} onClick={() => void run('換封面', async () => {
@@ -910,9 +910,9 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
             return `已匯出到 ${await exportCover(song.id, out)}`;
           })}>匯出封面</button>
         </div>
-        <p className="text-xs text-[#8a847a]">JPEG、PNG 直接寫入；其他圖檔轉成 JPEG。超過 50 MB 的音檔不寫封面（掃描的安全檢查會拒絕含封面的大檔），可以改在同資料夾放 cover.jpg。</p>
+        <p className="text-xs text-[var(--muted)]">JPEG、PNG 直接寫入；其他圖檔轉成 JPEG。超過 50 MB 的音檔不寫封面（掃描的安全檢查會拒絕含封面的大檔），可以改在同資料夾放 cover.jpg。</p>
       </div>
-      {msg && <p className="text-sm text-[#e23b2f]">{msg}</p>}
+      {msg && <p className="text-sm text-[var(--accent)]">{msg}</p>}
     </form>
   );
 }
@@ -929,7 +929,7 @@ export function ConvertView({ song }: { song: Song | null }) {
   return (
     <div className="p-6 max-w-xl space-y-3">
       <h2 className="text-[26px] font-bold">轉檔</h2>
-      <p className="text-sm text-[#8a847a]">{song ? song.path : '先選一首歌。'} 轉完才會顯示輸出路徑，沒有進度條。</p>
+      <p className="text-sm text-[var(--muted)]">{song ? song.path : '先選一首歌。'} 轉完才會顯示輸出路徑，沒有進度條。</p>
       <select className="field" value={format} onChange={(e) => setFormat(e.target.value)}>
         <option value="mp3">mp3</option>
         <option value="flac">flac</option>
@@ -968,7 +968,7 @@ function AudioOutputSettings({ audio }: { audio: AudioOutputState }) {
   const selectedMode = modes.some(option => option.mode === status.requestedMode) ? status.requestedMode : '';
   const canProbe = audio.options && audio.options.asioProbeState !== 'not_supported';
   return (
-    <section aria-labelledby="output-settings-heading" className="mt-8 space-y-3 border-t border-[#2a2723] pt-5">
+    <section aria-labelledby="output-settings-heading" className="mt-8 space-y-3 border-t border-[var(--line)] pt-5">
       <h2 id="output-settings-heading" className="text-[26px] font-bold">音訊輸出</h2>
       <div className="grid grid-cols-[100px_minmax(0,1fr)] gap-x-3 gap-y-2 items-center text-sm">
         <label htmlFor="output-settings-mode">模式</label>
@@ -982,9 +982,9 @@ function AudioOutputSettings({ audio }: { audio: AudioOutputState }) {
           {modes.map(option => <option key={option.mode} value={option.mode}>{modeLabel[option.mode]}</option>)}
         </select>
         <span>裝置</span>
-        {audio.mode ? <OutputDeviceSelect audio={audio} /> : <span className="text-[#a8a197]">裝置無法使用</span>}
+        {audio.mode ? <OutputDeviceSelect audio={audio} /> : <span className="text-[var(--ink-2)]">裝置無法使用</span>}
       </div>
-      <div className="rounded border border-[#2a2723] bg-[#171613] p-3" aria-live="polite">
+      <div className="rounded border border-[var(--line)] bg-[var(--panel)] p-3" aria-live="polite">
         {audio.busy && <p className="mb-2 text-xs">切換中</p>}
         <OutputDetails status={status} playbackState={audio.playbackState} />
       </div>
@@ -992,8 +992,8 @@ function AudioOutputSettings({ audio }: { audio: AudioOutputState }) {
         {canProbe && <button className="round w-auto px-3 text-xs" disabled={audio.busy} onClick={() => void refresh(true)}>重整驅動</button>}
         {canRetry && <button className="round w-auto px-3 text-xs" disabled={audio.busy}
           onClick={() => void audio.configure(status.requestedMode, status.requestedDeviceId)}>重試輸出</button>}
-        {audio.options?.asioProbeState === 'deferred' && <span className="text-xs text-[#a8a197]">驅動釋放後重整</span>}
-        {audio.issue && <span role="status" className="text-xs text-[#ef8a81]">{audio.issue}</span>}
+        {audio.options?.asioProbeState === 'deferred' && <span className="text-xs text-[var(--ink-2)]">驅動釋放後重整</span>}
+        {audio.issue && <span role="status" className="text-xs text-[var(--accent-soft)]">{audio.issue}</span>}
       </div>
     </section>
   );
@@ -1011,7 +1011,7 @@ export function SettingsView({ onScanned, audio }: { onScanned: () => void; audi
   return (
     <div className="p-6 max-w-xl space-y-3">
       <h2 className="text-[26px] font-bold">音樂資料夾</h2>
-      <p className="text-sm text-[#8a847a]">選擇資料夾，或直接貼路徑。取消選擇不會改動已加入的資料夾。</p>
+      <p className="text-sm text-[var(--muted)]">選擇資料夾，或直接貼路徑。取消選擇不會改動已加入的資料夾。</p>
       <div className="flex gap-2">
         <input className="field" placeholder="D:\\Music" value={draft} onChange={(e) => setDraft(e.target.value)} />
         <button type="button" className="round w-auto px-3 text-sm" onClick={async () => {
@@ -1032,9 +1032,9 @@ export function SettingsView({ onScanned, audio }: { onScanned: () => void; audi
       </div>
       <ul className="text-sm space-y-1">
         {folders.map((f) => (
-          <li key={f} className="flex justify-between gap-3 border-b border-[#2a2723] py-1">
+          <li key={f} className="flex justify-between gap-3 border-b border-[var(--line)] py-1">
             <span className="truncate">{f}</span>
-            <button className="text-[#e23b2f]" onClick={async () => { await removeMusicFolder(f); await reload(); }}>移除</button>
+            <button className="text-[var(--accent)]" onClick={async () => { await removeMusicFolder(f); await reload(); }}>移除</button>
           </li>
         ))}
       </ul>
@@ -1043,7 +1043,7 @@ export function SettingsView({ onScanned, audio }: { onScanned: () => void; audi
         try { await scanFolders(folders); setMsg('掃描已送出'); onScanned(); }
         catch (e) { setMsg(e instanceof Error ? e.message : String(e)); }
       }}>掃描</button>
-      {msg && <p className="text-sm text-[#8a847a]">{msg}</p>}
+      {msg && <p className="text-sm text-[var(--muted)]">{msg}</p>}
       <AudioOutputSettings audio={audio} />
       <MidiSettings />
     </div>
@@ -1072,7 +1072,7 @@ function MidiSettings() {
   return (
     <div className="space-y-2 pt-4">
       <h2 className="text-[26px] font-bold">MIDI 音色檔</h2>
-      <p className="text-sm text-[#8a847a]">播 .mid 要有一個 SoundFont 音色檔（.sf2）。第一次播一首 MIDI 會先合成，要等幾秒，之後再播就很快。</p>
+      <p className="text-sm text-[var(--muted)]">播 .mid 要有一個 SoundFont 音色檔（.sf2）。第一次播一首 MIDI 會先合成，要等幾秒，之後再播就很快。</p>
       <p className="text-sm truncate">{font ?? '還沒選'}</p>
       <div className="flex gap-2">
         <button type="button" className="round w-auto px-3 text-sm" disabled={busy} onClick={async () => {
@@ -1085,7 +1085,7 @@ function MidiSettings() {
         }}>選擇音色檔</button>
         {font && <button type="button" className="round w-auto px-3 text-sm" disabled={busy} onClick={() => void apply(null)}>清除</button>}
       </div>
-      {msg && <p className="text-sm text-[#8a847a]">{msg}</p>}
+      {msg && <p className="text-sm text-[var(--muted)]">{msg}</p>}
     </div>
   );
 }

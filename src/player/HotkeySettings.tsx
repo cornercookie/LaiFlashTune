@@ -45,12 +45,12 @@ export function HotkeySettings({ hotkeys, globalFailed, onChange }: {
     const problem = conflicts[`${scope}:${action}`];
     return (
       <div className="flex items-center gap-1 min-w-0">
-        <span className={`truncate text-xs ${problem ? 'text-[#e23b2f]' : combo ? '' : 'text-[#8a847a]'}`} title={problem || ''}>
+        <span className={`truncate text-xs ${problem ? 'text-[var(--accent)]' : combo ? '' : 'text-[var(--muted)]'}`} title={problem || ''}>
           {waiting ? '按下組合鍵…（Esc 取消）' : combo ? prettyCombo(combo) : '未設定'}
         </span>
-        <button type="button" className="text-[11px] text-[#8a847a] hover:text-[#e23b2f] shrink-0" onClick={() => { setNote(''); setCapture({ scope, action }); }}>設定</button>
+        <button type="button" className="text-[11px] text-[var(--muted)] hover:text-[var(--accent)] shrink-0" onClick={() => { setNote(''); setCapture({ scope, action }); }}>設定</button>
         {combo && (
-          <button type="button" className="text-[11px] text-[#8a847a] hover:text-[#e23b2f] shrink-0" onClick={() => {
+          <button type="button" className="text-[11px] text-[var(--muted)] hover:text-[var(--accent)] shrink-0" onClick={() => {
             const next = { ...hotkeys[scope] };
             delete next[action];
             onChange({ ...hotkeys, [scope]: next });
@@ -64,16 +64,16 @@ export function HotkeySettings({ hotkeys, globalFailed, onChange }: {
   return (
     <div className="px-6 pb-6 max-w-2xl space-y-2">
       <h2 className="text-[20px] font-bold">快捷鍵</h2>
-      <p className="text-xs text-[#8a847a]">本機快捷鍵在視窗位於前景時有效；全域快捷鍵在其他程式前景或縮到系統匣時也有效，要加上 Ctrl、Alt 或 Win（F1–F24 可以單獨用）。媒體鍵交給系統媒體控制，不能設定。Enter、Delete、Ctrl+F 固定不變。</p>
+      <p className="text-xs text-[var(--muted)]">本機快捷鍵在視窗位於前景時有效；全域快捷鍵在其他程式前景或縮到系統匣時也有效，要加上 Ctrl、Alt 或 Win（F1–F24 可以單獨用）。媒體鍵交給系統媒體控制，不能設定。Enter、Delete、Ctrl+F 固定不變。</p>
       <label className="flex items-center gap-2 text-sm">
         快轉、倒退
         <input className="field w-20" type="number" min={1} max={600} value={hotkeys.seekSeconds} onChange={(e) => onChange({ ...hotkeys, seekSeconds: Math.min(600, Math.max(1, Math.round(Number(e.target.value) || 5))) })} />
         秒
       </label>
       <div className="grid gap-x-3 gap-y-1 items-center" style={{ gridTemplateColumns: '140px minmax(0,1fr) minmax(0,1fr)' }}>
-        <span className="text-[11px] text-[#8a847a]">動作</span>
-        <span className="text-[11px] text-[#8a847a]">本機</span>
-        <span className="text-[11px] text-[#8a847a]">全域</span>
+        <span className="text-[11px] text-[var(--muted)]">動作</span>
+        <span className="text-[11px] text-[var(--muted)]">本機</span>
+        <span className="text-[11px] text-[var(--muted)]">全域</span>
         {ACTIONS.map((a) => (
           <div key={a.key} className="contents">
             <span className="text-sm">{a.label}</span>
@@ -82,9 +82,9 @@ export function HotkeySettings({ hotkeys, globalFailed, onChange }: {
           </div>
         ))}
       </div>
-      {note && <div className="text-xs text-[#e23b2f]">{note}</div>}
+      {note && <div className="text-xs text-[var(--accent)]">{note}</div>}
       {problems.length > 0 && (
-        <div className="text-xs text-[#e23b2f] space-y-0.5">
+        <div className="text-xs text-[var(--accent)] space-y-0.5">
           <div>有衝突（衝突的快捷鍵只有第一個會生效）：</div>
           {problems.map(([k, why]) => {
             const [scope, action] = k.split(':');
@@ -93,7 +93,7 @@ export function HotkeySettings({ hotkeys, globalFailed, onChange }: {
         </div>
       )}
       {globalFailed.length > 0 && (
-        <div className="text-xs text-[#e23b2f] space-y-0.5">
+        <div className="text-xs text-[var(--accent)] space-y-0.5">
           <div>這些全域快捷鍵沒有註冊成功：</div>
           {globalFailed.map((line) => <div key={line}>{line}</div>)}
         </div>

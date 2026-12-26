@@ -38,20 +38,20 @@ export function SearchBar({ onResults, onOpenSong }: { onResults: (songs: Song[]
     <form onSubmit={handleSubmit} className="flex w-full items-end gap-2">
       <input
         type="text"
-        className="w-full bg-[#0a0a0f] border border-[#252733] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#3b82f6] focus:border-transparent transition-all placeholder-[#6b7280]"
+        className="w-full bg-[var(--ground)] border border-[var(--line)] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[var(--accent)] focus:border-transparent transition-all placeholder-[var(--muted)]"
         placeholder="搜尋歌曲、歌手、專輯、拼音（如 zjl / 周杰倫）..."
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         autoComplete="off"
       />
       {loading && (
-        <div className="animate-spin text-[#3b82f6]">載入中</div>
+        <div className="animate-spin text-[var(--accent)]">載入中</div>
       )}
       <button
         type="button"
         onClick={() => results[0] && onOpenSong(results[0])}
         disabled={!results[0]}
-        className="w-8 h-8 rounded-full flex items-center justify-center text-[#9aa3ad] hover:text-white hover:bg-[#1b1c25] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+        className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--muted)] hover:text-white hover:bg-[var(--row)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
       >▶</button>
     </form>
   );

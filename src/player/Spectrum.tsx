@@ -27,9 +27,11 @@ export function Spectrum({ active, bands = 32, width = 160, height = 28 }: { act
         peaks.current = decayPeaks(peaks.current, levels, 0.02);
         clear();
         const w = c.width / levels.length;
-        ctx.fillStyle = '#e23b2f';
+        // canvas 不吃 CSS 變數，從目前主題取實際顏色
+        const css = getComputedStyle(c);
+        ctx.fillStyle = css.getPropertyValue('--accent').trim() || '#e23b2f';
         levels.forEach((v, i) => { const h = Math.max(1, v * c.height); ctx.fillRect(i * w + 1, c.height - h, Math.max(1, w - 2), h); });
-        ctx.fillStyle = '#f4f0e8';
+        ctx.fillStyle = css.getPropertyValue('--ink').trim() || '#f4f0e8';
         peaks.current.forEach((p, i) => { if (p > 0.02) ctx.fillRect(i * w + 1, c.height - p * c.height, Math.max(1, w - 2), 1); });
       }).catch(() => {}).finally(() => { busy = false; });
     };
