@@ -604,12 +604,18 @@ pub fn start(
                     continue;
                 }
                 report("running", 0.0, None, None);
-                let result = run_job(&job, &o, &externals, &ffmpeg, &slot, &cancel_flag, &|p| report("running", p, None, None));
+                // 失敗或取消時只刪這個工作自己產生的檔案：開始前就在的（別的程式在 plan 之後建的）不碰
+                let existed = Existed::of(&job);
+                let result = if existed.output {
+                    Err(format!("{} 已經有檔案，不覆蓋", job.output.display()))
+                } else {
+                    run_job(&job, &o, &externals, &ffmpeg, &slot, &cancel_flag, &|p| report("running", p, None, None))
+                };
                 let mut s = summary.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
                     Ok(note) => { s.done += 1; drop(s); report("done", 100.0, note, Some(job.output.to_string_lossy().into_owned())); }
-                    Err(e) if cancel_flag.load(Ordering::SeqCst) => { s.cancelled = true; drop(s); cleanup(&job); report("cancelled", 0.0, Some(e), None); }
-                    Err(e) => { s.failed.push(format!("{}：{e}", job.name)); drop(s); cleanup(&job); report("failed", 0.0, Some(e), None); }
+                    Err(e) if cancel_flag.load(Ordering::SeqCst) => { s.cancelled = true; drop(s); cleanup(&job, &existed); report("cancelled", 0.0, Some(e), None); }
+                    Err(e) => { s.failed.push(format!("{}：{e}", job.name)); drop(s); cleanup(&job, &existed); report("failed", 0.0, Some(e), None); }
                 }
             }
             if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -623,10 +629,23 @@ pub fn start(
     batch
 }
 
-fn cleanup(job: &Job) {
-    let _ = std::fs::remove_file(&job.output);
-    if let Some(c) = &job.cue { let _ = std::fs::remove_file(c); }
-    let _ = std::fs::remove_file(temp_wav(job));
+/// 工作開始前哪些檔案已經在了。
+struct Existed { output: bool, cue: bool, temp: bool }
+
+impl Existed {
+    fn of(job: &Job) -> Self {
+        Existed {
+            output: job.output.exists(),
+            cue: job.cue.as_ref().is_some_and(|c| c.exists()),
+            temp: temp_wav(job).exists(),
+        }
+    }
+}
+
+fn cleanup(job: &Job, existed: &Existed) {
+    if !existed.output { let _ = std::fs::remove_file(&job.output); }
+    if let Some(c) = &job.cue { if !existed.cue { let _ = std::fs::remove_file(c); } }
+    if !existed.temp { let _ = std::fs::remove_file(temp_wav(job)); }
 }
 
 fn temp_wav(job: &Job) -> PathBuf {

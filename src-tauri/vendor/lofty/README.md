@@ -68,3 +68,4 @@ dual licensed as above, without any additional terms or conditions.
 ## SonicLedger 對這份 vendor 的修改
 
 - `src/id3/v2/write/frame.rs` `verify_frame`：加上 `("POPM", FrameValue::Popularimeter(_))`。0.9.0 讀取時會把 POPM 解析成 `Popularimeter`，寫入時卻把它當成不合法的框架拒絕，評分標籤（P2-4）因此寫不進 MP3／WAV。升級 lofty 時要確認新版已經支援寫入 POPM，再移除這個修改。
+- `src/id3/v2/mod.rs`、`items/mod.rs`：公開 `Popularimeter`。SonicLedger 直接改 ID3v2 影格（`src-tauri/src/id3edit.rs`），只換自己的 POPM、保留別的播放器寫的，需要建這個型別。

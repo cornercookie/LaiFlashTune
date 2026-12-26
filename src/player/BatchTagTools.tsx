@@ -71,10 +71,10 @@ export function BatchTagTools({ songs, onClose, onDone }: { songs: Song[]; onClo
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
-  const changes = kind === 'replaygain' ? (rgRows && !rgDone ? rgRows.filter((r) => r.track && !r.error).length : 0) : rows?.filter((r) => r.status === 'change').length ?? 0;
+  const changes = kind === 'replaygain' ? (rgRows && !rgDone ? rgRows.filter((r) => r.track && !r.error && !songs.find((x) => x.id === r.songId)?.cue_path).length : 0) : rows?.filter((r) => r.status === 'change').length ?? 0;
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/50 flex items-start justify-center pt-12" onClick={onClose}>
+    <div className="fixed inset-0 z-40 bg-black/50 flex items-start justify-center pt-12" onClick={() => { if (!busy) onClose(); }}>
       <div className="w-[820px] max-w-[94vw] max-h-[84vh] overflow-y-auto bg-[#1c1b18] border border-[#3a3632] p-4 text-sm space-y-3" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="批次標籤工具">
         <div className="flex items-center justify-between">
           <span className="text-xs tracking-widest text-[#e23b2f]">批次標籤工具（{songs.length} 首）</span>

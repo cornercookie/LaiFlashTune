@@ -410,9 +410,15 @@ pub fn list_playlist_items_cmd(
 }
 
 #[tauri::command]
-pub fn remove_from_playlist_cmd(state: State<'_, DbState>, item_id: i64) -> Result<(), String> {
+pub fn remove_from_playlist_cmd(state: State<'_, DbState>, item_id: i64, playlist_id: Option<i64>) -> Result<(), String> {
     let conn = db_lock(&state);
-    if let Some(pid) = crate::db::item_playlist(&conn, item_id).map_err(|e| e.to_string())? {
+    let owner = crate::db::item_playlist(&conn, item_id).map_err(|e| e.to_string())?;
+    if let (Some(expected), Some(actual)) = (playlist_id, owner) {
+        if expected != actual {
+            return Err("這個項目不在目前的歌單，沒有刪除".into());
+        }
+    }
+    if let Some(pid) = owner {
         crate::db::ensure_unlocked(&conn, pid)?;
     }
     remove_from_playlist(&conn, item_id).map_err(|e| e.to_string())
@@ -455,25 +461,37 @@ pub fn delete_bookmark_cmd(state: State<'_, DbState>, id: i64) -> Result<(), Str
 
 /// 手動評分（P2-4）：rating 0–5，null 清除。設定 `rating_write_tags` 是 "true" 時，同時寫進檔案標籤；
 /// 寫檔失敗的逐一列在 failed，資料庫的評分照樣改（使用者在畫面上看得到哪些檔案沒寫進去）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_rating_cmd(state: State<'_, DbState>, song_ids: Vec<i64>, rating: Option<i32>) -> Result<crate::ratings::RatingResult, String> {
     if song_ids.is_empty() { return Err("沒有選到歌".into()); }
-    let conn = db_lock(&state);
-    let write_tags = crate::db::get_config_value(&conn, "rating_write_tags").ok().flatten().as_deref() == Some("true");
-    let mut updated = 0;
-    let mut failed = Vec::new();
-    for id in &song_ids {
-        crate::ratings::set_rating(&conn, *id, rating)?;
-        updated += 1;
-        if !write_tags { continue; }
-        let Some(song) = crate::db::get_song(&conn, *id).map_err(|e| e.to_string())? else { continue };
-        let name = song.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| song.path.clone());
-        if song.cue_path.is_some() {
-            failed.push(format!("{name}：CUE 分軌共用一個實體檔，不寫進檔案"));
-            continue;
+    // 資料庫在一個交易裡一次改完（全成功或全不改），放掉鎖之後才寫檔，寫檔慢也不會卡住其他查詢。
+    let (write_tags, songs) = {
+        let mut conn = db_lock(&state);
+        let write_tags = crate::db::get_config_value(&conn, "rating_write_tags").ok().flatten().as_deref() == Some("true");
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in &song_ids {
+            crate::ratings::set_rating(&tx, *id, rating)?;
         }
-        if let Err(e) = crate::ratings::write_rating_tag(&song.path, rating) {
-            failed.push(format!("{name}：{e}"));
+        tx.commit().map_err(|e| e.to_string())?;
+        let songs: Vec<crate::models::Song> = if write_tags {
+            song_ids.iter().filter_map(|id| crate::db::get_song(&conn, *id).ok().flatten()).collect()
+        } else {
+            Vec::new()
+        };
+        (write_tags, songs)
+    };
+    let updated = song_ids.len() as i64;
+    let mut failed = Vec::new();
+    if write_tags {
+        for song in songs {
+            let name = song.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| song.path.clone());
+            if song.cue_path.is_some() {
+                failed.push(format!("{name}：CUE 分軌共用一個實體檔，不寫進檔案"));
+                continue;
+            }
+            if let Err(e) = crate::ratings::write_rating_tag(&song.path, rating) {
+                failed.push(format!("{name}：{e}"));
+            }
         }
     }
     Ok(crate::ratings::RatingResult { updated, failed })
@@ -503,7 +521,7 @@ pub fn detect_bpm_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<
 }
 
 /// 在目前播放位置加 CUE 分軌點（P3-1 C）。回傳結果說明。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cue_add_split_cmd(state: State<'_, DbState>, song_id: i64, position_ms: i64, title: Option<String>) -> Result<String, String> {
     crate::extras::add_cue_split(&state, song_id, position_ms, title)
 }
@@ -529,7 +547,7 @@ pub fn set_external_encoders_cmd(state: State<'_, DbState>, encoders: Vec<crate:
 }
 
 /// 開始批次轉檔（P3-2）。回傳 [批號, 工作數]。進度事件：convert-progress、convert-done。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn convert_start_cmd(app: AppHandle, state: State<'_, DbState>, song_ids: Vec<i64>, options: crate::convert::ConvertOptions) -> Result<(u64, usize), String> {
     let a1 = app.clone();
     let a2 = app;
@@ -630,13 +648,13 @@ pub fn player_spectrum_cmd(bands: usize) -> Result<Vec<f32>, String> {
 }
 
 /// 換封面（P3-1）。image_path 是使用者選的 JPEG／PNG（其他格式會轉 JPEG）。回傳新的 cover_path。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_cover_cmd(state: State<'_, DbState>, song_id: i64, image_path: String) -> Result<Option<String>, String> {
     crate::extras::set_cover(&state, song_id, &image_path)
 }
 
 /// 移除嵌入封面（P3-1）。回傳之後的 cover_path（同資料夾的 cover.jpg 或空）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_cover_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option<String>, String> {
     crate::extras::remove_cover(&state, song_id)
 }
@@ -679,15 +697,16 @@ pub fn midi_info_cmd() -> MidiInfo {
 #[tauri::command(async)]
 pub fn midi_set_soundfont_cmd(state: State<'_, DbState>, path: Option<String>) -> Result<(), String> {
     let path = path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
-    if let Some(p) = &path {
-        crate::midi::check_soundfont(p)?;
-    }
+    let checked = match &path { Some(p) => Some(crate::midi::check_soundfont(p)?), None => None };
     let value = path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     {
         let conn = db_lock(&state);
         crate::db::save_config_kv(&conn, crate::midi::SOUNDFONT_KEY, &value).map_err(|e| e.to_string())?;
     }
-    crate::midi::set_soundfont(path);
+    match (path, checked) {
+        (Some(p), Some(font)) => crate::midi::set_checked_soundfont(p, font),
+        _ => crate::midi::set_soundfont(None),
+    }
     Ok(())
 }
 
@@ -809,7 +828,8 @@ pub fn smart_playlist_songs_cmd(
 #[tauri::command]
 pub fn get_smart_spec_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result<crate::smart::SmartSpec, String> {
     let conn = db_lock(&state);
-    crate::smart::spec_for(&conn, playlist_id).map_err(|e| e.to_string())
+    // 規則壞掉時清單那邊會顯示錯誤；編輯器還是要打得開，從空的規則重新設定
+    Ok(crate::smart::spec_for(&conn, playlist_id).unwrap_or_default())
 }
 
 /// 存智慧歌單規格：欄位、運算子、排序都要在白名單裡，值要符合型別，否則拒絕。
@@ -1458,7 +1478,7 @@ pub fn cover_thumb_cmd(state: State<'_, DbState>, song_id: i64) -> Result<Option
 }
 
 /// 寫入檔案標籤並更新資料庫。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn write_tags_cmd(state: State<'_, DbState>, edit: crate::models::TagEdit) -> Result<(), String> {
     crate::extras::write_tags(&state, &edit)
 }

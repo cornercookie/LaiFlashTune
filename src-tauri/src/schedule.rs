@@ -108,6 +108,8 @@ pub fn validate(t: &Task) -> Result<(), String> {
             if !(0.0..=1.0).contains(volume) { return Err("音量要在 0 到 100%".into()); }
             if fade_seconds.unwrap_or(0) > 3600 { return Err("漸變最多 3600 秒".into()); }
         }
+        Action::PlayPlaylist { playlist_id, .. } if *playlist_id <= 0 => return Err("要選一個歌單".into()),
+        Action::PlaySong { song_id, .. } if *song_id <= 0 => return Err("要選一首歌".into()),
         Action::PlayPlaylist { volume, ramp_seconds, .. } | Action::PlaySong { volume, ramp_seconds, .. } => {
             if let Some(v) = volume { if !(0.0..=1.0).contains(v) { return Err("音量要在 0 到 100%".into()); } }
             if ramp_seconds.unwrap_or(0) > 3600 { return Err("漸增最多 3600 秒".into()); }
@@ -171,8 +173,8 @@ pub fn next_fire(trigger: &Trigger, after: NaiveDateTime) -> Option<NaiveDateTim
             let step = Duration::minutes(*minutes as i64);
             let start_t = from.as_deref().and_then(|f| time(f).ok()).unwrap_or(NaiveTime::from_hms_opt(0, 0, 0)?);
             let end_t = to.as_deref().and_then(|f| time(f).ok());
-            // 從當天時段起點開始，每 N 分鐘一次
-            for k in 0..=2 {
+            // 從前一天的時段開始找：23:00～01:00 這種跨午夜的時段，00:30 時還在「前一天」那一段裡
+            for k in -1..=2 {
                 let d = after.date() + Duration::days(k);
                 let start = day_at(d, start_t);
                 let end = match end_t {
@@ -386,6 +388,9 @@ mod tests {
         assert_eq!(next_fire(&every, dt("2026-01-30 10:00:00")), Some(dt("2026-01-31 09:00:00")), "時段過了等明天");
         let night = Trigger::Interval { minutes: 60, from: Some("23:00".into()), to: Some("01:00".into()) };
         assert_eq!(next_fire(&night, dt("2026-01-30 23:30:00")), Some(dt("2026-01-31 00:00:00")), "跨午夜");
+        assert_eq!(next_fire(&night, dt("2026-01-31 00:00:00")), Some(dt("2026-01-31 01:00:00")), "午夜之後那段也要響");
+        assert_eq!(next_fire(&night, dt("2026-01-31 00:30:00")), Some(dt("2026-01-31 01:00:00")));
+        assert_eq!(next_fire(&night, dt("2026-01-31 01:00:00")), Some(dt("2026-01-31 23:00:00")), "時段結束等晚上");
         assert_eq!(next_fire(&Trigger::Interval { minutes: 7, from: None, to: None }, dt("2026-01-30 00:06:00")), Some(dt("2026-01-30 00:07:00")));
     }
 

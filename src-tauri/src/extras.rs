@@ -214,12 +214,16 @@ pub fn read_tags(state: &DbState, song_id: i64) -> Result<TagEdit, String> {
 
 /// 寫入標籤到檔案，並更新資料庫（搜尋索引由觸發器跟著更新）。失敗就不假裝已存。
 pub fn write_tags(state: &DbState, edit: &TagEdit) -> Result<(), String> {
-    let conn = db_lock(state);
-    let song = get_song(&conn, edit.song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?;
+    let song = {
+        let conn = db_lock(state);
+        get_song(&conn, edit.song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?
+    };
     if let Some(reason) = crate::tagedit::read_only_reason(&song) {
         return Err(reason);
     }
+    // 寫檔時不拿資料庫鎖（大檔重寫要一點時間）；寫成功才更新資料庫
     crate::tagedit::write(&song.path, edit)?;
+    let conn = db_lock(state);
 
     let (title_py, title_init) = compute_pinyin(edit.title.trim());
     let (artist_py, artist_init) = compute_pinyin(edit.artist.trim());
@@ -324,7 +328,8 @@ pub fn detect_bpm_for(song: &Song) -> Result<Option<f64>, String> {
         Some(fp) => {
             let st = song.start_ms.max(0);
             // end_ms 是 0 表示到檔案結尾；分軌的 duration_ms 是整軌長度
-            let end = if song.end_ms > st { song.end_ms } else { song.duration_ms };
+            // 最後一軌的 end_ms 是 0；那時軌的結尾＝起點＋這一軌的長度（duration_ms 是軌長，不是整檔長）
+            let end = if song.end_ms > st { song.end_ms } else { st + song.duration_ms.max(0) };
             (fp.clone(), st, (end - st).max(0))
         }
         None => (song.path.clone(), 0, song.duration_ms.max(0)),
@@ -343,7 +348,12 @@ pub fn add_cue_split(state: &DbState, song_id: i64, position_ms: i64, title: Opt
         get_song(&conn, song_id).map_err(|e| e.to_string())?.ok_or("找不到歌曲")?
     };
     let (audio, cue, at, duration) = match (&song.file_path, &song.cue_path) {
-        (Some(fp), Some(cp)) => (PathBuf::from(fp), PathBuf::from(cp), song.start_ms.max(0) + position_ms, song.duration_ms),
+        // 分軌點要落在這一軌裡面：上限是這一軌的結尾（整檔的絕對時間），不是這一軌的長度
+        (Some(fp), Some(cp)) => {
+            let st = song.start_ms.max(0);
+            let end = if song.end_ms > st { song.end_ms } else { st + song.duration_ms.max(0) };
+            (PathBuf::from(fp), PathBuf::from(cp), st + position_ms, end)
+        }
         (None, None) => {
             let audio = PathBuf::from(&song.path);
             (audio.clone(), audio.with_extension("cue"), position_ms, song.duration_ms)

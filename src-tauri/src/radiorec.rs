@@ -145,17 +145,27 @@ pub fn split_headers(buf: &[u8]) -> Option<Result<(StreamHead, usize), String>> 
     let mut pos = 0;
     let mut head = StreamHead::default();
     let mut any = false;
+    // 最後一個標頭區塊的狀態碼。1xx、3xx（轉址）後面一定還有下一個回應的標頭，要等它讀進來：
+    // curl 寫完 302 的標頭後才重新連線，第一次讀到的常常只有 302 那一段。
+    let mut interim = false;
     loop {
         let rest = &buf[pos..];
         let starts = rest.starts_with(b"HTTP/") || rest.starts_with(b"ICY ");
         if !starts {
-            if rest.len() < 5 && !any { return None; }
+            if rest.len() < 5 && (!any || interim) {
+                return if buf.len() > 64 * 1024 { Some(Err("回應標頭太大".into())) } else { None };
+            }
+            if interim {
+                return Some(Err("轉址之後沒有收到電台的回應".into()));
+            }
             return Some(if any { Ok((head, pos)) } else { Err("串流沒有回應標頭".into()) });
         }
         let Some(end) = find(rest, b"\r\n\r\n").map(|i| (i, 4)).or_else(|| find(rest, b"\n\n").map(|i| (i, 2))) else {
             return if buf.len() > 64 * 1024 { Some(Err("回應標頭太大".into())) } else { None };
         };
         let text = String::from_utf8_lossy(&rest[..end.0]);
+        let status = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse::<u16>().ok()).unwrap_or(200);
+        interim = (100..200).contains(&status) || (300..400).contains(&status);
         head = StreamHead::default();
         for line in text.lines().skip(1) {
             let Some((k, v)) = line.split_once(':') else { continue };
@@ -445,14 +455,24 @@ fn finish(mut rec: Recorder, why: &str) -> RecordStatus {
         std::thread::spawn(move || {
             let mut out = Vec::new();
             let mut failed = Vec::new();
+            let target_ext = if format == "wavpack" { "wv" } else { format.as_str() };
             for f in &files {
+                // 電台本身就是這個格式（例如 MP3 電台選「轉成 MP3」）：不用轉，原檔就是結果
+                if Path::new(f).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(target_ext)) {
+                    out.push(f.clone());
+                    continue;
+                }
                 match transcode(f, &format) {
                     Ok(p) => { let _ = std::fs::remove_file(f); out.push(p); }
                     Err(e) => failed.push(format!("{f}：{e}")),
                 }
             }
             let mut l = live().lock().unwrap_or_else(|e| e.into_inner());
-            l.last.files = out.iter().chain(files.iter().filter(|f| Path::new(f).exists())).cloned().collect();
+            let mut all: Vec<String> = out.clone();
+            for f in files.iter().filter(|f| Path::new(f).exists()) {
+                if !all.contains(f) { all.push(f.clone()); }
+            }
+            l.last.files = all;
             l.last.message = Some(if failed.is_empty() { format!("轉好了 {} 個檔案", out.len()) } else { format!("轉檔失敗（原檔保留）：{}", failed.join("；")) });
         });
     }
@@ -528,13 +548,20 @@ pub fn status() -> RecordStatus {
     let l = live().lock().unwrap_or_else(|e| e.into_inner());
     match &l.recorder {
         Some(r) => r.status(),
+        // 按了開始、轉送執行緒還沒接手：算正在錄（不然畫面又出現「開始錄音」，再按會說已經在錄了）
+        None if l.pending.is_some() => RecordStatus { recording: true, title: l.title.clone(), message: Some("準備開始錄音…".into()), ..Default::default() },
         None => { let mut s = l.last.clone(); s.title = l.title.clone(); s }
     }
 }
 
 /// 轉送執行緒：從 curl 讀，拿掉 ICY 標題，交給 ffmpeg 與錄音檔。結束時把錄音收好。
-pub fn relay(mut from: impl Read, mut to: impl Write, station: String) -> std::io::Result<()> {
-    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+/// 開一條新串流的編號。要在啟動轉送執行緒「之前」配好（呼叫端），
+/// 不然快速換台時，晚啟動的舊執行緒會拿到比較大的編號，把新串流的狀態蓋掉。
+pub fn next_generation() -> u64 {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+pub fn relay(mut from: impl Read, mut to: impl Write, station: String, generation: u64) -> std::io::Result<()> {
     {
         let mut l = live().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = l.recorder.take() { l.last = finish(rec, "換台了"); }
@@ -632,6 +659,15 @@ mod tests {
         assert_eq!(h.name.as_deref(), Some("測試"));
         assert_eq!(&raw[used..], b"AUDIO");
         assert!(split_headers(b"HTTP/1.1 200 OK\r\nX: y").is_none(), "還沒讀完標頭");
+        // 轉址：只讀到 302 那一段時要等，不能把下一個回應的標頭當成音訊
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://b/\r\n\r\n";
+        assert!(split_headers(redirect).is_none(), "302 之後還有標頭");
+        assert!(split_headers(&[&redirect[..], b"HT"].concat()).is_none());
+        let full = [&redirect[..], b"ICY 200 OK\r\nicy-metaint: 8\r\ncontent-type: audio/mpeg\r\n\r\nAUDIO"].concat();
+        let (h, used) = split_headers(&full).unwrap().unwrap();
+        assert_eq!(h.metaint, Some(8), "用最後一個回應的標頭");
+        assert_eq!(&full[used..], b"AUDIO");
+        assert!(split_headers(&[&redirect[..], b"garbage!"].concat()).unwrap().is_err());
         assert!(split_headers(b"\xff\xfb\x90\x00\x00\x00").unwrap().is_err(), "沒有標頭");
     }
 
@@ -682,7 +718,7 @@ mod tests {
             }
         }
         let mut sink = Vec::new();
-        relay(Slow { data: body, pos: 0, opts: Some(opts) }, &mut sink, "測試台".into()).unwrap();
+        relay(Slow { data: body, pos: 0, opts: Some(opts) }, &mut sink, "測試台".into(), next_generation()).unwrap();
         assert_eq!(sink, b"111122223333", "交給 ffmpeg 的不含標題區塊");
         let st = status();
         assert!(!st.recording);

@@ -57,7 +57,8 @@ fn number(tag: Option<&Tag>, key: &ItemKey) -> Option<i32> {
 
 /// 年份欄常存完整日期（「2020-05-01」、「2020-05」）；取開頭的四位數。
 fn year(tag: Option<&Tag>) -> Option<i32> {
-    let raw = tag.and_then(|t| t.get_string(&ItemKey::Year))?.trim();
+    // APE 用 Year；Vorbis 有 YEAR 也有 DATE；MP4（©day）、RIFF INFO（ICRD）只有錄音日期。
+    let raw = tag.and_then(|t| t.get_string(&ItemKey::Year).or_else(|| t.get_string(&ItemKey::RecordingDate)))?.trim();
     let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.len() < 4 { return None; }
     digits[..4].parse::<i32>().ok().filter(|n| *n > 0)
@@ -82,6 +83,48 @@ fn current_fields(tag: Option<&Tag>) -> TagEdit {
         bpm: bpm(tag),
         ..Default::default()
     }
+}
+
+/// ID3v2 檔案直接讀影格（見 id3edit.rs 為什麼不用通用 Tag）。
+fn id3_fields(t: &lofty::id3::v2::ID3v2Tag) -> TagEdit {
+    use crate::id3edit as id3;
+    let (track_number, track_total) = id3::pair(t, "TRCK");
+    let (disc_number, disc_total) = id3::pair(t, "TPOS");
+    TagEdit {
+        title: id3::text(t, "TIT2"),
+        artist: id3::text(t, "TPE1"),
+        album: id3::text(t, "TALB"),
+        genre: id3::text(t, "TCON"),
+        album_artist: id3::text(t, "TPE2"),
+        composer: id3::text(t, "TCOM"),
+        comment: id3::comment(t),
+        lyrics: id3::lyrics(t),
+        year: id3::year(t),
+        track_number,
+        track_total,
+        disc_number,
+        disc_total,
+        bpm: id3::text(t, "TBPM").trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| n.round() as i32),
+        ..Default::default()
+    }
+}
+
+/// 把讀到的欄位套進 edit（不動 song_id、唯讀原因這些）。
+fn apply_fields(edit: &mut TagEdit, f: TagEdit) {
+    edit.title = f.title;
+    edit.artist = f.artist;
+    edit.album = f.album;
+    edit.genre = f.genre;
+    edit.album_artist = f.album_artist;
+    edit.composer = f.composer;
+    edit.comment = f.comment;
+    edit.lyrics = f.lyrics;
+    edit.year = f.year;
+    edit.track_number = f.track_number;
+    edit.track_total = f.track_total;
+    edit.disc_number = f.disc_number;
+    edit.disc_total = f.disc_total;
+    edit.bpm = f.bpm;
 }
 
 fn bpm(tag: Option<&Tag>) -> Option<i32> {
@@ -115,24 +158,21 @@ pub fn read(song: &Song) -> TagEdit {
         }
     };
     edit.tag_format = Some(tag_type_name(tagged.primary_tag_type()).into());
-    let tag = tagged.primary_tag();
-    if let Some(t) = tag {
-        edit.title = text(tag, &ItemKey::TrackTitle);
-        edit.artist = text(tag, &ItemKey::TrackArtist);
-        edit.album = text(tag, &ItemKey::AlbumTitle);
-        edit.genre = text(tag, &ItemKey::Genre);
-        edit.year = year(tag).or(song.year);
-        edit.track_number = number(tag, &ItemKey::TrackNumber);
-        edit.disc_number = number(tag, &ItemKey::DiscNumber);
-        edit.has_cover = t.pictures().iter().any(|p| p.pic_type() == PictureType::CoverFront) || !t.pictures().is_empty();
+    // 有沒有圖：看所有標籤（圖可能只放在次要標籤）
+    edit.has_cover = tagged.tags().iter().any(|t| !t.pictures().is_empty());
+    if tagged.primary_tag_type() == lofty::TagType::ID3v2 {
+        match crate::id3edit::load(&song.path) {
+            Ok(Some(t)) => apply_fields(&mut edit, id3_fields(&t)),
+            // 沒有 ID3v2 標籤：欄位維持資料庫的值，寫入時會建一個新標籤
+            Ok(None) => {}
+            Err(e) => edit.read_only_reason = Some(e),
+        }
+        return edit;
     }
-    edit.album_artist = text(tag, &ItemKey::AlbumArtist);
-    edit.composer = text(tag, &ItemKey::Composer);
-    edit.comment = text(tag, &ItemKey::Comment);
-    edit.lyrics = text(tag, &ItemKey::Lyrics);
-    edit.track_total = number(tag, &ItemKey::TrackTotal);
-    edit.disc_total = number(tag, &ItemKey::DiscTotal);
-    edit.bpm = bpm(tag);
+    // 有主要標籤就以檔案為準（沒有的欄位就是空的）；沒有標籤才用資料庫的值顯示
+    if tagged.primary_tag().is_some() {
+        apply_fields(&mut edit, current_fields(tagged.primary_tag()));
+    }
     edit
 }
 
@@ -193,6 +233,9 @@ fn set_pair(tag: &mut Tag, number_key: ItemKey, total_key: ItemKey, number: Opti
 /// 把編輯內容寫進檔案的主要標籤。空字串＝移除那一欄。歌詞保留換行，不 trim 內文。
 pub fn write(path: &str, edit: &TagEdit) -> Result<(), String> {
     validate(edit)?;
+    if crate::id3edit::is_id3v2_file(path) {
+        return write_id3v2(path, edit);
+    }
     let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
     if tagged.primary_tag().is_none() {
         let kind = tagged.primary_tag_type();
@@ -222,7 +265,21 @@ pub fn write(path: &str, edit: &TagEdit) -> Result<(), String> {
         }
     }
     if edit.year != old.year {
-        set_number(tag, ItemKey::Year, edit.year);
+        // 年份放在哪一欄依格式不同；寫不進去就回錯誤，不讓資料庫跟檔案對不上。
+        let keys: &[ItemKey] = match tag.tag_type() {
+            lofty::TagType::APE => &[ItemKey::Year],
+            // Vorbis 通用的是 DATE；原本有 YEAR 就一起改，免得兩個值不一樣
+            lofty::TagType::VorbisComments => if tag.get_string(&ItemKey::Year).is_some() { &[ItemKey::RecordingDate, ItemKey::Year] } else { &[ItemKey::RecordingDate] },
+            _ => &[ItemKey::RecordingDate],
+        };
+        for k in keys {
+            tag.remove_key(k);
+            if let Some(y) = edit.year.filter(|y| *y > 0) {
+                if !tag.insert_text(k.clone(), y.to_string()) {
+                    return Err("這個格式的標籤沒有年份欄，寫不進去".into());
+                }
+            }
+        }
     }
     // ID3v2（TRCK／TPOS）與 APE（Track／Disc）把「第幾首／共幾首」存在同一欄，寫成「3/12」；
     // lofty 0.9 轉換時不會自己合併，分開寫會讓總數蓋掉號碼。其他格式（Vorbis、MP4、RIFF INFO）分開存。
@@ -245,6 +302,41 @@ pub fn write(path: &str, edit: &TagEdit) -> Result<(), String> {
         set_number(tag, ItemKey::BPM, edit.bpm);
     }
     tagged.save_to_path(path).map_err(|e| format!("寫入標籤失敗：{e}"))
+}
+
+/// ID3v2：只換有變的影格，其他影格（TXXX、別家的 POPM、iTunNORM、圖片…）原樣保留。
+fn write_id3v2(path: &str, edit: &TagEdit) -> Result<(), String> {
+    use crate::id3edit as id3;
+    crate::id3edit::modify(path, |t| {
+        let old = id3_fields(t);
+        for (id, new, was) in [
+            ("TIT2", &edit.title, &old.title),
+            ("TPE1", &edit.artist, &old.artist),
+            ("TALB", &edit.album, &old.album),
+            ("TCON", &edit.genre, &old.genre),
+            ("TPE2", &edit.album_artist, &old.album_artist),
+            ("TCOM", &edit.composer, &old.composer),
+        ] {
+            if new.trim() != was.trim() {
+                id3::set_text(t, id, new)?;
+            }
+        }
+        if edit.comment.trim() != old.comment.trim() { id3::set_comment(t, &edit.comment)?; }
+        if edit.lyrics != old.lyrics { id3::set_lyrics(t, &edit.lyrics)?; }
+        if edit.year != old.year {
+            id3::set_text(t, "TDRC", &edit.year.filter(|y| *y > 0).map(|y| y.to_string()).unwrap_or_default())?;
+        }
+        if (edit.track_number, edit.track_total) != (old.track_number, old.track_total) {
+            id3::set_pair(t, "TRCK", edit.track_number, edit.track_total)?;
+        }
+        if (edit.disc_number, edit.disc_total) != (old.disc_number, old.disc_total) {
+            id3::set_pair(t, "TPOS", edit.disc_number, edit.disc_total)?;
+        }
+        if edit.bpm != old.bpm {
+            id3::set_text(t, "TBPM", &edit.bpm.filter(|b| *b > 0).map(|b| b.to_string()).unwrap_or_default())?;
+        }
+        Ok(())
+    })
 }
 
 /// 讀圖檔，確認是 JPEG 或 PNG 而且解得開。回傳 (MIME, 原始位元組)。其他格式先轉成 JPEG。
@@ -278,19 +370,40 @@ pub fn set_cover(path: &str, mime: MimeType, data: Vec<u8>) -> Result<(), String
     if size > COVER_FILE_LIMIT {
         return Err("這個檔案超過 50 MB；掃描時含嵌入封面的大檔會被安全檢查拒絕入庫，所以不寫進去。可以改在同一個資料夾放 cover.jpg".into());
     }
+    if crate::id3edit::is_id3v2_file(path) {
+        return crate::id3edit::modify(path, |t| {
+            crate::id3edit::remove_pictures(t, Some(PictureType::CoverFront));
+            crate::id3edit::insert_picture(t, Picture::new_unchecked(PictureType::CoverFront, mime, None, data));
+            Ok(())
+        }).map_err(|e| format!("寫入封面失敗：{e}"));
+    }
     let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
     if tagged.primary_tag().is_none() {
         let kind = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(kind));
     }
     let tag = tagged.primary_tag_mut().ok_or("這個檔案沒有可寫入的標籤")?;
-    tag.remove_picture_type(PictureType::CoverFront);
+    if tag.tag_type() == lofty::TagType::MP4ilst {
+        // MP4 的圖沒有種類（讀出來都是「其他」），只刪正面封面會留下舊圖；換封面就全部換掉。
+        let kinds: Vec<PictureType> = tag.pictures().iter().map(|p| p.pic_type()).collect();
+        for k in kinds { tag.remove_picture_type(k); }
+    } else {
+        tag.remove_picture_type(PictureType::CoverFront);
+    }
     tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, mime, None, data));
     tagged.save_to_path(path).map_err(|e| format!("寫入封面失敗：{e}"))
 }
 
 /// 移除所有嵌入圖片。回傳移除了幾張。
 pub fn remove_cover(path: &str) -> Result<usize, String> {
+    if crate::id3edit::is_id3v2_file(path) {
+        let mut removed = 0;
+        let has = crate::id3edit::load(path)?.is_some_and(|t| !crate::id3edit::pictures(&t).is_empty());
+        if has {
+            crate::id3edit::modify(path, |t| { removed = crate::id3edit::remove_pictures(t, None); Ok(()) })?;
+        }
+        return Ok(removed);
+    }
     let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
     let mut removed = 0;
     let types: Vec<lofty::TagType> = tagged.tags().iter().map(|t| t.tag_type()).collect();

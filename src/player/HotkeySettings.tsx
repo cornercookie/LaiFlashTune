@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ACTIONS, comboFromEvent, findConflicts, globalComboProblem, isMediaKey, prettyCombo, type Hotkeys, type Scope } from './hotkeys';
+import { ACTIONS, FIXED_LOCAL, comboFromEvent, findConflicts, globalComboProblem, isMediaKey, prettyCombo, type Hotkeys, type Scope } from './hotkeys';
 
 /**
  * 快捷鍵設定（P2-6）。按「設定」後按下要用的組合鍵；Esc 取消。
@@ -24,6 +24,8 @@ export function HotkeySettings({ hotkeys, globalFailed, onChange }: {
       const combo = comboFromEvent(e);
       if (!combo) return;
       if (isMediaKey(combo)) { setNote('媒體鍵交給系統媒體控制處理，不能設成快捷鍵'); setCapture(null); return; }
+      // Enter、Delete、Ctrl+F 是固定按鍵；設成本機快捷鍵會搶走它們原本的作用
+      if (capture.scope === 'local' && FIXED_LOCAL[combo]) { setNote(`${prettyCombo(combo)} 固定用來「${FIXED_LOCAL[combo]}」，不能設成別的動作`); setCapture(null); return; }
       if (capture.scope === 'global') {
         const problem = globalComboProblem(combo);
         if (problem) { setNote(problem); setCapture(null); return; }

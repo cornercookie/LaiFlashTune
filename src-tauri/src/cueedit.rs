@@ -12,9 +12,10 @@ use crate::scanner::cue::{parse_cue_file, CueSheet, CueTrack};
 /// 分軌點離其他分軌點、檔頭、檔尾至少要這麼遠。
 pub const MIN_GAP_MS: i64 = 1000;
 
-/// 毫秒換成 CUE 的 mm:ss:ff（每秒 75 格）。
+/// 毫秒換成 CUE 的 mm:ss:ff（每秒 75 格）。四捨五入到最近的格，跟解析器（也是四捨五入）對稱，
+/// 讀進來再寫出去 INDEX 不會漂移。
 pub fn msf(ms: i64) -> String {
-    let frames_total = (ms.max(0) as i128 * 75 / 1000) as i64;
+    let frames_total = ((ms.max(0) as i128 * 75 + 500) / 1000) as i64;
     let (m, rest) = (frames_total / (75 * 60), frames_total % (75 * 60));
     format!("{:02}:{:02}:{:02}", m, rest / 75, rest % 75)
 }
@@ -33,7 +34,18 @@ fn file_type(file: &str) -> &'static str {
 }
 
 /// 把 CueSheet 寫成文字（不含 BOM）。
-pub fn render(sheet: &CueSheet) -> String {
+/// FILE 要寫的字串：音檔在 .cue 同一個資料夾（或底下）就寫相對路徑，整個資料夾搬家後 .cue 還能用。
+fn file_ref(sheet: &CueSheet, cue_path: &Path) -> String {
+    let file = Path::new(&sheet.file_path);
+    if let Some(dir) = cue_path.parent() {
+        if let Ok(rel) = file.strip_prefix(dir) {
+            return rel.to_string_lossy().into_owned();
+        }
+    }
+    sheet.file_path.clone()
+}
+
+pub fn render(sheet: &CueSheet, cue_path: &Path) -> String {
     let mut out = String::new();
     if let Some(g) = sheet.tracks.first().and_then(|t| t.genre.clone()) {
         out.push_str(&format!("REM GENRE {}\r\n", quote(&g)));
@@ -47,7 +59,7 @@ pub fn render(sheet: &CueSheet) -> String {
     if let Some(t) = &sheet.sheet_title {
         out.push_str(&format!("TITLE {}\r\n", quote(t)));
     }
-    out.push_str(&format!("FILE {} {}\r\n", quote(&sheet.file_path), file_type(&sheet.file_path)));
+    out.push_str(&format!("FILE {} {}\r\n", quote(&file_ref(sheet, cue_path)), file_type(&sheet.file_path)));
     for (i, t) in sheet.tracks.iter().enumerate() {
         out.push_str(&format!("  TRACK {:02} AUDIO\r\n", i + 1));
         if let Some(title) = &t.title {
@@ -128,7 +140,7 @@ pub fn save(sheet: &CueSheet, cue_path: &Path) -> Result<Option<PathBuf>, String
         }
     }
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice(render(sheet).as_bytes());
+    bytes.extend_from_slice(render(sheet, cue_path).as_bytes());
     let tmp = PathBuf::from(format!("{}.tmp", cue_path.to_string_lossy()));
     std::fs::write(&tmp, &bytes).map_err(|e| format!("寫 .cue 失敗：{e}"))?;
     std::fs::rename(&tmp, cue_path).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("寫 .cue 失敗：{e}") })?;
@@ -137,6 +149,12 @@ pub fn save(sheet: &CueSheet, cue_path: &Path) -> Result<Option<PathBuf>, String
 
 /// 讀既有的 .cue 並確認它指向 `audio_path`。
 pub fn load_for(cue_path: &Path, audio_path: &Path) -> Result<CueSheet, String> {
+    // 解析器碰到好幾個 FILE 只留最後一個；這種 .cue 改了會弄丟其他檔案的對應，不改。
+    let raw = std::fs::read(cue_path).map_err(|e| format!("讀不了 {}：{e}", cue_path.display()))?;
+    let files = String::from_utf8_lossy(&raw).lines().filter(|l| l.trim_start().to_ascii_uppercase().starts_with("FILE ")).count();
+    if files > 1 {
+        return Err(format!("{} 對應好幾個音檔，這裡只改單一音檔的 .cue", cue_path.display()));
+    }
     let sheet = parse_cue_file(cue_path).map_err(|e| format!("讀不了 {}：{e}", cue_path.display()))?;
     let target = cue_path.parent().unwrap_or(Path::new("")).join(&sheet.file_path);
     let same = target.to_string_lossy().to_lowercase() == audio_path.to_string_lossy().to_lowercase()
@@ -158,8 +176,17 @@ mod tests {
     fn msf_format() {
         assert_eq!(msf(0), "00:00:00");
         assert_eq!(msf(1000), "00:01:00");
-        assert_eq!(msf(61_500), "01:01:37");
+        assert_eq!(msf(61_500), "01:01:38", "61.5 秒＝4612.5 格，四捨五入");
         assert_eq!(msf(3_600_000), "60:00:00");
+    }
+
+    #[test]
+    fn every_frame_survives_parse_then_write() {
+        for f in 0..(75 * 5) {
+            let s = format!("{:02}:{:02}:{:02}", f / 4500, (f / 75) % 60, f % 75);
+            let ms = crate::scanner::cue::parse_msf(&s).unwrap();
+            assert_eq!(msf(ms), s, "第 {f} 格");
+        }
     }
 
     #[test]

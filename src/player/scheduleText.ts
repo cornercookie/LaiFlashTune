@@ -1,5 +1,8 @@
 import type { ScheduleAction, ScheduleTrigger } from '../types.ts';
 
+/** 鬧鐘漸增到的預設音量（排程編輯器、說明文字與執行時都用這個）。 */
+export const ALARM_VOLUME = 0.6;
+
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 
 /** 觸發條件的一句話說明（P3-4）。 */
@@ -19,7 +22,7 @@ export function describeAction(a: ScheduleAction, playlistName: (id: number) => 
     case 'next': return '下一首';
     case 'pause': return '暫停';
     case 'resume': return '繼續播放';
-    case 'playPlaylist': return `播放「${playlistName(a.playlistId)}」${a.shuffle ? '（隨機）' : ''}${a.alarm ? `，音量從 10% 在 ${a.rampSeconds ?? 60} 秒內漸增到 ${Math.round((a.volume ?? 0.7) * 100)}%` : ''}`;
+    case 'playPlaylist': return `播放「${playlistName(a.playlistId)}」${a.shuffle ? '（隨機）' : ''}${a.alarm ? `，音量從 10% 在 ${a.rampSeconds ?? 60} 秒內漸增到 ${Math.round((a.volume ?? ALARM_VOLUME) * 100)}%` : ''}`;
     case 'playSong': return `播放一首歌${a.alarm ? '（漸增音量）' : ''}`;
     case 'volume': return `音量調到 ${Math.round(a.volume * 100)}%${a.fadeSeconds ? `（${a.fadeSeconds} 秒漸變）` : ''}`;
     case 'recordStart': return '開始錄目前的電台';

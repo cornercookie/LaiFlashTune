@@ -71,7 +71,8 @@ export const deletePlaylist = (id: number) => invokeCmd('delete_playlist_cmd', {
 export const addSongToPlaylist = (item: NewPlaylistItem) => invokeCmd<number>('add_song_to_playlist_cmd', { item });
 export const listPlaylistItems = (playlistId: number) =>
   invokeCmd<PlaylistItem[]>('list_playlist_items_cmd', { playlistId });
-export const removeFromPlaylist = (itemId: number) => invokeCmd('remove_from_playlist_cmd', { itemId });
+/** playlistId 有給時，後端會確認項目真的在這個歌單（防止畫面還停在舊歌單時刪到別的歌單）。 */
+export const removeFromPlaylist = (itemId: number, playlistId?: number) => invokeCmd('remove_from_playlist_cmd', { itemId, playlistId: playlistId ?? null });
 export const updatePlaylistOrder = (playlistId: number, itemIds: number[]) =>
   invokeCmd('update_playlist_order_cmd', { update: { playlist_id: playlistId, item_ids: itemIds } satisfies PlaylistOrderUpdate });
 

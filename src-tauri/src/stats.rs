@@ -59,7 +59,7 @@ pub fn library_stats(conn: &rusqlite::Connection, top: i64, months: i64) -> rusq
         "SELECT artist, COUNT(*), coalesce(SUM(play_count), 0) FROM songs WHERE {LIB} AND coalesce(artist, '') <> ''
          GROUP BY artist HAVING SUM(play_count) > 0 ORDER BY 3 DESC, 1 ASC LIMIT ?1"), top)?;
     let top_albums = counts(conn, &format!(
-        "SELECT album || CASE WHEN coalesce(album_artist, artist, '') <> '' THEN ' — ' || coalesce(nullif(album_artist, ''), artist) ELSE '' END,
+        "SELECT album || CASE WHEN coalesce(nullif(album_artist, ''), artist, '') <> '' THEN ' — ' || coalesce(nullif(album_artist, ''), artist) ELSE '' END,
                 COUNT(*), coalesce(SUM(play_count), 0)
          FROM songs WHERE {LIB} AND coalesce(album, '') <> ''
          GROUP BY album, coalesce(nullif(album_artist, ''), artist) HAVING SUM(play_count) > 0 ORDER BY 3 DESC, 1 ASC LIMIT ?1"), top)?;

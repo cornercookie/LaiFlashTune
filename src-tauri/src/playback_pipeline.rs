@@ -6898,6 +6898,8 @@ fn prepare_track_with_pcm_limit(path: &str, cue: CuePlaybackInfo, song_id: i64, 
 }
 
 fn prepare_track_for_request(path: &str, cue: CuePlaybackInfo, song_id: i64, seq: u64, token: u64, rg_track_gain: Option<f32>, rg_track_peak: Option<f32>, rg_album_gain: Option<f32>, rg_album_peak: Option<f32>, silence_removal: bool, pcm_limit: usize, cancelled: Option<&Arc<AtomicBool>>, reserved_slot: Option<Arc<crate::player::PcmCaptureSlot>>) -> Result<PreparedTrack, String> {
+    // P3-6：MIDI 先合成（可能要好幾秒），不算進準備逾時
+    crate::midi::prerender(cue.physical_path(path))?;
     if let Some(slot) = &reserved_slot {
         slot.begin_native_preparation(Instant::now());
     }

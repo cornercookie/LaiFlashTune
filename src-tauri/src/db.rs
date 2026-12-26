@@ -883,9 +883,10 @@ pub fn similar_playlist_items(conn: &rusqlite::Connection, playlist_id: i64) -> 
         };
         for item in list {
             let d = item.song.as_ref().map(|s| s.duration_ms).unwrap_or(0);
-            let last = cluster.last().and_then(|i| i.song.as_ref()).map(|s| s.duration_ms);
-            if let Some(prev) = last {
-                if d - prev > 2000 { flush(&mut cluster); }
+            // 跟這一組的第一首比，不是跟前一首比：0、1.9、3.8 秒不能串成一組（頭尾差超過 2 秒）
+            let first = cluster.first().and_then(|i| i.song.as_ref()).map(|s| s.duration_ms);
+            if let Some(f) = first {
+                if d - f > 2000 { flush(&mut cluster); }
             }
             cluster.push(item);
         }

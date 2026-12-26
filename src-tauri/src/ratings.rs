@@ -76,8 +76,10 @@ pub fn popm_value(stars: i32) -> u8 {
 }
 
 /// POPM 內容：Latin-1 email、0 結尾、評分一個位元組。播放次數欄位可以省略（ID3v2.4 規格 4.17）。
+pub const POPM_EMAIL: &str = "SonicLedger";
+
 pub fn popm_bytes(stars: i32) -> Vec<u8> {
-    let mut v = b"SonicLedger".to_vec();
+    let mut v = POPM_EMAIL.as_bytes().to_vec();
     v.push(0);
     v.push(popm_value(stars));
     v
@@ -86,6 +88,11 @@ pub fn popm_bytes(stars: i32) -> Vec<u8> {
 /// 把評分寫進檔案標籤：MP3 等 ID3v2 寫 POPM；FLAC／Ogg 的 Vorbis Comment 寫 `RATING`（0–100）。
 /// 其他標籤格式回傳錯誤，由呼叫端逐一列出。None 是清除。
 pub fn write_rating_tag(path: &str, rating: Option<i32>) -> Result<(), String> {
+    if crate::id3edit::is_id3v2_file(path) {
+        // 只換自己（SonicLedger）的 POPM；別的播放器寫的 POPM 與其他影格原樣保留（見 id3edit.rs）
+        let value = rating.filter(|r| *r > 0).map(popm_value);
+        return crate::id3edit::modify(path, |t| crate::id3edit::set_popm(t, POPM_EMAIL, value));
+    }
     let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗: {e}"))?;
     let tag_type = tagged.primary_tag_type();
     if !matches!(tag_type, TagType::ID3v2 | TagType::VorbisComments) {
@@ -107,22 +114,29 @@ pub fn write_rating_tag(path: &str, rating: Option<i32>) -> Result<(), String> {
     Ok(())
 }
 
+fn stars_from_popm(v: u8) -> i32 {
+    match v {
+        0 => 0,
+        1..=31 => 1,
+        32..=95 => 2,
+        96..=159 => 3,
+        160..=223 => 4,
+        _ => 5,
+    }
+}
+
 /// 讀回檔案裡的評分（測試與診斷用）：回傳星等。
 pub fn read_rating_tag(path: &str) -> Result<Option<i32>, String> {
+    if crate::id3edit::is_id3v2_file(path) {
+        return Ok(crate::id3edit::load(path)?.and_then(|t| crate::id3edit::popm(&t, POPM_EMAIL)).map(stars_from_popm));
+    }
     let tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗: {e}"))?;
     let Some(tag) = tagged.primary_tag() else { return Ok(None) };
     let Some(item) = tag.get_item_ref(&ItemKey::Popularimeter) else { return Ok(None) };
     Ok(match item.value() {
         ItemValue::Binary(bytes) => {
             let at = bytes.iter().position(|b| *b == 0).map(|i| i + 1);
-            at.and_then(|i| bytes.get(i)).map(|v| match *v {
-                0 => 0,
-                1..=31 => 1,
-                32..=95 => 2,
-                96..=159 => 3,
-                160..=223 => 4,
-                _ => 5,
-            })
+            at.and_then(|i| bytes.get(i)).map(|v| stars_from_popm(*v))
         }
         ItemValue::Text(t) => t.trim().parse::<i32>().ok().map(|n| ((n + 10) / 20).clamp(0, 5)),
         _ => None,

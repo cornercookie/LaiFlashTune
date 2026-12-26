@@ -197,15 +197,15 @@ fn set(tag: &mut Tag, key: ItemKey, mp4_name: &str, value: Option<String>) {
 
 /// 寫 ReplayGain 標籤。`album` 是 None 時移除專輯值（只算單首時不留舊的專輯值，避免兩組對不上）。
 pub fn write_tags(path: &str, track: &Gain, album: Option<&Gain>) -> Result<(), String> {
+    if crate::id3edit::is_id3v2_file(path) {
+        return write_id3v2(path, track, album);
+    }
     let mut tagged = lofty::read_from_path(path).map_err(|e| format!("讀取標籤失敗：{e}"))?;
     if tagged.primary_tag().is_none() {
         let kind = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(kind));
     }
     let opus = is_opus(path);
-    if tagged.primary_tag_type() == lofty::TagType::ID3v2 {
-        return write_id3v2(path, tagged.primary_tag().cloned().unwrap_or_else(|| Tag::new(lofty::TagType::ID3v2)), track, album);
-    }
     let tag = tagged.primary_tag_mut().ok_or("這個檔案沒有可寫入的標籤")?;
     set(tag, ItemKey::ReplayGainTrackGain, "REPLAYGAIN_TRACK_GAIN", Some(format!("{:.2} dB", track.gain_db)));
     set(tag, ItemKey::ReplayGainTrackPeak, "REPLAYGAIN_TRACK_PEAK", Some(format!("{:.6}", track.peak)));
@@ -286,29 +286,24 @@ pub fn compute(songs: &[crate::models::Song], with_album: bool) -> Vec<(crate::m
 
 /// ID3v2 要寫成 TXXX（描述＝REPLAYGAIN_TRACK_GAIN 等）。lofty 0.9 從通用標籤轉換時會把這幾個鍵當成
 /// 不合法的影格 ID 而寫入失敗，所以這裡直接組 ID3v2 標籤：其他欄位照通用標籤轉換，ReplayGain 另外插 TXXX。
-fn write_id3v2(path: &str, mut generic: Tag, track: &Gain, album: Option<&Gain>) -> Result<(), String> {
-    use lofty::id3::v2::{EncodedTextFrame, Frame, FrameFlags, FrameValue, ID3v2Tag};
-    use lofty::TagExt;
-    for k in [ItemKey::ReplayGainTrackGain, ItemKey::ReplayGainTrackPeak, ItemKey::ReplayGainAlbumGain, ItemKey::ReplayGainAlbumPeak] {
-        generic.remove_key(&k);
-    }
-    let mut id3: ID3v2Tag = generic.into();
-    let mut put = |desc: &str, value: String| -> Result<(), String> {
-        let frame = Frame::new(
-            "TXXX",
-            FrameValue::UserText(EncodedTextFrame { encoding: lofty::TextEncoding::UTF8, description: desc.into(), content: value }),
-            FrameFlags::default(),
-        ).map_err(|e| e.to_string())?;
-        id3.insert(frame);
+fn write_id3v2(path: &str, track: &Gain, album: Option<&Gain>) -> Result<(), String> {
+    // 直接改 TXXX 影格，其他影格不動（通用 Tag 寫回 ID3v2 會弄壞「3/12」、斜線與別的 TXXX，見 id3edit.rs）
+    use crate::id3edit as id3;
+    id3::modify(path, |t| {
+        id3::set_user_text(t, "REPLAYGAIN_TRACK_GAIN", Some(format!("{:.2} dB", track.gain_db)))?;
+        id3::set_user_text(t, "REPLAYGAIN_TRACK_PEAK", Some(format!("{:.6}", track.peak)))?;
+        match album {
+            Some(a) => {
+                id3::set_user_text(t, "REPLAYGAIN_ALBUM_GAIN", Some(format!("{:.2} dB", a.gain_db)))?;
+                id3::set_user_text(t, "REPLAYGAIN_ALBUM_PEAK", Some(format!("{:.6}", a.peak)))?;
+            }
+            None => {
+                id3::set_user_text(t, "REPLAYGAIN_ALBUM_GAIN", None)?;
+                id3::set_user_text(t, "REPLAYGAIN_ALBUM_PEAK", None)?;
+            }
+        }
         Ok(())
-    };
-    put("REPLAYGAIN_TRACK_GAIN", format!("{:.2} dB", track.gain_db))?;
-    put("REPLAYGAIN_TRACK_PEAK", format!("{:.6}", track.peak))?;
-    if let Some(a) = album {
-        put("REPLAYGAIN_ALBUM_GAIN", format!("{:.2} dB", a.gain_db))?;
-        put("REPLAYGAIN_ALBUM_PEAK", format!("{:.6}", a.peak))?;
-    }
-    id3.save_to_path(path).map_err(|e| format!("寫入失敗：{e}"))
+    }).map_err(|e| format!("寫入失敗：{e}"))
 }
 
 #[cfg(test)]

@@ -20,17 +20,28 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
   const [countdown, setCountdown] = useState<number | null>(null);
   const [editExt, setEditExt] = useState<ExternalEncoder[] | null>(null);
   const batchRef = useRef<number | null>(null);
+  // 後端開好工作就會發事件，可能比 convertStart 回傳批號還早到；這段時間的事件先存著，拿到批號再補上
+  const startingRef = useRef(false);
+  const earlyRef = useRef<{ progress: ConvertProgress[]; done: ConvertSummary[] }>({ progress: [], done: [] });
   const shutdownRef = useRef(false);
   shutdownRef.current = shutdownAfter;
+
+  function finish(s: ConvertSummary) {
+    if (s.batch !== batchRef.current) return;
+    setSummary(s); setBatch(null); batchRef.current = null;
+    if (shutdownRef.current && !s.cancelled) setCountdown(SHUTDOWN_SECONDS);
+  }
 
   useEffect(() => { convertInfo().then((i) => { setInfo(i); setO((cur) => ({ ...cur, workers: i.defaultWorkers })); }).catch((e) => setError(String(e))); }, []);
   useEffect(() => {
     const offs = [
-      onConvertProgress((p) => { if (p.batch === batchRef.current) setRows((cur) => ({ ...cur, [p.index]: p })); }),
+      onConvertProgress((p) => {
+        if (startingRef.current) { earlyRef.current.progress.push(p); return; }
+        if (p.batch === batchRef.current) setRows((cur) => ({ ...cur, [p.index]: p }));
+      }),
       onConvertDone((s) => {
-        if (s.batch !== batchRef.current) return;
-        setSummary(s); setBatch(null); batchRef.current = null;
-        if (shutdownRef.current && !s.cancelled) setCountdown(SHUTDOWN_SECONDS);
+        if (startingRef.current) { earlyRef.current.done.push(s); return; }
+        finish(s);
       }),
     ];
     return () => { offs.forEach((p) => p.then((off) => off())); };
@@ -65,10 +76,21 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
 
   const start = async () => {
     setError(''); setSummary(null); setRows({});
+    earlyRef.current = { progress: [], done: [] };
+    startingRef.current = true;
     try {
       const [b] = await convertStart(songs.filter((s) => s.id > 0).map((s) => s.id), o);
       batchRef.current = b; setBatch(b);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      const early = earlyRef.current;
+      startingRef.current = false;
+      const mine = early.progress.filter((p) => p.batch === b);
+      if (mine.length) setRows((cur) => { const next = { ...cur }; for (const p of mine) next[p.index] = p; return next; });
+      const done = early.done.find((d) => d.batch === b);
+      if (done) finish(done);
+    } catch (e) {
+      startingRef.current = false;
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   return (

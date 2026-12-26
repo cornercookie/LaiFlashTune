@@ -827,13 +827,17 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
   const [form, setForm] = useState<TagEdit | null>(null);
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
-  const reload = (id: number) => readTags(id).then(setForm).catch((e) => setMsg(String(e)));
+  // 切歌時舊的讀取結果晚回來不能蓋掉新歌的表單；表單一律帶著自己的 song_id
+  const currentId = useRef<number | null>(null);
+  currentId.current = song?.id ?? null;
+  const reload = (id: number) => readTags(id).then((f) => { if (currentId.current === id) setForm(f); }).catch((e) => { if (currentId.current === id) setMsg(String(e)); });
   useEffect(() => {
     setMsg('');
-    if (!song) { setForm(null); return; }
+    setForm(null);
+    if (!song) return;
     void reload(song.id);
   }, [song?.id]);
-  if (!song || !form) return <div className="p-6 text-sm text-[#8a847a]">先在清單選一首歌，再改標籤。{msg && <span className="block mt-2 text-[#e23b2f]">{msg}</span>}</div>;
+  if (!song || !form || form.song_id !== song.id) return <div className="p-6 text-sm text-[#8a847a]">先在清單選一首歌，再改標籤。{msg && <span className="block mt-2 text-[#e23b2f]">{msg}</span>}</div>;
   const readOnly = !!form.read_only_reason;
   const setText = (k: (typeof TAG_TEXT)[number]['key'] | 'lyrics', v: string) => setForm({ ...form, [k]: v });
   const setNum = (k: (typeof TAG_NUM)[number]['key'], v: string) => {
@@ -871,9 +875,11 @@ export function TagView({ song, onCoverChanged }: { song: Song | null; onCoverCh
           ))}
         </div>
         <button type="button" className="round w-auto px-3 text-xs" onClick={() => void run('偵測 BPM', async () => {
-          const bpm = await detectBpm(song.id);
+          const forId = song.id;
+          const bpm = await detectBpm(forId);
           if (bpm === null) return '偵測不到穩定的節奏，BPM 沒有改';
-          setForm((cur) => (cur ? { ...cur, bpm } : cur));
+          // 偵測中途切了歌就不要套到另一首的表單
+          setForm((cur) => (cur && cur.song_id === forId ? { ...cur, bpm } : cur));
           return `偵測到 ${bpm} BPM，按「寫入標籤」才會存進檔案`;
         })}>偵測 BPM</button>
         <label className="block text-sm">內嵌歌詞

@@ -325,6 +325,10 @@ pub fn from_legacy(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlite::R
             (FieldType::Text, "!=") => "neq",
             (_, ">") if ty != FieldType::Text => "gt",
             (_, "<") if ty != FieldType::Text => "lt",
+            // 數字的「等於」換成「介於 v 到 v」（舊版支援 play_count = 0 這類規則）
+            (FieldType::Number, "=") => "between",
+            // 數字的「不等於」新規格沒有對應；略過會變成「全部歌曲」，所以不換算，回錯誤讓使用者重設
+            (FieldType::Number, "!=") => return Err(bad_spec("這個智慧歌單的舊規則有「數字不等於」，新的規則編輯器沒有這個條件，請重新設定規則")),
             _ => continue,
         };
         let mut value = r.value.clone();
@@ -334,7 +338,8 @@ pub fn from_legacy(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlite::R
             value = value.chars().take(10).collect();
             if !is_date(&value) { continue; }
         }
-        rules.push(SmartRule { field: r.field.clone(), op: op.into(), value, value2: None });
+        let value2 = (op == "between").then(|| value.clone());
+        rules.push(SmartRule { field: r.field.clone(), op: op.into(), value, value2 });
     }
     let by_plays = legacy.iter().any(|r| r.field == "play_count");
     Ok(SmartSpec {
@@ -356,7 +361,17 @@ pub fn load_spec(conn: &rusqlite::Connection, playlist_id: i64) -> rusqlite::Res
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
         Err(e) => return Err(e),
     };
-    Ok(raw.and_then(|json| serde_json::from_str::<SmartSpec>(&json).ok()).and_then(|spec| validate(&spec).ok()))
+    let Some(json) = raw else { return Ok(None) };
+    // 有存規格卻讀不了（壞掉，或之後白名單變嚴）：不能退回舊版規則，舊版規則存新版時已經刪了，
+    // 退回去會變成「沒有規則＝整個曲庫」。回錯誤，畫面會說規則壞了。
+    match serde_json::from_str::<SmartSpec>(&json) {
+        Ok(spec) => validate(&spec).map(Some).map_err(|e| bad_spec(&format!("這個智慧歌單的規則讀不了（{e}），請重新設定規則"))),
+        Err(_) => Err(bad_spec("這個智慧歌單存的規則壞掉了，請重新設定規則")),
+    }
+}
+
+fn bad_spec(msg: &str) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(msg.to_string())))
 }
 
 /// 存規格：驗證過才寫入，並把這個歌單標成智慧歌單、清掉舊版規則表裡的列。
@@ -512,5 +527,20 @@ mod tests {
         let spec2 = spec_for(&conn2, pl2).unwrap();
         assert!(spec2.rules.is_empty());
         assert_eq!(spec2.sort.unwrap().field, "added_at");
+        // 數字「等於」換成介於 v～v；「不等於」不能默默略過（會變成整個曲庫）
+        let (conn3, pl3) = fixture();
+        add_smart_playlist_rule(&conn3, pl3, "play_count", "=", "0").unwrap();
+        assert_eq!(spec_for(&conn3, pl3).unwrap().rules, vec![SmartRule { field: "play_count".into(), op: "between".into(), value: "0".into(), value2: Some("0".into()) }]);
+        let (conn4, pl4) = fixture();
+        add_smart_playlist_rule(&conn4, pl4, "play_count", "!=", "0").unwrap();
+        assert!(spec_for(&conn4, pl4).is_err());
+    }
+
+    #[test]
+    fn corrupt_saved_spec_is_an_error_not_the_whole_library() {
+        let (conn, pl) = fixture();
+        conn.execute("UPDATE playlists SET smart_json = '{broken', is_smart = 1 WHERE id = ?1", [pl]).unwrap();
+        let err = spec_for(&conn, pl).unwrap_err().to_string();
+        assert!(err.contains("壞掉"), "{err}");
     }
 }

@@ -336,7 +336,7 @@ fn extract_quoted_string(s: &str) -> Option<String> {
 }
 
 /// 解析 MM:SS:FF 格式（75 幀/秒）為毫秒
-fn parse_msf(time_str: &str) -> Result<i64, CueParseError> {
+pub(crate) fn parse_msf(time_str: &str) -> Result<i64, CueParseError> {
     let parts: Vec<&str> = time_str.split(':').collect();
     if parts.len() != 3 {
         return Err(CueParseError::InvalidTimeFormat(time_str.to_string()));

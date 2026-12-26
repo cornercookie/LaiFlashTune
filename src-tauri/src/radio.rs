@@ -246,9 +246,10 @@ fn spawn_radio(
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "ffmpeg stdin"))?;
     let station = tauri::Url::parse(&req.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     // curl 被停掉時讀到結尾、ffmpeg 被停掉時寫入失敗，這條執行緒都會自己結束並把錄音檔收好
+    let generation = crate::radiorec::next_generation();
     std::thread::Builder::new()
         .name("radio-relay".into())
-        .spawn(move || { let _ = crate::radiorec::relay(out, to_decoder, station); })?;
+        .spawn(move || { let _ = crate::radiorec::relay(out, to_decoder, station, generation); })?;
     let decoder = ffmpeg
         .0
         .stdout

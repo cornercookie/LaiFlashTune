@@ -118,6 +118,13 @@ pub fn set_soundfont(path: Option<PathBuf>) {
     *loaded().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// 設定頁選好音色檔時用：已經讀過、檢查過的音色檔直接留著，第一次播放不用再讀一次。
+pub fn set_checked_soundfont(path: PathBuf, font: Arc<SoundFont>) {
+    let stamp = file_stamp(&path).ok();
+    *configured().lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+    *loaded().lock().unwrap_or_else(|e| e.into_inner()) = stamp.map(|stamp| LoadedFont { path, stamp, font });
+}
+
 pub fn soundfont_path() -> Option<PathBuf> {
     configured().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -202,6 +209,14 @@ fn cache_name(midi: &Path, midi_stamp: (u64, i64), font: &Path, font_stamp: (u64
 }
 
 fn prune_cache(dir: &Path, keep: usize) {
+    // 程式中途結束留下的 .tmp（超過一小時沒動）一併清掉
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for p in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tmp")) {
+            let old = std::fs::metadata(&p).and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3600);
+            if old { let _ = std::fs::remove_file(&p); }
+        }
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
         .filter_map(|e| e.ok())
@@ -218,10 +233,21 @@ fn prune_cache(dir: &Path, keep: usize) {
     }
 }
 
-/// 同一首同時只合成一次（預載與正式播放可能同時要）。
-fn render_lock() -> &'static Mutex<()> {
-    static CELL: OnceLock<Mutex<()>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(()))
+/// 同一首同時只合成一次（預載與正式播放可能同時要）；不同首各自合成，不互相等。
+fn render_lock(key: &str) -> Arc<Mutex<()>> {
+    static CELL: OnceLock<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut map = CELL.get_or_init(|| Mutex::new(Default::default())).lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(key.to_string()).or_default().clone()
+}
+
+/// 命中快取時把修改時間改成現在，清理時才是「最久沒用的先刪」。
+fn touch(path: &Path) {
+    if let Ok(f) = std::fs::File::options().append(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
 }
 
 /// 邊合成邊寫 WAV：記憶體只留一個區塊（30 分鐘的歌全部留著會要 600 MB 以上）。
@@ -297,8 +323,11 @@ pub fn rendered_in(dir: &Path, midi_path: &Path) -> Result<PathBuf, String> {
     let (font_path, font_stamp, font) = current_font()?;
     let midi_stamp = file_stamp(midi_path).map_err(|_| "讀不到 MIDI 檔".to_string())?;
     let target = dir.join(cache_name(midi_path, midi_stamp, &font_path, font_stamp));
-    let _guard = render_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let key = target.to_string_lossy().into_owned();
+    let lock = render_lock(&key);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if target.is_file() {
+        touch(&target);
         return Ok(target);
     }
     let bytes = read_limited(midi_path, MAX_MIDI_BYTES, " MIDI 檔")?;
@@ -313,6 +342,11 @@ pub fn rendered_in(dir: &Path, midi_path: &Path) -> Result<PathBuf, String> {
     })?;
     prune_cache(dir, CACHE_KEEP);
     Ok(target)
+}
+
+/// 準備播放前先合成（MIDI 才有事），讓合成時間不算進播放準備的 10 秒逾時。合成好就在快取裡，之後開檔直接用。
+pub fn prerender(path: &str) -> Result<(), String> {
+    playable_source(path).map(|_| ())
 }
 
 /// 播放管線開檔前呼叫：MIDI 換成合成好的 WAV，其他檔案原樣回傳。
@@ -522,10 +556,15 @@ mod tests {
         let cache = dir.path().join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let wav = rendered_in(&cache, &mid).unwrap();
-        let first = std::fs::metadata(&wav).unwrap().modified().unwrap();
-        // 第二次直接用快取
+        let rendered = std::fs::read(&wav).unwrap();
+        // 第二次直接用快取（不重新合成）：先在快取檔做記號，再要一次，記號還在
+        std::fs::write(&wav, b"CACHED").unwrap();
+        let before = std::fs::metadata(&wav).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
         assert_eq!(rendered_in(&cache, &mid).unwrap(), wav);
-        assert_eq!(std::fs::metadata(&wav).unwrap().modified().unwrap(), first);
+        assert_eq!(std::fs::read(&wav).unwrap(), b"CACHED");
+        assert!(std::fs::metadata(&wav).unwrap().modified().unwrap() > before, "命中時更新修改時間（清理時最久沒用的先刪）");
+        std::fs::write(&wav, &rendered).unwrap();
 
         // 合成出來的 WAV 用 symphonia 讀得回來
         use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};

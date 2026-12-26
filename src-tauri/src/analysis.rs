@@ -40,7 +40,8 @@ fn decode_symphonia(path: &str, start_ms: i64, max_ms: i64) -> Result<Mono, Stri
     let mut samples = Vec::with_capacity(limit.min(rate as usize * 600));
     let mut acc = 0.0f32;
     let mut n = 0usize;
-    for s in stream.by_ref() {
+    // 解到一半出錯不能當成檔尾（不然會用半首歌算 BPM）；回錯誤讓上層改用 ffmpeg
+    while let Some(s) = stream.next_checked().map_err(|e| format!("解碼中途出錯：{e:?}"))? {
         acc += s;
         n += 1;
         if n == ch {
@@ -98,7 +99,8 @@ pub fn for_each_chunk(path: &str, start_ms: i64, len_ms: i64, mut sink: impl FnM
         let limit = if len_ms > 0 { (rate as i64 * len_ms / 1000) as usize * ch } else { usize::MAX };
         let mut buf = Vec::with_capacity(4096 * ch);
         let mut taken = 0usize;
-        for s in stream.by_ref() {
+        // 解到一半出錯不能當成檔尾（不然 ReplayGain 會用半首歌算）；回錯誤讓下面改用 ffmpeg
+        while let Some(s) = stream.next_checked().map_err(|e| format!("解碼中途出錯：{e:?}"))? {
             buf.push(s);
             taken += 1;
             if buf.len() == 4096 * ch {

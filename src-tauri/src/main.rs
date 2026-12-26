@@ -33,6 +33,7 @@ mod radiorec;
 mod schedule;
 mod spectrum;
 mod midi;
+mod id3edit;
 mod playback_pipeline;
 mod prefetch_stream;
 

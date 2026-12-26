@@ -35,7 +35,7 @@ import { EqPanel, RadioView, SettingsView, TagView } from './Tools';
 import { BatchTagTools } from './BatchTagTools';
 import { BatchConvert } from './BatchConvert';
 import { ScheduleView } from './ScheduleView';
-import { rampSteps } from './scheduleText';
+import { ALARM_VOLUME, rampSteps } from './scheduleText';
 import { Spectrum } from './Spectrum';
 import { OutputBadge, OutputDeviceSelect, useAudioOutput } from './AudioOutput';
 import { SEED_VERSION, flatBands, mergeSeeds, parsePresets, type EqPreset, type PresetBind } from './eq';
@@ -376,7 +376,11 @@ export default function Shell() {
     setHasMore(false);
   };
 
+  // 快速切換頁籤時，比較晚回來的舊歌單結果不能蓋掉新的（不然 Delete 會用到舊歌單的項目）
+  const openSeqRef = useRef(0);
   const openPlaylist = async (id: number, name?: string) => {
+    const seq = ++openSeqRef.current;
+    const stale = () => seq !== openSeqRef.current;
     setTabs((cur) => {
       const key = `pl-${id}`;
       if (cur.some((tab) => tab.key === key)) return cur;
@@ -389,15 +393,20 @@ export default function Shell() {
     setPlaylistId(id);
     setFacet(null);
     const rules = await listSmartRules(id).catch(() => []);
+    if (stale()) return;
     const isSmart = !!playlists.find((row) => row.id === id)?.is_smart || !!(await listPlaylists().catch(() => [])).find((row) => row.id === id)?.is_smart;
+    if (stale()) return;
     if (rules.length || isSmart) {
+      const smart = await smartPlaylistSongs(id, 5000, 0);
+      if (stale()) return;
       setSmartList(true);
-      setSongs(await smartPlaylistSongs(id, 5000, 0));
+      setSongs(smart);
       setHasMore(false);
       return;
     }
-    setSmartList(false);
     const items = await listPlaylistItems(id);
+    if (stale()) return;
+    setSmartList(false);
     // 每一列帶著自己的 playlist_items.id；同一首出現兩次也分得開（P2 預審 #3）。
     const list = items.flatMap((i) => {
       if (i.song) return [{ ...i.song, item_id: i.id }];
@@ -442,15 +451,17 @@ export default function Shell() {
     let gone = false;
     const ids = tabs.filter((t) => t.kind === 'playlist' && t.playlistId).map((t) => t.playlistId as number)
       .filter((id) => !playlists.find((pl) => pl.id === id)?.is_smart);
-    (async () => {
+    // 打字時等停下來 300 ms 才重抓，不然每個字都要把所有開著的歌單整份讀一次
+    const timer = window.setTimeout(() => { void (async () => {
       const lists = [];
       for (const id of ids) {
+        if (gone) return;
         const items = await listPlaylistItems(id).catch(() => []);
         lists.push({ playlistId: id, rows: items.flatMap((i) => i.song ? [{ ...i.song, item_id: i.id }] : []) });
       }
       if (!gone) setAcrossRows(filterAcross(lists, query));
-    })();
-    return () => { gone = true; };
+    })(); }, 300);
+    return () => { gone = true; window.clearTimeout(timer); };
   }, [view, searchAll, query, tabs, playlists]);
 
   const pinTab = (tab: OpenTab) => {
@@ -1231,7 +1242,7 @@ export default function Shell() {
           for (const row of rows) {
             const itemId = row.item_id;
             if (!itemId) continue;
-            await removeFromPlaylist(itemId);
+            await removeFromPlaylist(itemId, pid);
             removed += 1;
           }
           if (removed) {
@@ -1563,6 +1574,9 @@ export default function Shell() {
   // P3-4：排程任務的動作。後端時間到就發 schedule-fire，這裡用目前的播放函式執行。
   const [shutdownIn, setShutdownIn] = useState<number | null>(null);
   const rampRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // 使用者自己調音量（滑桿、滾輪、快捷鍵、靜音）時停掉鬧鐘的漸增，不然馬上又被拉回去
+  const stopRamp = () => { if (rampRef.current) { clearInterval(rampRef.current); rampRef.current = null; } };
+  const userSetVolume = (v: number) => { stopRamp(); setSliderVolume(v); };
   const rampVolume = (to: number, seconds: number, from?: number) => {
     if (rampRef.current) { clearInterval(rampRef.current); rampRef.current = null; }
     if (from !== undefined) setSliderVolume(from);
@@ -1590,7 +1604,7 @@ export default function Shell() {
         else list = (await listPlaylistItems(a.playlistId)).flatMap((i) => (i.song ? [{ ...i.song, item_id: i.id }] : []));
         if (!list.length) { setEngineError(`排程「${f.name}」：歌單是空的或找不到`); return; }
         const first = a.shuffle ? list[Math.floor(Math.random() * list.length)] : list[0];
-        if (a.alarm) rampVolume(a.volume ?? 0.6, a.rampSeconds ?? 60, 0.1);
+        if (a.alarm) rampVolume(a.volume ?? ALARM_VOLUME, a.rampSeconds ?? 60, 0.1);
         await playSong(first, list);
         note(`播放「${pl?.name ?? '歌單'}」`);
         return;
@@ -1598,7 +1612,7 @@ export default function Shell() {
       case 'playSong': {
         const song = await getSong(a.songId);
         if (!song) { setEngineError(`排程「${f.name}」：找不到這首歌`); return; }
-        if (a.alarm) rampVolume(a.volume ?? 0.6, a.rampSeconds ?? 60, 0.1);
+        if (a.alarm) rampVolume(a.volume ?? ALARM_VOLUME, a.rampSeconds ?? 60, 0.1);
         await playSong(song, [song]);
         note(`播放「${song.title || song.path}」`);
         return;
@@ -1635,6 +1649,7 @@ export default function Shell() {
   }, [shutdownIn]);
 
   const toggleMute = () => {
+    stopRamp();
     if (!muted && volume > 0) {
       setMuted(true);
       mutedRef.current = true;
@@ -1729,8 +1744,8 @@ export default function Shell() {
       case 'stop': playerStop().catch((err) => setEngineError(String(err))); void flushNowRef.current().catch(() => {}); break;
       case 'prev': void stepRef.current(-1); break;
       case 'next': void stepRef.current(1); break;
-      case 'volume_up': setSliderVolume(volRef.current + 0.05); break;
-      case 'volume_down': setSliderVolume(volRef.current - 0.05); break;
+      case 'volume_up': userSetVolume(volRef.current + 0.05); break;
+      case 'volume_down': userSetVolume(volRef.current - 0.05); break;
       case 'mute': toggleMute(); break;
       case 'seek_forward': seek(hotkeysRef.current.seekSeconds * 1000); break;
       case 'seek_back': seek(-hotkeysRef.current.seekSeconds * 1000); break;
@@ -2020,7 +2035,11 @@ export default function Shell() {
                   return { ...cur, [listViewKey]: list.includes(key) ? list.filter((k) => k !== key) : [...list, key] };
                 })}
                 onResize={(key, px) => changeListView({ ...listView, widths: { ...listView.widths, [key]: px } }, false)}
-                renderCell={(key, song) => key === 'rating' ? <Stars manual={song.rating} auto={song.auto_rating} showAuto={autoRatingOn} onRate={song.id > 0 ? (n) => { void rate(actedSongs(song), n); } : undefined} /> : undefined}
+                renderCell={(key, song) => key === 'rating' ? <Stars manual={song.rating} auto={song.auto_rating} showAuto={autoRatingOn} onRate={song.id > 0 ? (n) => {
+                  // 多選時再點同一顆星不是「清除」：清除只看被點的那首，套到全部會把別首的評分也清掉
+                  const targets = actedSongs(song);
+                  void rate(targets, n === null && targets.length > 1 ? (song.rating ?? null) : n);
+                } : undefined} /> : undefined}
                 cover={(id) => covers[id]}
                 onNeedCover={(id) => {
                   if (coverPending.current.has(id)) return;
@@ -2152,11 +2171,11 @@ export default function Shell() {
             </button>
             <span className="text-[11px] w-8 shrink-0" style={{ color: mode === 'Sequence' ? '#8a847a' : '#e23b2f' }}>{modeInfo.short}</span>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0" onWheel={(e) => setSliderVolume((muted ? 0 : volume) + (e.deltaY < 0 ? 0.05 : -0.05))}>
+          <div className="flex items-center gap-1.5 shrink-0" onWheel={(e) => userSetVolume((muted ? 0 : volume) + (e.deltaY < 0 ? 0.05 : -0.05))}>
             <button type="button" className="round" aria-label={muted ? '取消靜音' : '靜音'} aria-pressed={muted} title={muted ? '取消靜音' : '靜音'} onClick={toggleMute} style={muted || volume === 0 ? { color: '#e23b2f', borderColor: '#e23b2f' } : undefined}>
               {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
             </button>
-            <input aria-label="音量" aria-valuemin={0} aria-valuemax={100} aria-valuenow={volumePct} aria-valuetext={muted || volume === 0 ? '靜音' : `${volumePct}%`} type="range" min={0} max={1} step={0.01} value={muted ? 0 : volume} className="line w-28" style={{ ['--pct' as string]: `${volumePct}%` }} onChange={(e) => setSliderVolume(Number(e.target.value))} />
+            <input aria-label="音量" aria-valuemin={0} aria-valuemax={100} aria-valuenow={volumePct} aria-valuetext={muted || volume === 0 ? '靜音' : `${volumePct}%`} type="range" min={0} max={1} step={0.01} value={muted ? 0 : volume} className="line w-28" style={{ ['--pct' as string]: `${volumePct}%` }} onChange={(e) => userSetVolume(Number(e.target.value))} />
             <span className="num text-[11px] w-9 shrink-0 text-right text-[#8a847a]">{muted || volume === 0 ? '靜音' : `${volumePct}%`}</span>
             <span className="num text-[11px] shrink-0 text-[#8a847a] ml-1">{volumeDb === null ? '靜音' : `${volumeDb.toFixed(1)} dB`}</span>
           </div>
@@ -2263,7 +2282,7 @@ export default function Shell() {
             <button className="block w-full text-left px-3 py-2 hover:text-[#e23b2f]" onClick={async () => {
               try {
                 for (const song of targets) {
-                  if (song.item_id) await removeFromPlaylist(song.item_id);
+                  if (song.item_id) await removeFromPlaylist(song.item_id, playlistId ?? undefined);
                 }
                 if (playlistId) await openPlaylist(playlistId);
               } catch (e) {

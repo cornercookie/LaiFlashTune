@@ -2440,6 +2440,8 @@ impl AudioEngine {
         original_end: Option<&OriginalTrackEnd>,
         cue: CuePlaybackInfo,
     ) -> Result<PreparedLocalTrack, String> {
+        // P3-6：MIDI 先合成（可能要好幾秒），不算進下面的 10 秒準備逾時
+        crate::midi::prerender(cue.physical_path(path))?;
         if let Some(slot) = &reserved_slot {
             slot.begin_native_preparation(Instant::now());
         }

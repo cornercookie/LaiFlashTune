@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react';
 import type { Playlist, ScheduleAction, ScheduleTask, ScheduleTrigger } from '../types';
 import { browseFolder, listPlaylists, scheduleDelete, scheduleList, scheduleSave } from '../lib/api';
-import { describeAction, describeTrigger } from './scheduleText';
+import { ALARM_VOLUME, describeAction, describeTrigger } from './scheduleText';
 
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 const pad = (n: number) => String(n).padStart(2, '0');
 const localNow = (plusMin = 2) => { const d = new Date(Date.now() + plusMin * 60000); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 
-const blank = (): ScheduleTask => ({
+const blank = (playlistId: number): ScheduleTask => ({
   id: 0, name: '起床', enabled: true,
   trigger: { kind: 'daily', time: '07:00' },
-  action: { kind: 'playPlaylist', playlistId: 0, alarm: true, volume: 0.6, rampSeconds: 60 },
+  action: { kind: 'playPlaylist', playlistId, alarm: true, volume: ALARM_VOLUME, rampSeconds: 60 },
 });
 
 /** 鬧鐘與排程（P3-4）。程式要開著才會執行；鬧鐘會試著把睡眠中的電腦喚醒。 */
@@ -33,7 +33,7 @@ export function ScheduleView() {
     <div className="p-6 max-w-3xl space-y-3 text-sm">
       <h2 className="text-[26px] font-bold">鬧鐘與排程</h2>
       <p className="text-[#8a847a]">程式要開著（可以縮到通知區）才會執行；程式關掉就不會響。播放類的任務會設定喚醒計時器，試著把睡眠中的電腦叫醒，但有些電腦或電源設定不允許喚醒，系統也不一定會告訴我們，第一次用請先試一下。錯過不到 2 分鐘的任務照樣執行，錯過更久的就跳過。</p>
-      <button type="button" className="round w-auto px-4" onClick={() => setEdit(blank())}>新增任務</button>
+      <button type="button" className="round w-auto px-4" onClick={() => setEdit(blank(lists[0]?.id ?? 0))}>新增任務</button>
       {err && <p className="text-[#e23b2f]">{err}</p>}
       {edit && <TaskEditor task={edit} lists={lists} onSave={save} onClose={() => setEdit(null)} />}
       <ul className="space-y-1">
@@ -75,7 +75,7 @@ function TaskEditor({ task, lists, onSave, onClose }: { task: ScheduleTask; list
   };
   const changeAction = (k: ScheduleAction['kind']) => {
     switch (k) {
-      case 'playPlaylist': return setAct({ kind: 'playPlaylist', playlistId: lists[0]?.id ?? 0, alarm: true, volume: 0.6, rampSeconds: 60 });
+      case 'playPlaylist': return setAct({ kind: 'playPlaylist', playlistId: lists[0]?.id ?? 0, alarm: true, volume: ALARM_VOLUME, rampSeconds: 60 });
       case 'volume': return setAct({ kind: 'volume', volume: 0.3, fadeSeconds: 30 });
       case 'recordStart': return setAct({ kind: 'recordStart', options: { outputDir: '', split: 'none', minutes: 60, format: 'raw' } });
       default: return setAct({ kind: k } as ScheduleAction);
@@ -113,12 +113,14 @@ function TaskEditor({ task, lists, onSave, onClose }: { task: ScheduleTask; list
         </select>
         {act.kind === 'playPlaylist' && <>
           <select className="field w-auto" aria-label="歌單" value={act.playlistId} onChange={(e) => setAct({ ...act, playlistId: Number(e.target.value) })}>
+            {/* 還沒選（或原本的歌單刪掉了）就明白顯示，不讓畫面看起來像選了第一個 */}
+            {!lists.some((p) => p.id === act.playlistId) && <option value={act.playlistId}>請選歌單</option>}
             {lists.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
           <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={!!act.shuffle} onChange={(e) => setAct({ ...act, shuffle: e.target.checked })} />隨機</label>
           <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={!!act.alarm} onChange={(e) => setAct({ ...act, alarm: e.target.checked })} />鬧鐘（音量由小漸大）</label>
           {act.alarm && <>
-            <label className="text-xs">到 <input className="field w-14 num" value={Math.round((act.volume ?? 0.6) * 100)} onChange={(e) => setAct({ ...act, volume: Math.min(100, Number(e.target.value) || 0) / 100 })} />%</label>
+            <label className="text-xs">到 <input className="field w-14 num" value={Math.round((act.volume ?? ALARM_VOLUME) * 100)} onChange={(e) => setAct({ ...act, volume: Math.min(100, Number(e.target.value) || 0) / 100 })} />%</label>
             <label className="text-xs">花 <input className="field w-16 num" value={act.rampSeconds ?? 60} onChange={(e) => setAct({ ...act, rampSeconds: Number(e.target.value) || 0 })} /> 秒</label>
           </>}
         </>}
