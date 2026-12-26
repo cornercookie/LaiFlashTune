@@ -46,17 +46,17 @@ export function PlaylistTools({
   });
 
   return (
-    <div className="fixed z-30 right-[280px] top-[132px] w-[340px] max-h-[70vh] overflow-y-auto bg-[#1c1b18] border border-[#3a3632] p-3 text-sm space-y-3" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="歌單工具">
+    <div className="fixed z-30 right-[280px] top-[132px] w-[340px] max-h-[70vh] overflow-y-auto bg-[var(--row)] border border-[var(--line-strong)] p-3 text-sm space-y-3" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="歌單工具">
       <div className="flex items-center justify-between">
-        <span className="text-xs text-[#8a847a]">歌單工具：{playlist.name}</span>
-        <button type="button" className="text-xs text-[#8a847a] hover:text-[#e23b2f]" onClick={onClose}>關閉</button>
+        <span className="text-xs text-[var(--muted)]">歌單工具：{playlist.name}</span>
+        <button type="button" className="text-xs text-[var(--muted)] hover:text-[var(--accent)]" onClick={onClose}>關閉</button>
       </div>
       <button type="button" className="round w-auto px-3 text-xs" disabled={busy} onClick={() => run(async () => {
         await setPlaylistLocked(playlist.id, !locked);
         await onChanged();
         onMessage(locked ? `「${playlist.name}」已解鎖` : `「${playlist.name}」已鎖定，不能加入、移除、排序或匯入`);
       })}>{locked ? '解鎖歌單' : '鎖定歌單'}</button>
-      {locked && <p className="text-xs text-[#8a847a]">已鎖定。要改內容請先解鎖。</p>}
+      {locked && <p className="text-xs text-[var(--muted)]">已鎖定。要改內容請先解鎖。</p>}
       <fieldset disabled={locked || busy} className="space-y-3 disabled:opacity-50">
         <div className="flex flex-wrap gap-2">
           <button type="button" className="round w-auto px-3 text-xs" onClick={() => run(async () => {
@@ -76,11 +76,11 @@ export function PlaylistTools({
           })}>移除缺檔</button>
         </div>
         {similar && (
-          <div className="border border-[#2a2723] p-2 space-y-2">
-            <div className="text-xs text-[#8a847a]">同曲名＋歌手、長度相差 2 秒以內、但不是同一個檔案。勾選要從歌單移除的項目，不會自動刪。</div>
+          <div className="border border-[var(--line)] p-2 space-y-2">
+            <div className="text-xs text-[var(--muted)]">同曲名＋歌手、長度相差 2 秒以內、但不是同一個檔案。勾選要從歌單移除的項目，不會自動刪。</div>
             {similar.length === 0 && <div className="text-xs">沒有疑似重複的項目。</div>}
             {similar.map((group, gi) => (
-              <div key={gi} className="space-y-1 border-t border-[#2a2723] pt-1">
+              <div key={gi} className="space-y-1 border-t border-[var(--line)] pt-1">
                 {group.map((item) => (
                   <label key={item.id} className="flex items-start gap-2 text-xs">
                     <input type="checkbox" checked={picked.has(item.id)} onChange={(e) => setPicked((cur) => {
@@ -90,7 +90,7 @@ export function PlaylistTools({
                     })} />
                     <span className="min-w-0 break-all">
                       {item.song?.title || '未命名'} · {item.song?.artist || '未知歌手'} · {fmtDuration(item.song?.duration_ms || 0)}
-                      <span className="block text-[#8a847a]">{item.song?.path}</span>
+                      <span className="block text-[var(--muted)]">{item.song?.path}</span>
                     </span>
                   </label>
                 ))}
@@ -109,7 +109,7 @@ export function PlaylistTools({
           </div>
         )}
         <div className="space-y-1">
-          <div className="text-xs text-[#8a847a]">整單排序（寫回歌單順序）</div>
+          <div className="text-xs text-[var(--muted)]">整單排序（寫回歌單順序）</div>
           <div className="flex gap-2">
             <select className="field" aria-label="排序欄位" value={sortKey} onChange={(e) => setSortKey(e.target.value)}>
               {SORT_FIELDS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}

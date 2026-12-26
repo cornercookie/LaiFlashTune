@@ -61,8 +61,8 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
     return () => clearTimeout(t);
   }, [countdown]);
 
-  if (error && !info) return <div className="p-6 text-sm text-[#e23b2f]">{error}</div>;
-  if (!info) return <div className="p-6 text-sm text-[#8a847a]">讀取中…</div>;
+  if (error && !info) return <div className="p-6 text-sm text-[var(--accent)]">{error}</div>;
+  if (!info) return <div className="p-6 text-sm text-[var(--muted)]">讀取中…</div>;
   if (!info.ffmpeg) return <div className="p-6 text-sm">這台電腦找不到 ffmpeg，無法轉檔。裝好並放進 PATH 後再打開這個畫面。</div>;
 
   const fmt = info.formats.find((f) => f.key === o.format);
@@ -96,7 +96,7 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
   return (
     <div className="p-6 max-w-3xl space-y-3 text-sm">
       <h2 className="text-[26px] font-bold">轉檔</h2>
-      <p className="text-[#8a847a]">{songs.length ? `已選 ${songs.length} 首。` : '先在清單選歌（可以多選），或在歌上按右鍵選「轉檔」。'}</p>
+      <p className="text-[var(--muted)]">{songs.length ? `已選 ${songs.length} 首。` : '先在清單選歌（可以多選），或在歌上按右鍵選「轉檔」。'}</p>
       <fieldset disabled={batch !== null} className="space-y-3">
         <div className="flex flex-wrap gap-3 items-center">
           <label className="flex items-center gap-2">格式
@@ -181,17 +181,17 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
           <label className="flex items-center gap-1"><input type="checkbox" checked={o.keepCover} onChange={(e) => set({ keepCover: e.target.checked })} />保留封面</label>
           <label className="flex items-center gap-1"><input type="checkbox" checked={shutdownAfter} onChange={(e) => setShutdownAfter(e.target.checked)} />全部完成後關機（先倒數 {SHUTDOWN_SECONDS} 秒，可以取消）</label>
         </div>
-        <p className="text-xs text-[#8a847a]">已經有同名檔案時整批不開始，也不會覆蓋。WMA 寫不了標籤與封面。loudnorm 用線性雙次：先量一次再轉，所以比較慢。</p>
+        <p className="text-xs text-[var(--muted)]">已經有同名檔案時整批不開始，也不會覆蓋。WMA 寫不了標籤與封面。loudnorm 用線性雙次：先量一次再轉，所以比較慢。</p>
       </fieldset>
       <div className="flex gap-2">
         <button type="button" className="round w-auto px-4" disabled={batch !== null || !songs.length || !o.outputDir.trim()} onClick={() => void start()}>開始轉檔</button>
-        {batch !== null && <button type="button" className="round w-auto px-4 text-[#e23b2f] border-[#e23b2f]" onClick={() => { void convertCancel(batch); }}>取消</button>}
+        {batch !== null && <button type="button" className="round w-auto px-4 text-[var(--accent)] border-[var(--accent)]" onClick={() => { void convertCancel(batch); }}>取消</button>}
         <button type="button" className="round w-auto px-3 text-xs" disabled={batch !== null} onClick={() => setEditExt(editExt ? null : info.externals)}>外部編碼器…</button>
       </div>
-      {error && <p className="text-[#e23b2f] break-all">{error}</p>}
+      {error && <p className="text-[var(--accent)] break-all">{error}</p>}
       {/* 掛在 body 上：使用者切到別的畫面時這個元件是藏起來的，倒數還是要看得到、取消得了 */}
       {countdown !== null && createPortal(
-        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 bg-[#1c1b18] border border-[#e23b2f] p-3 flex items-center gap-3 text-sm" role="alertdialog" aria-label="轉檔完成後關機">
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 bg-[var(--row)] border border-[var(--accent)] p-3 flex items-center gap-3 text-sm" role="alertdialog" aria-label="轉檔完成後關機">
           <span>批次轉檔完成，{countdown} 秒後關機。</span>
           <button type="button" className="round w-auto px-4" onClick={() => { setCountdown(null); setShutdownAfter(false); powerCancel().catch(() => {}); }}>取消關機</button>
         </div>,
@@ -200,13 +200,13 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
       {(batch !== null || list.length > 0) && (
         <div className="space-y-1">
           <div>完成 {done}／{list.length || '…'} 首{batch !== null ? `，整體 ${overall.toFixed(0)}%` : ''}</div>
-          <div className="h-1 bg-[#2a2723]"><div className="h-1 bg-[#e23b2f]" style={{ width: `${overall}%` }} /></div>
+          <div className="h-1 bg-[var(--line)]"><div className="h-1 bg-[var(--accent)]" style={{ width: `${overall}%` }} /></div>
           <ul className="text-xs max-h-64 overflow-y-auto">
             {list.map((r) => (
-              <li key={r.index} className="flex gap-2 border-t border-[#2a2723] py-1">
+              <li key={r.index} className="flex gap-2 border-t border-[var(--line)] py-1">
                 <span className="w-16 shrink-0">{r.state === 'running' ? `${r.percent.toFixed(0)}%` : r.state === 'done' ? '完成' : r.state === 'failed' ? '失敗' : r.state === 'cancelled' ? '已取消' : '排隊'}</span>
                 <span className="truncate flex-1">{r.name}</span>
-                {r.message && <span className={r.state === 'done' ? 'text-[#8a847a]' : 'text-[#e23b2f]'}>{r.message}</span>}
+                {r.message && <span className={r.state === 'done' ? 'text-[var(--muted)]' : 'text-[var(--accent)]'}>{r.message}</span>}
               </li>
             ))}
           </ul>
@@ -226,8 +226,8 @@ function ExternalEditor({ list, onSave, onClose }: { list: ExternalEncoder[]; on
   const [err, setErr] = useState('');
   const upd = (i: number, patch: Partial<ExternalEncoder>) => setRows((cur) => cur.map((r, k) => (k === i ? { ...r, ...patch } : r)));
   return (
-    <div className="border border-[#3a3632] p-3 space-y-2">
-      <div className="text-xs text-[#8a847a]">ffmpeg 不能編碼的格式（APE、MPC…）可以交給你自己裝的命令列編碼器：先由 ffmpeg 解成 WAV，再執行這個程式。程式要用「選擇程式」挑，參數要有 %input% 與 %output%。命令列殼層（cmd、PowerShell 之類）不能用。這些程式會用你的權限執行，只填你信任的程式。</div>
+    <div className="border border-[var(--line-strong)] p-3 space-y-2">
+      <div className="text-xs text-[var(--muted)]">ffmpeg 不能編碼的格式（APE、MPC…）可以交給你自己裝的命令列編碼器：先由 ffmpeg 解成 WAV，再執行這個程式。程式要用「選擇程式」挑，參數要有 %input% 與 %output%。命令列殼層（cmd、PowerShell 之類）不能用。這些程式會用你的權限執行，只填你信任的程式。</div>
       {rows.map((r, i) => (
         <div key={i} className="grid grid-cols-[80px_60px_1fr_1fr_auto] gap-2">
           <input className="field" placeholder="名稱" value={r.name} onChange={(e) => upd(i, { name: e.target.value })} />
@@ -237,14 +237,14 @@ function ExternalEditor({ list, onSave, onClose }: { list: ExternalEncoder[]; on
             try { const p = await pickExternalEncoder(); if (p) upd(i, { path: p }); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
           }}>{r.path || '選擇程式（.exe）…'}</button>
           <input className="field font-mono" placeholder="參數" value={r.args} onChange={(e) => upd(i, { args: e.target.value })} />
-          <button type="button" className="text-xs text-[#8a847a]" onClick={() => setRows(rows.filter((_, k) => k !== i))}>刪除</button>
+          <button type="button" className="text-xs text-[var(--muted)]" onClick={() => setRows(rows.filter((_, k) => k !== i))}>刪除</button>
         </div>
       ))}
-      {err && <p className="text-xs text-[#e23b2f]">{err}</p>}
+      {err && <p className="text-xs text-[var(--accent)]">{err}</p>}
       <div className="flex gap-2">
         <button type="button" className="round w-auto px-3 text-xs" onClick={() => setRows([...rows, { name: '', ext: '', path: '', args: '"%input%" "%output%"' }])}>新增</button>
         <button type="button" className="round w-auto px-3 text-xs" onClick={() => onSave(rows)}>儲存</button>
-        <button type="button" className="text-xs text-[#8a847a]" onClick={onClose}>取消</button>
+        <button type="button" className="text-xs text-[var(--muted)]" onClick={onClose}>取消</button>
       </div>
     </div>
   );

@@ -92,15 +92,15 @@ export function TrackTable({
 
   return (
     <div ref={box} className="flex flex-col min-h-0 h-full">
-      <div className="grid pl-5 pr-6 h-8 items-center border-b border-[#2a2723]" style={{ gridTemplateColumns: grid }}>
-        <span className="text-[11px] text-[#8a847a]">No</span>
+      <div className="grid pl-5 pr-6 h-8 items-center border-b border-[var(--line)]" style={{ gridTemplateColumns: grid }}>
+        <span className="text-[11px] text-[var(--muted)]">No</span>
         {columns.map((col) => (
           <div key={col.key} className={`relative min-w-0 flex items-center ${col.align === 'right' ? 'justify-end' : ''}`}>
             {col.sort ? (
-              <button type="button" onClick={() => onSort(col.sort!)} className={`truncate text-[11px] text-[#8a847a] ${col.align === 'right' ? 'text-right pr-2' : 'text-left'}`}>
+              <button type="button" onClick={() => onSort(col.sort!)} className={`truncate text-[11px] text-[var(--muted)] ${col.align === 'right' ? 'text-right pr-2' : 'text-left'}`}>
                 {col.label}{sortKey === col.sort ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}
               </button>
-            ) : <span className="truncate text-[11px] text-[#8a847a]">{col.label}</span>}
+            ) : <span className="truncate text-[11px] text-[var(--muted)]">{col.label}</span>}
             {onResize && (
               <span
                 role="separator"
@@ -135,14 +135,14 @@ export function TrackTable({
                   onClick={() => onToggleGroup?.(g.key)}
                   aria-expanded={!row.collapsed}
                   title={row.collapsed ? '展開這一組' : '收合這一組'}
-                  className="flex items-center gap-3 pl-5 pr-6 text-left border-b border-[#2a2723] bg-[#161512]"
+                  className="flex items-center gap-3 pl-5 pr-6 text-left border-b border-[var(--line)] bg-[var(--panel)]"
                   style={base}
                 >
-                  <span className="text-[11px] text-[#8a847a] w-3 shrink-0" aria-hidden="true">{row.collapsed ? '▸' : '▾'}</span>
-                  {src ? <img src={src} alt="" className="w-9 h-9 object-cover shrink-0" /> : <span className="w-9 h-9 shrink-0 border border-[#2a2723] bg-[#1c1b18]" aria-hidden="true" />}
+                  <span className="text-[11px] text-[var(--muted)] w-3 shrink-0" aria-hidden="true">{row.collapsed ? '▸' : '▾'}</span>
+                  {src ? <img src={src} alt="" className="w-9 h-9 object-cover shrink-0" /> : <span className="w-9 h-9 shrink-0 border border-[var(--line)] bg-[var(--row)]" aria-hidden="true" />}
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm text-[#f4f0e8]">{g.label}</span>
-                    <span className="block truncate text-[11px] text-[#8a847a]">
+                    <span className="block truncate text-sm text-[var(--ink)]">{g.label}</span>
+                    <span className="block truncate text-[11px] text-[var(--muted)]">
                       {[g.sub, g.year ? String(g.year) : '', `${g.count} 首`, fmtDuration(g.totalMs)].filter(Boolean).join(' · ')}
                     </span>
                   </span>
@@ -181,10 +181,10 @@ export function TrackTable({
                 onClick={(e) => onSelect(song, e)}
                 onDoubleClick={() => onPlay(song)}
                 onContextMenu={(e) => { e.preventDefault(); onContext(song, e.clientX, e.clientY); }}
-                className={`grid pl-5 pr-6 items-center text-sm border-b border-[#221f1c] cursor-default ${on ? 'bg-[#2a221c]' : ''} ${sel && !on ? 'bg-[#1a1816]' : ''} ${song.missing ? 'text-[#8a847a]' : ''} ${over === row.index ? 'border-t border-t-[#e23b2f]' : ''}`}
+                className={`grid pl-5 pr-6 items-center text-sm border-b border-[var(--line-soft)] cursor-default ${on ? 'bg-[var(--row-on)]' : ''} ${sel && !on ? 'bg-[var(--row-sel)]' : ''} ${song.missing ? 'text-[var(--muted)]' : ''} ${over === row.index ? 'border-t border-t-[var(--accent)]' : ''}`}
                 style={{ ...base, gridTemplateColumns: grid }}
               >
-                <span className={`catalog-live num text-[13px] ${on ? 'text-[#e23b2f]' : 'text-[#8a847a]'} ${on && playing ? 'is-on' : ''}`}>
+                <span className={`catalog-live num text-[13px] ${on ? 'text-[var(--accent)]' : 'text-[var(--muted)]'} ${on && playing ? 'is-on' : ''}`}>
                   {on && <span className="ink-pass" aria-hidden="true">{String(row.index + 1).padStart(2, '0')}</span>}
                   {String(row.index + 1).padStart(2, '0')}
                 </span>
@@ -192,15 +192,15 @@ export function TrackTable({
                   if (col.key === 'title') {
                     return (
                       <span key={col.key} className="min-w-0 pr-3">
-                        <span className={`block truncate ${song.missing ? 'line-through text-[#8a847a]' : on ? 'text-[#f4f0e8]' : ''}`}>
+                        <span className={`block truncate ${song.missing ? 'line-through text-[var(--muted)]' : on ? 'text-[var(--ink)]' : ''}`}>
                           {song.title || '未命名'}{song.missing ? '　缺檔' : ''}
                         </span>
-                        {view.twoLine && <span className="block truncate text-[11px] text-[#8a847a]">{secondLine(song)}</span>}
+                        {view.twoLine && <span className="block truncate text-[11px] text-[var(--muted)]">{secondLine(song)}</span>}
                       </span>
                     );
                   }
                   const custom = renderCell?.(col.key, song);
-                  const tone = col.key === 'artist' ? 'text-[#c8c2b8]' : 'text-[#8a847a]';
+                  const tone = col.key === 'artist' ? 'text-[var(--ink-2)]' : 'text-[var(--muted)]';
                   return (
                     <span key={col.key} className={`truncate pr-2 min-w-0 ${col.align === 'right' ? 'num text-right' : ''} ${tone}`}>
                       {custom !== undefined ? custom : cellText(col.key, song)}
@@ -211,7 +211,7 @@ export function TrackTable({
             );
           })}
         </div>
-        {rows.length === 0 && <div className="px-[18px] py-10 text-sm text-[#8a847a]">這個清單是空的。</div>}
+        {rows.length === 0 && <div className="px-[18px] py-10 text-sm text-[var(--muted)]">這個清單是空的。</div>}
       </div>
     </div>
   );

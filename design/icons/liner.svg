@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="#12110f"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="43.5" fill="none" stroke="#3a3632"/>
+  <text x="44" y="82" font-family="Segoe UI, DejaVu Sans, sans-serif" font-size="34" font-weight="700" letter-spacing="3" fill="#e23b2f">SL</text>
+  <circle cx="200" cy="70" r="10" fill="#e23b2f"/>
+  <g fill="#f4f0e8">
+    <rect x="44" y="112" width="120" height="12" rx="2"/><rect x="180" y="112" width="32" height="12" rx="2" opacity="0.55"/>
+    <rect x="44" y="140" width="96" height="12" rx="2" opacity="0.8"/><rect x="180" y="140" width="32" height="12" rx="2" opacity="0.45"/>
+    <rect x="44" y="168" width="132" height="12" rx="2" opacity="0.6"/><rect x="180" y="168" width="32" height="12" rx="2" opacity="0.35"/>
+  </g>
+  <rect x="44" y="198" width="168" height="3" fill="#3a3632"/>
+  <rect x="44" y="198" width="78" height="3" fill="#e23b2f"/>
+</svg>

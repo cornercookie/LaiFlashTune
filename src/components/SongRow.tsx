@@ -30,11 +30,11 @@ export function SongRow({ song, activeId, onClick, onDblClick }: SongRowProps) {
     >
       <div className="flex-1 min-w-0">
         <div className="text-sm font-medium text-white truncate">{title}</div>
-        <div className="text-xs text-[#9aa3ad] truncate">{artist}</div>
-        <div className="text-[10px] text-[#6b7280] truncate">{album}</div>
+        <div className="text-xs text-[var(--muted)] truncate">{artist}</div>
+        <div className="text-[10px] text-[var(--muted)] truncate">{album}</div>
       </div>
-      <div className="text-[10px] text-[#6b7280] font-mono tabular-nums">{formatDuration(song.duration_ms)}</div>
-      <div className="text-[10px] text-[#6b7280] tabular-nums">{song.play_count}</div>
+      <div className="text-[10px] text-[var(--muted)] font-mono tabular-nums">{formatDuration(song.duration_ms)}</div>
+      <div className="text-[10px] text-[var(--muted)] tabular-nums">{song.play_count}</div>
     </div>
   );
 }

@@ -32,25 +32,25 @@ export function ScheduleView() {
   return (
     <div className="p-6 max-w-3xl space-y-3 text-sm">
       <h2 className="text-[26px] font-bold">鬧鐘與排程</h2>
-      <p className="text-[#8a847a]">程式要開著（可以縮到通知區）才會執行；程式關掉就不會響。播放類的任務會設定喚醒計時器，試著把睡眠中的電腦叫醒，但有些電腦或電源設定不允許喚醒，系統也不一定會告訴我們，第一次用請先試一下。錯過不到 2 分鐘的任務照樣執行，錯過更久的就跳過。</p>
+      <p className="text-[var(--muted)]">程式要開著（可以縮到通知區）才會執行；程式關掉就不會響。播放類的任務會設定喚醒計時器，試著把睡眠中的電腦叫醒，但有些電腦或電源設定不允許喚醒，系統也不一定會告訴我們，第一次用請先試一下。錯過不到 2 分鐘的任務照樣執行，錯過更久的就跳過。</p>
       <button type="button" className="round w-auto px-4" onClick={() => setEdit(blank(lists[0]?.id ?? 0))}>新增任務</button>
-      {err && <p className="text-[#e23b2f]">{err}</p>}
+      {err && <p className="text-[var(--accent)]">{err}</p>}
       {edit && <TaskEditor task={edit} lists={lists} onSave={save} onClose={() => setEdit(null)} />}
       <ul className="space-y-1">
         {tasks.map((t) => (
-          <li key={t.id} className="border-b border-[#2a2723] py-2 flex gap-3 items-start">
+          <li key={t.id} className="border-b border-[var(--line)] py-2 flex gap-3 items-start">
             <input type="checkbox" aria-label="啟用" checked={t.enabled} onChange={() => void save({ ...t, enabled: !t.enabled })} />
             <div className="flex-1 min-w-0">
               <div className="font-bold">{t.name}</div>
-              <div className="text-xs text-[#8a847a]">{describeTrigger(t.trigger)}：{describeAction(t.action, name)}</div>
-              <div className="text-xs text-[#8a847a]">{t.enabled && t.nextRun ? `下一次 ${t.nextRun.replace('T', ' ').slice(0, 16)}` : '停用'}{t.lastRun ? `，上次 ${t.lastRun.replace('T', ' ').slice(0, 16)}` : ''}</div>
-              {t.note && <div className="text-xs text-[#e23b2f]">{t.note}</div>}
+              <div className="text-xs text-[var(--muted)]">{describeTrigger(t.trigger)}：{describeAction(t.action, name)}</div>
+              <div className="text-xs text-[var(--muted)]">{t.enabled && t.nextRun ? `下一次 ${t.nextRun.replace('T', ' ').slice(0, 16)}` : '停用'}{t.lastRun ? `，上次 ${t.lastRun.replace('T', ' ').slice(0, 16)}` : ''}</div>
+              {t.note && <div className="text-xs text-[var(--accent)]">{t.note}</div>}
             </div>
             <button type="button" className="text-xs" onClick={() => setEdit(t)}>改</button>
-            <button type="button" className="text-xs text-[#e23b2f]" onClick={() => { if (window.confirm(`刪除「${t.name}」？`)) void scheduleDelete(t.id).then(reload); }}>刪除</button>
+            <button type="button" className="text-xs text-[var(--accent)]" onClick={() => { if (window.confirm(`刪除「${t.name}」？`)) void scheduleDelete(t.id).then(reload); }}>刪除</button>
           </li>
         ))}
-        {tasks.length === 0 && <li className="text-xs text-[#8a847a]">還沒有任務。</li>}
+        {tasks.length === 0 && <li className="text-xs text-[var(--muted)]">還沒有任務。</li>}
       </ul>
     </div>
   );
@@ -82,7 +82,7 @@ function TaskEditor({ task, lists, onSave, onClose }: { task: ScheduleTask; list
     }
   };
   return (
-    <div className="border border-[#3a3632] p-3 space-y-2">
+    <div className="border border-[var(--line-strong)] p-3 space-y-2">
       <input className="field" aria-label="名稱" value={t.name} onChange={(e) => setT({ ...t, name: e.target.value })} />
       <div className="flex flex-wrap gap-2 items-center">
         <select className="field w-auto" aria-label="什麼時候" value={trig.kind} onChange={(e) => changeKind(e.target.value as ScheduleTrigger['kind'])}>
@@ -131,13 +131,13 @@ function TaskEditor({ task, lists, onSave, onClose }: { task: ScheduleTask; list
         {act.kind === 'recordStart' && <>
           <input className="field w-64" placeholder="錄音資料夾" value={act.options.outputDir} onChange={(e) => setAct({ ...act, options: { ...act.options, outputDir: e.target.value } })} />
           <button type="button" className="text-xs" onClick={async () => { const d = await browseFolder().catch(() => null); if (d) setAct({ ...act, options: { ...act.options, outputDir: d } }); }}>選擇…</button>
-          <span className="text-xs text-[#8a847a]">要先在播電台</span>
+          <span className="text-xs text-[var(--muted)]">要先在播電台</span>
         </>}
       </div>
-      {(act.kind === 'shutdown' || act.kind === 'sleep' || act.kind === 'hibernate') && <p className="text-xs text-[#8a847a]">執行前會先存好目前的播放狀態。關機前會倒數 60 秒，可以取消；不會強制關閉其他程式。</p>}
+      {(act.kind === 'shutdown' || act.kind === 'sleep' || act.kind === 'hibernate') && <p className="text-xs text-[var(--muted)]">執行前會先存好目前的播放狀態。關機前會倒數 60 秒，可以取消；不會強制關閉其他程式。</p>}
       <div className="flex gap-2">
         <button type="button" className="round w-auto px-4" onClick={() => onSave(t)}>儲存</button>
-        <button type="button" className="text-xs text-[#8a847a]" onClick={onClose}>取消</button>
+        <button type="button" className="text-xs text-[var(--muted)]" onClick={onClose}>取消</button>
       </div>
     </div>
   );

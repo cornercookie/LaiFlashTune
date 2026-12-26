@@ -21,14 +21,14 @@ export function fmtLong(ms: number): string {
 
 function Bars({ rows, value, unit }: { rows: StatCount[]; value: (r: StatCount) => number; unit: string }) {
   const max = Math.max(1, ...rows.map(value));
-  if (!rows.length) return <div className="text-sm text-[#8a847a]">還沒有資料。</div>;
+  if (!rows.length) return <div className="text-sm text-[var(--muted)]">還沒有資料。</div>;
   return (
     <div className="space-y-1">
       {rows.map((r) => (
         <div key={r.key} className="grid items-center gap-2 text-sm" style={{ gridTemplateColumns: 'minmax(0,1fr) 160px 64px' }}>
           <span className="truncate" title={r.key}>{r.key}</span>
-          <span className="h-2 bg-[#1c1b18]"><span className="block h-2 bg-[#e23b2f]" style={{ width: `${(value(r) / max) * 100}%` }} /></span>
-          <span className="num text-right text-[#8a847a]">{value(r)} {unit}</span>
+          <span className="h-2 bg-[var(--row)]"><span className="block h-2 bg-[var(--accent)]" style={{ width: `${(value(r) / max) * 100}%` }} /></span>
+          <span className="num text-right text-[var(--muted)]">{value(r)} {unit}</span>
         </div>
       ))}
     </div>
@@ -39,7 +39,7 @@ function Bars({ rows, value, unit }: { rows: StatCount[]; value: (r: StatCount) 
 export function StatsView({ onError }: { onError: (text: string) => void }) {
   const [s, setS] = useState<LibraryStats | null>(null);
   useEffect(() => { libraryStats().then(setS).catch((e) => onError(String(e))); }, []);
-  if (!s) return <div className="p-6 text-sm text-[#8a847a]">正在統計…</div>;
+  if (!s) return <div className="p-6 text-sm text-[var(--muted)]">正在統計…</div>;
   const maxMonth = Math.max(1, ...s.monthly.map((m) => m.plays));
   return (
     <div className="flex-1 overflow-y-auto p-6 space-y-6 max-w-3xl">
@@ -50,10 +50,10 @@ export function StatsView({ onError }: { onError: (text: string) => void }) {
           ['總容量', fmtBytes(s.total_bytes), ''],
           ['總播放次數', `${s.total_plays} 次`, ''],
         ].map(([label, value, sub]) => (
-          <div key={label} className="border border-[#2a2723] p-3">
-            <div className="text-[11px] tracking-widest text-[#8a847a]">{label}</div>
+          <div key={label} className="border border-[var(--line)] p-3">
+            <div className="text-[11px] tracking-widest text-[var(--muted)]">{label}</div>
             <div className="text-[20px] font-bold num">{value}</div>
-            {sub && <div className="text-[11px] text-[#e23b2f]">{sub}</div>}
+            {sub && <div className="text-[11px] text-[var(--accent)]">{sub}</div>}
           </div>
         ))}
       </div>
@@ -71,16 +71,16 @@ export function StatsView({ onError }: { onError: (text: string) => void }) {
       </section>
       <section>
         <h3 className="text-sm font-bold mb-2">每月播放量（最近 24 個月，有播放的月份）</h3>
-        {s.monthly.length === 0 && <div className="text-sm text-[#8a847a]">還沒有播放紀錄。</div>}
+        {s.monthly.length === 0 && <div className="text-sm text-[var(--muted)]">還沒有播放紀錄。</div>}
         <div className="flex items-end gap-1 h-32">
           {s.monthly.map((m) => (
             <div key={m.month} className="flex-1 min-w-[14px] flex flex-col items-center justify-end h-full" title={`${m.month}：${m.plays} 次`}>
-              <span className="block w-full bg-[#e23b2f]" style={{ height: `${(m.plays / maxMonth) * 100}%` }} />
+              <span className="block w-full bg-[var(--accent)]" style={{ height: `${(m.plays / maxMonth) * 100}%` }} />
             </div>
           ))}
         </div>
         {s.monthly.length > 0 && (
-          <div className="flex justify-between text-[11px] text-[#8a847a] num mt-1"><span>{s.monthly[0].month}</span><span>{s.monthly[s.monthly.length - 1].month}</span></div>
+          <div className="flex justify-between text-[11px] text-[var(--muted)] num mt-1"><span>{s.monthly[0].month}</span><span>{s.monthly[s.monthly.length - 1].month}</span></div>
         )}
       </section>
     </div>

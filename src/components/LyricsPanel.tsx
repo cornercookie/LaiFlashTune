@@ -63,7 +63,7 @@ export function LyricsPanel({
     return (
       <button
         onClick={onToggleCollapse}
-        className="w-full py-3 text-xs text-[#6b7280] hover:text-white hover:bg-[#1b1c25] transition-colors border-t border-[#252733]"
+        className="w-full py-3 text-xs text-[var(--muted)] hover:text-white hover:bg-[var(--row)] transition-colors border-t border-[var(--line)]"
       >
         展開歌詞
       </button>
@@ -71,23 +71,23 @@ export function LyricsPanel({
   }
 
   return (
-    <div className="flex flex-col h-full border-l border-[#252733] bg-[#13141b]/80 backdrop-blur-sm">
-      <div className="px-4 py-3 flex items-center justify-between border-b border-[#252733]">
+    <div className="flex flex-col h-full border-l border-[var(--line)] bg-[var(--ground)]/80 backdrop-blur-sm">
+      <div className="px-4 py-3 flex items-center justify-between border-b border-[var(--line)]">
         <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-[#1b1c25] flex items-center justify-center text-xs">📝</div>
+          <div className="w-8 h-8 rounded-lg bg-[var(--row)] flex items-center justify-center text-xs">📝</div>
           <div className="flex-1 min-w-0">
             <div className="text-sm font-medium text-white">{song?.title || '暫無歌曲'}</div>
-            <div className="text-[10px] text-[#6b7280]">{song?.artist || ''}</div>
+            <div className="text-[10px] text-[var(--muted)]">{song?.artist || ''}</div>
           </div>
-          <div className="text-[10px] text-[#6b7280] ml-2">{source ? `(${source})` : '無歌詞'}</div>
+          <div className="text-[10px] text-[var(--muted)] ml-2">{source ? `(${source})` : '無歌詞'}</div>
         </div>
-        <button onClick={onToggleCollapse} className="text-[10px] text-[#6b7280] hover:text-white">
+        <button onClick={onToggleCollapse} className="text-[10px] text-[var(--muted)] hover:text-white">
           摺疊
         </button>
       </div>
       <div className="flex-1 overflow-y-auto px-4 py-2 space-y-1">
         {lines.length === 0 ? (
-          <div className="text-center py-10 text-[#6b7280] text-sm">暫無歌詞</div>
+          <div className="text-center py-10 text-[var(--muted)] text-sm">暫無歌詞</div>
         ) : (
           lines.map((line, i) => {
             const active = i === activeIndex;
@@ -97,8 +97,8 @@ export function LyricsPanel({
                 onClick={() => handleSeekLine(line.time_ms)}
                 className={`cursor-pointer select-none px-2 py-1.5 rounded-lg transition-all ${
                   active
-                    ? 'text-xl text-[#3b82f6] shadow-[0_0_15px_rgba(59,130,246,0.35)]'
-                    : 'text-sm text-[#6b7280] hover:text-white'
+                    ? 'text-xl text-[var(--accent)] shadow-[0_0_15px_rgba(59,130,246,0.35)]'
+                    : 'text-sm text-[var(--muted)] hover:text-white'
                 }`}
               >
                 {line.text}
@@ -107,22 +107,22 @@ export function LyricsPanel({
           })
         )}
       </div>
-      <div className="px-4 py-2 border-t border-[#252733] flex gap-2">
+      <div className="px-4 py-2 border-t border-[var(--line)] flex gap-2">
         <button
           onClick={() => adjustOffset(-500)}
-          className="flex-1 px-2 py-1.5 rounded text-[10px] text-[#6b7280] hover:text-white bg-[#1b1c25]"
+          className="flex-1 px-2 py-1.5 rounded text-[10px] text-[var(--muted)] hover:text-white bg-[var(--row)]"
         >
           −0.5s
         </button>
         <button
           onClick={() => adjustOffset(0)}
-          className="px-2 py-1.5 rounded text-[10px] text-[#6b7280] hover:text-white bg-[#1b1c25]"
+          className="px-2 py-1.5 rounded text-[10px] text-[var(--muted)] hover:text-white bg-[var(--row)]"
         >
           重置
         </button>
         <button
           onClick={() => adjustOffset(500)}
-          className="flex-1 px-2 py-1.5 rounded text-[10px] text-[#6b7280] hover:text-white bg-[#1b1c25]"
+          className="flex-1 px-2 py-1.5 rounded text-[10px] text-[var(--muted)] hover:text-white bg-[var(--row)]"
         >
           +0.5s
         </button>
