@@ -301,7 +301,7 @@ pub fn write(path: &str, edit: &TagEdit) -> Result<(), String> {
     if edit.bpm != old.bpm {
         set_number(tag, ItemKey::BPM, edit.bpm);
     }
-    tagged.save_to_path(path).map_err(|e| format!("寫入標籤失敗：{e}"))
+    crate::safefs::edit_in_copy(std::path::Path::new(path), |tmp| tagged.save_to_path(tmp).map_err(|e| e.to_string())).map_err(|e| format!("寫入標籤失敗：{e}"))
 }
 
 /// ID3v2：只換有變的影格，其他影格（TXXX、別家的 POPM、iTunNORM、圖片…）原樣保留。
@@ -391,7 +391,7 @@ pub fn set_cover(path: &str, mime: MimeType, data: Vec<u8>) -> Result<(), String
         tag.remove_picture_type(PictureType::CoverFront);
     }
     tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, mime, None, data));
-    tagged.save_to_path(path).map_err(|e| format!("寫入封面失敗：{e}"))
+    crate::safefs::edit_in_copy(std::path::Path::new(path), |tmp| tagged.save_to_path(tmp).map_err(|e| e.to_string())).map_err(|e| format!("寫入封面失敗：{e}"))
 }
 
 /// 移除所有嵌入圖片。回傳移除了幾張。
@@ -416,7 +416,7 @@ pub fn remove_cover(path: &str) -> Result<usize, String> {
         }
     }
     if removed > 0 {
-        tagged.save_to_path(path).map_err(|e| format!("寫入失敗：{e}"))?;
+        crate::safefs::edit_in_copy(std::path::Path::new(path), |tmp| tagged.save_to_path(tmp).map_err(|e| e.to_string())).map_err(|e| format!("寫入失敗：{e}"))?;
     }
     Ok(removed)
 }
@@ -439,13 +439,27 @@ pub fn embedded_cover(path: &str) -> Result<Option<(&'static str, Vec<u8>)>, Str
 }
 
 /// 匯出封面到指定的路徑；路徑已經有檔案就不覆蓋。
+/// 副檔名一律依圖片內容決定，只會是 .jpg 或 .png（不照呼叫端給的副檔名，不然可以寫出 .bat、.lnk 之類的檔案）；
+/// 其他格式先轉成 JPEG。用「只建新檔」的方式寫，不跟隨已存在的檔案或連結。
 pub fn export_cover(path: &str, out: &Path) -> Result<PathBuf, String> {
     let (ext, data) = embedded_cover(path)?.ok_or("這首歌沒有嵌入封面")?;
-    let out = if out.extension().is_none() { out.with_extension(ext) } else { out.to_path_buf() };
-    if out.exists() {
-        return Err(format!("{} 已經有檔案，不覆蓋", out.display()));
-    }
-    std::fs::write(&out, data).map_err(|e| format!("寫不進去：{e}"))?;
+    let (ext, data) = match ext {
+        "jpg" | "png" => (ext, data),
+        _ => {
+            let img = image::load_from_memory(&data).map_err(|_| "嵌入的圖解不開，沒辦法匯出".to_string())?;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.to_rgb8().write_to(&mut buf, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+            ("jpg", buf.into_inner())
+        }
+    };
+    let out = out.with_extension(ext);
+    crate::safefs::write_new(&out, &data).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("{} 已經有檔案，不覆蓋", out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        } else {
+            format!("寫不進去：{e}")
+        }
+    })?;
     Ok(out)
 }
 
@@ -624,6 +638,8 @@ mod tests {
         assert_eq!(out.extension().unwrap(), "png");
         assert_eq!(std::fs::read(&out).unwrap(), data);
         assert!(export_cover(&p, &out).is_err(), "已有檔案不覆蓋");
+        let evil = export_cover(&p, &dir.path().join("x.bat")).unwrap();
+        assert_eq!(evil.extension().unwrap(), "png", "副檔名依圖片內容，不照呼叫端給的");
         let thumb_dir = dir.path().join("covers");
         std::fs::create_dir_all(&thumb_dir).unwrap();
         let thumb = thumbnail_into(&thumb_dir, &data, &p).expect("縮圖");

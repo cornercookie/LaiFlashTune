@@ -56,8 +56,7 @@ fn read_limited(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
 /// 解析 MIDI，回傳長度（毫秒）。掃描入庫用，不需要音色檔。
 pub fn probe_duration_ms(path: &Path) -> Result<i64, String> {
     let bytes = read_limited(path, MAX_MIDI_BYTES, " MIDI 檔")?;
-    let midi = MidiFile::new(&mut bytes.as_slice()).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?;
-    let len = midi.get_length();
+    let (_midi, len) = parse_midi(&bytes)?;
     if !len.is_finite() || len <= 0.0 {
         return Err("MIDI 檔沒有內容".into());
     }
@@ -65,6 +64,79 @@ pub fn probe_duration_ms(path: &Path) -> Result<i64, String> {
         return Err("MIDI 檔超過 30 分鐘，不支援".into());
     }
     Ok((len * 1000.0).round() as i64)
+}
+
+
+// ---------- 解析前的結構檢查 ----------
+//
+// rustysynth 1.3.8 遇到某些壞檔會 panic（0 個音軌時 get_length 對空陣列 unwrap；MTrk 長度是負數時配置巨大的陣列），
+// 也會照檔頭宣告的長度先配置記憶體。交給它之前先自己走一遍區塊：每個宣告的長度都要在檔案剩下的範圍內。
+// 另外用 catch_unwind 包住，萬一還有沒想到的情況也只回錯誤。
+
+fn be32(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
+fn le32(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
+
+pub fn check_midi_structure(b: &[u8]) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("MIDI 檔格式錯誤：{why}"));
+    if b.len() < 14 || &b[0..4] != b"MThd" { return bad("不是 MIDI 檔"); }
+    let hlen = be32(&b[4..8]) as usize;
+    if hlen < 6 || 8 + hlen > b.len() { return bad("檔頭長度不對"); }
+    let ntracks = u16::from_be_bytes([b[10], b[11]]);
+    if ntracks == 0 { return bad("沒有音軌"); }
+    let mut pos = 8 + hlen;
+    let mut found = 0u32;
+    while pos + 8 <= b.len() {
+        let len = be32(&b[pos + 4..pos + 8]) as usize;
+        if len > b.len() - pos - 8 { return bad("區塊長度超出檔案"); }
+        if &b[pos..pos + 4] == b"MTrk" { found += 1; }
+        pos += 8 + len;
+    }
+    if found == 0 { return bad("沒有音軌"); }
+    if found < ntracks as u32 { return bad("音軌數跟檔頭不符"); }
+    Ok(())
+}
+
+pub fn check_sf2_structure(b: &[u8]) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("音色檔格式錯誤：{why}"));
+    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"sfbk" { return bad("不是 SoundFont 2 檔"); }
+    let riff = le32(&b[4..8]) as usize;
+    if riff < 4 || riff > b.len() - 8 { return bad("檔案長度不對"); }
+    let end = 8 + riff;
+    // 走 sfbk 底下的 LIST，以及每個 LIST 裡的子區塊
+    let mut pos = 12;
+    while pos + 8 <= end {
+        let len = le32(&b[pos + 4..pos + 8]) as usize;
+        if len > end - pos - 8 { return bad("區塊長度超出檔案"); }
+        if &b[pos..pos + 4] == b"LIST" {
+            if len < 4 { return bad("區塊長度不對"); }
+            let (mut q, lend) = (pos + 12, pos + 8 + len);
+            while q + 8 <= lend {
+                let l = le32(&b[q + 4..q + 8]) as usize;
+                if l > lend - q - 8 { return bad("區塊長度超出檔案"); }
+                q += 8 + l + (l & 1);
+            }
+        }
+        pos += 8 + len + (len & 1);
+    }
+    Ok(())
+}
+
+fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(format!("{what}格式錯誤（解析時出錯）")))
+}
+
+fn parse_midi(b: &[u8]) -> Result<(Arc<MidiFile>, f64), String> {
+    check_midi_structure(b)?;
+    guarded("MIDI 檔", || {
+        let m = MidiFile::new(&mut &b[..]).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?;
+        let len = m.get_length();
+        Ok((Arc::new(m), len))
+    })
+}
+
+fn parse_sf2(b: &[u8]) -> Result<SoundFont, String> {
+    check_sf2_structure(b)?;
+    guarded("音色檔", || SoundFont::new(&mut &b[..]).map_err(|e| format!("音色檔格式錯誤：{e}")))
 }
 
 // ---------- 音色檔 ----------
@@ -105,7 +177,7 @@ pub fn check_soundfont(path: &Path) -> Result<Arc<SoundFont>, String> {
     }
     crate::open_with::validate_local_path(path)?;
     let bytes = read_limited(path, MAX_SOUNDFONT_BYTES, "音色檔")?;
-    let font = SoundFont::new(&mut bytes.as_slice()).map_err(|e| format!("音色檔格式錯誤：{e}"))?;
+    let font = parse_sf2(&bytes)?;
     if font.get_presets().is_empty() {
         return Err("音色檔裡沒有任何音色".into());
     }
@@ -150,8 +222,7 @@ fn current_font() -> Result<(PathBuf, (u64, i64), Arc<SoundFont>), String> {
 /// 把 MIDI 合成成交錯的雙聲道 f32（測試用的對照；正式路徑用 render_to_wav 邊算邊寫）。
 #[cfg(test)]
 pub fn render(midi_bytes: &[u8], font: &Arc<SoundFont>, sample_rate: u32) -> Result<Vec<f32>, String> {
-    let midi = Arc::new(MidiFile::new(&mut &midi_bytes[..]).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?);
-    let len = midi.get_length();
+    let (midi, len) = parse_midi(midi_bytes)?;
     if !len.is_finite() || len <= 0.0 {
         return Err("MIDI 檔沒有內容".into());
     }
@@ -208,28 +279,41 @@ fn cache_name(midi: &Path, midi_stamp: (u64, i64), font: &Path, font_stamp: (u64
     format!("{h:016x}.wav")
 }
 
+/// 快取總大小上限（data/ 在可攜版常在隨身碟上，不要無限長大）。
+const CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 只動自己產生的檔名（16 個十六進位字元，見 cache_name），資料夾裡別的檔案不碰。
+fn is_cache_file(p: &Path, ext: &str) -> bool {
+    p.extension().and_then(|e| e.to_str()) == Some(ext)
+        && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn prune_cache(dir: &Path, keep: usize) {
     // 程式中途結束留下的 .tmp（超過一小時沒動）一併清掉
     if let Ok(rd) = std::fs::read_dir(dir) {
-        for p in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tmp")) {
+        for p in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_cache_file(p, "tmp")) {
             let old = std::fs::metadata(&p).and_then(|m| m.modified()).ok()
                 .and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3600);
             if old { let _ = std::fs::remove_file(&p); }
         }
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wav"))
-        .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
+        .filter(|p| is_cache_file(p, "wav"))
+        .filter_map(|p| std::fs::metadata(&p).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len(), p))))
         .collect();
-    if files.len() <= keep {
-        return;
-    }
     files.sort();
-    for (_, p) in files.iter().take(files.len() - keep) {
-        let _ = std::fs::remove_file(p);
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    let mut count = files.len();
+    // 最久沒用的先刪，直到數量與總大小都在上限內（最新的一首一定留著）
+    for (_, size, p) in files.iter() {
+        if count <= 1 || (count <= keep && total <= CACHE_MAX_BYTES) { break; }
+        if std::fs::remove_file(p).is_ok() {
+            total = total.saturating_sub(*size);
+            count -= 1;
+        }
     }
 }
 
@@ -253,8 +337,7 @@ fn touch(path: &Path) {
 /// 邊合成邊寫 WAV：記憶體只留一個區塊（30 分鐘的歌全部留著會要 600 MB 以上）。
 /// 樂曲本體之後的殘響最多 3 秒，遇到聽不到（約 -80 dBFS）的區塊就停。
 pub fn render_to_wav(midi_bytes: &[u8], font: &Arc<SoundFont>, sample_rate: u32, out: &Path) -> Result<u64, String> {
-    let midi = Arc::new(MidiFile::new(&mut &midi_bytes[..]).map_err(|e| format!("MIDI 檔格式錯誤：{e}"))?);
-    let len = midi.get_length();
+    let (midi, len) = parse_midi(midi_bytes)?;
     if !len.is_finite() || len <= 0.0 {
         return Err("MIDI 檔沒有內容".into());
     }
@@ -527,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn malicious_files_are_rejected_without_panicking() {
+        // 0 個音軌（rustysynth 1.3.8 會 panic）
+        let mut zero = testdata::midi(480);
+        zero[10] = 0; zero[11] = 0;
+        assert!(check_midi_structure(&zero).is_err());
+        assert!(parse_midi(&zero).is_err());
+        // MTrk 長度是「負數」（0xFFFFFFF0）
+        let mut neg = testdata::midi(480);
+        let at = 14 + 4;
+        neg[at..at + 4].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+        assert!(parse_midi(&neg).is_err());
+        // 音色檔宣告的區塊比檔案大
+        let mut sf = testdata::soundfont();
+        let smpl = sf.windows(4).position(|w| w == b"smpl").unwrap();
+        sf[smpl + 4..smpl + 8].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        assert!(parse_sf2(&sf).is_err());
+        assert!(parse_sf2(&testdata::soundfont()).is_ok());
+        assert!(check_midi_structure(&testdata::midi(480)).is_ok());
+    }
+
+    #[test]
     fn rejects_garbage_and_empty() {
         assert!(render(b"not midi", &font(), SAMPLE_RATE).is_err());
         assert!(SoundFont::new(&mut &b"RIFF\0\0\0\0junk"[..]).is_err());
@@ -587,12 +691,13 @@ mod tests {
     fn prune_keeps_newest() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..5 {
-            std::fs::write(dir.path().join(format!("{i}.wav")), b"x").unwrap();
+            std::fs::write(dir.path().join(format!("{i:016x}.wav")), b"x").unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        std::fs::write(dir.path().join("使用者的.wav"), b"x").unwrap();
         prune_cache(dir.path(), 2);
         let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        assert_eq!(left, vec!["3.wav", "4.wav"]);
+        assert_eq!(left, vec!["0000000000000003.wav".to_string(), "0000000000000004.wav".into(), "使用者的.wav".into()], "只刪自己產生的檔");
     }
 }

@@ -116,6 +116,8 @@ pub fn validate(t: &Task) -> Result<(), String> {
         }
         Action::RecordStart { options } => {
             if options.output_dir.trim().is_empty() { return Err("錄音要選資料夾".into()); }
+            // 存檔時就用錄音本身的檢查（分檔方式、格式、本機資料夾），不要等到時間到才失敗
+            crate::radiorec::check_options(options)?;
         }
         _ => {}
     }
@@ -335,7 +337,16 @@ pub fn start(app: tauri::AppHandle, db: std::path::PathBuf) {
         loop {
             let now = Local::now().naive_local().with_nanosecond(0).unwrap_or_else(|| Local::now().naive_local());
             if let Ok(fires) = tick(&conn, now) {
-                for f in fires { let _ = app.emit("schedule-fire", f); }
+                for f in fires {
+                    // 關機、睡眠、休眠：後端允許一次，前端倒數（或寫好狀態）後才呼叫得了（見 power.rs）
+                    match f.action {
+                        Action::Shutdown => crate::power::arm(crate::power::Kind::Shutdown),
+                        Action::Sleep => crate::power::arm(crate::power::Kind::Sleep),
+                        Action::Hibernate => crate::power::arm(crate::power::Kind::Hibernate),
+                        _ => {}
+                    }
+                    let _ = app.emit("schedule-fire", f);
+                }
             }
             let wake = next_wake(&conn, now);
             if wake != armed {

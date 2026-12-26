@@ -56,33 +56,35 @@ flowchart LR
 | command | 備註 |
 |---|---|
 | `set_playlist_locked_cmd`、`dedupe_playlist_cmd`、`similar_playlist_items_cmd`、`remove_missing_from_playlist_cmd` | 只動 `playlists`／`playlist_items`，參數是 id；改內容的先檢查鎖定 |
-| `get_smart_spec_cmd`、`save_smart_spec_cmd` | 規格經 `smart::validate` 驗證後才寫入；欄名只來自白名單 |
+| `get_smart_spec_cmd`、`save_smart_spec_cmd` | 規格經 `smart::validate` 驗證後才寫入；欄名只來自白名單。只能改本來就是智慧歌單、沒鎖定的歌單；查詢一次最多 5000 首 |
 | `add_bookmark_cmd`、`list_bookmarks_cmd`、`rename_bookmark_cmd`、`delete_bookmark_cmd` | 只動 `bookmarks`；標籤去空白、最多 200 字 |
-| `set_rating_cmd`、`record_listen_cmd` | 評分 0–5 或 null；`kind` 只接受 skip／complete；寫檔只在 `rating_write_tags` 開著時 |
-| `set_global_hotkeys_cmd` | 動作白名單；按鍵解析後才交給 `RegisterHotKey`；不接受媒體鍵與沒有 Ctrl／Alt／Win 的一般按鍵（避免攔截其他程式的打字）。不需要系統管理員權限 |
+| `set_rating_cmd`、`record_listen_cmd` | 評分 0–5 或 null；一次最多 5000 首；`kind` 只接受 skip／complete；寫檔只在 `rating_write_tags` 開著時，經 `safefs::edit_in_copy` |
+| `set_global_hotkeys_cmd` | 動作白名單；按鍵解析後才交給 `RegisterHotKey`；不接受媒體鍵、沒有 Ctrl／Alt／Win 的一般按鍵（F 鍵除外），也不接受複製、貼上、Alt+F4 等常用組合；每個動作最多一個全域鍵。不需要系統管理員權限 |
 | `library_stats_cmd` | 只讀 |
-| `set_cover_cmd`、`remove_cover_cmd` | 寫入使用者選的那首歌的檔案；CUE 分軌、WMA、50 MB 以上（加封面）拒絕 |
+| `set_cover_cmd`、`remove_cover_cmd` | 寫入使用者選的那首歌的檔案；CUE 分軌、WMA、50 MB 以上（加封面）拒絕。所有寫標籤都經 `safefs::edit_in_copy`：先複製到同資料夾的暫存檔改，成功才換掉原檔；超過 1 GiB 不寫 |
 | `batch_tag_preview_cmd` | 只讀（讀選到的歌的檔案標籤） |
-| `batch_tag_apply_cmd` | 改名／搬移只在曲庫資料夾內、不覆蓋；寫標籤同 `write_tags_cmd` |
+| `batch_tag_apply_cmd` | 改名／搬移只在曲庫資料夾內（`path_within_roots`，建資料夾後再驗一次）、不覆蓋（`MoveFileExW` 不帶 REPLACE_EXISTING）；Windows 保留檔名加底線；寫標籤同 `write_tags_cmd` |
 | `detect_bpm_cmd` | 只讀（解碼一段音訊） |
-| `cue_add_split_cmd` | 在歌的資料夾寫 .cue；改既有 .cue 前先備份成 .cue.bak |
+| `cue_add_split_cmd` | 在歌的資料夾寫 .cue；改既有 .cue 前先備份成 .cue.bak；備份與暫存檔都只建新檔、不跟隨連結；.cue 讀取上限 1 MB、名稱上限 4 KB；不知道長度的歌不加分軌點 |
 | `replaygain_calc_cmd` | write=false 只讀；write=true 寫 ReplayGain 標籤與資料庫四個欄位，CUE 分軌不寫 |
 | `convert_info_cmd` | 只讀 |
-| `set_external_encoders_cmd` | 存外部編碼器（完整路徑 .exe＋含 %input%／%output% 的參數）；通用設定不能改這個 key |
-| `convert_start_cmd` | 執行 ffmpeg（只允許 file、pipe）與使用者設定的外部編碼器；只寫到選的輸出資料夾、不覆蓋 |
+| `set_external_encoders_cmd` | 存外部編碼器（完整路徑 .exe＋含 %input%／%output% 的參數）；通用設定不能改這個 key。只接受已經存過的路徑，或這次執行中由 `pick_external_encoder_cmd` 對話框選的路徑；本機路徑、拒絕 cmd、powershell、wscript、mshta、rundll32 等殼程式 |
+| `pick_external_encoder_cmd` | 開 Windows 檔案對話框選 .exe，只回路徑並記下「使用者親自選過」 |
+| `convert_start_cmd` | 執行 ffmpeg（每個 `-i` 前都有 `-protocol_whitelist file,pipe`）與使用者設定的外部編碼器；只寫到選的輸出資料夾、不覆蓋；取消時只刪這次自己建的檔案。勾了「完成後關機」時，整批沒被取消才替 `shutdown_now_cmd` 開一次許可 |
 | `convert_cancel_cmd` | 停掉自己啟動的轉檔程序、刪掉沒做完的輸出檔 |
-| `shutdown_now_cmd` | `shutdown /s /t 0`；前端倒數 60 秒可取消後才呼叫，預設不勾 |
-| `radio_resolve_cmd` | 系統 curl 下載播放清單（≤ 64 KB，只允許 http／https） |
-| `radio_record_start_cmd`、`radio_record_stop_cmd` | 在使用者選的資料夾建新錄音檔（不覆蓋）；錄完可選擇用 ffmpeg 轉檔 |
+| `shutdown_now_cmd` | `%SystemRoot%\System32\shutdown.exe /s /t 0`；要有後端剛開的一次性許可（轉檔完成或排程到點，10 分鐘內有效、用一次就失效），前端單獨呼叫會被拒絕；前端倒數 60 秒可取消 |
+| `power_cancel_cmd` | 收回所有還沒用掉的關機／睡眠許可 |
+| `radio_resolve_cmd` | 系統 curl 下載播放清單（≤ 64 KB，只允許 http／https）；外網的播放清單不能導向本機或區網位址（只看網址字面，不擋 DNS 解析到內網） |
+| `radio_record_start_cmd`、`radio_record_stop_cmd` | 在使用者選的本機資料夾（`validate_local_path`，不接受 UNC）建新錄音檔（不覆蓋）；依曲目分檔每檔至少 10 秒、最多 500 個檔；錄完可選擇用 ffmpeg 轉檔，輸出檔先佔名再轉 |
 | `radio_record_status_cmd` | 只讀 |
 | `schedule_list_cmd` | 只讀 |
-| `schedule_save_cmd`、`schedule_delete_cmd` | 寫 `scheduled_tasks`；動作只能從固定清單選 |
-| `system_suspend_cmd` | `SetSuspendState` 讓電腦睡眠或休眠；只由使用者建立的排程任務觸發 |
+| `schedule_save_cmd`、`schedule_delete_cmd` | 寫 `scheduled_tasks`；動作只能從固定清單選；錄音動作存檔時就驗錄音資料夾 |
+| `system_suspend_cmd` | `SetSuspendState` 讓電腦睡眠或休眠；要有排程到點時後端開的一次性許可，前端單獨呼叫會被拒絕 |
 | `player_spectrum_enable_cmd`、`player_spectrum_cmd` | 只讀播放中的樣本 |
-| `midi_info_cmd` | 只讀 |
+| `midi_info_cmd` | 只讀；交給 rustysynth 前先檢查區塊長度，解析包在 `catch_unwind` 裡（壞檔只回錯誤）。合成快取在 `data/midi-cache`，總量 2 GB、只清自己產生的檔名 |
 | `midi_set_soundfont_cmd` | 讀使用者選的 .sf2（本機、完整路徑、≤ 1 GB）檢查格式，存進保留設定鍵 `midi_soundfont`；通用設定不能改這個 key |
 | `pick_soundfont_cmd` | 開 Windows 檔案對話框，只回路徑 |
-| `export_cover_cmd` | 寫到使用者選的路徑，不覆蓋既有檔案 |
+| `export_cover_cmd` | 寫到使用者選的本機路徑（完整路徑、資料夾經 `validate_local_path`），只建新檔不覆蓋；副檔名強制 .jpg／.png |
 | `pick_image_cmd`、`pick_save_image_cmd` | 開 Windows 檔案對話框，只回路徑 |
 | `cover_thumb_cmd` | 讀 `songs.cover_path`（資料庫裡的路徑），再用 `validate_local_path` 驗一次是本機檔案，超過 16 MiB 不讀；回傳 64px JPEG 的 data URL。CSP 的 `img-src` 已允許 `data:`，不開 asset protocol |
 
@@ -93,6 +95,7 @@ flowchart LR
 | 47321 埠收到的路徑 | 同機的任何程序都能叫播放器開一個路徑；`read_to_string` 沒有長度上限；每次連線的內容都寫進 `data/open-with.log`（實測已經 7 MB，而且沒有輪替） | 只綁 127.0.0.1；讀取逾時 3 秒 | **不檢查副檔名**（`open_with.rs` `start_listener` 收到非空的一行就轉交）；沒有驗證來源；沒有長度上限；log 沒有輪替 |
 | 電台網址 | 協定跳轉、網址出現在記錄 | 初始與轉址僅接受 HTTP／HTTPS，最多五次轉址。保留內網電台，診斷內容遮蔽網址 | — |
 | m3u、.lrc、標籤文字 | 路徑穿越、超長字串 | m3u 路徑只用來比對曲庫，不直接開檔 | — |
-| 轉檔輸出路徑 | 覆蓋既有檔案 | 由使用者指定資料夾 | 批次轉檔（P3-2）要檢查撞名與覆蓋 |
+| 轉檔輸出路徑 | 覆蓋既有檔案 | 由使用者指定資料夾；ffmpeg `-n`；撞名時加編號 | — |
 | 搜尋字串 | SQL 注入 | 參數化查詢；`LIKE` 跳脫 `% _ \`；`MATCH` 的詞加引號 | — |
+| 惡意 .mid／.sf2 | rustysynth panic、依宣告長度配置大量記憶體 | 先走一遍區塊、每個長度都要在檔案範圍內；`catch_unwind` | 合成時間沒有上限（很長的 MIDI 會合成很久） |
 | 智慧歌單規則 | SQL 注入 | 欄位、運算子、排序欄白名單；值依型別驗證後綁定；`LIKE` 跳脫（`smart.rs`） | — |

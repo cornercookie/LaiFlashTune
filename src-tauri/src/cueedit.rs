@@ -75,7 +75,13 @@ pub fn render(sheet: &CueSheet, cue_path: &Path) -> String {
 
 /// 在 `at_ms`（實體檔裡的絕對位置）加一個分軌點。回傳新軌的編號（1 起算）。
 pub fn insert_split(sheet: &mut CueSheet, at_ms: i64, title: Option<String>, duration_ms: i64) -> Result<usize, String> {
-    if at_ms < MIN_GAP_MS || (duration_ms > 0 && at_ms > duration_ms - MIN_GAP_MS) {
+    if duration_ms <= 0 {
+        return Err("不知道這首歌多長，不加分軌點".into());
+    }
+    if title.as_ref().is_some_and(|t| t.len() > 4096) {
+        return Err("分軌名稱太長".into());
+    }
+    if at_ms < MIN_GAP_MS || at_ms > duration_ms - MIN_GAP_MS {
         return Err("分軌點離開頭或結尾太近（至少 1 秒）".into());
     }
     if sheet.tracks.iter().any(|t| (t.start_ms - at_ms).abs() < MIN_GAP_MS) {
@@ -134,15 +140,19 @@ pub fn save(sheet: &CueSheet, cue_path: &Path) -> Result<Option<PathBuf>, String
     let mut backup = None;
     if cue_path.exists() {
         let bak = PathBuf::from(format!("{}.bak", cue_path.to_string_lossy()));
-        if !bak.exists() {
-            std::fs::copy(cue_path, &bak).map_err(|e| format!("備份原本的 .cue 失敗：{e}"))?;
+        // symlink_metadata：懸空的連結 exists() 會說沒有，這裡要當成「已經有東西」，不跟過去寫
+        if std::fs::symlink_metadata(&bak).is_err() {
+            let data = std::fs::read(cue_path).map_err(|e| format!("備份原本的 .cue 失敗：{e}"))?;
+            crate::safefs::write_new(&bak, &data).map_err(|e| format!("備份原本的 .cue 失敗：{e}"))?;
             backup = Some(bak);
         }
     }
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(render(sheet, cue_path).as_bytes());
-    let tmp = PathBuf::from(format!("{}.tmp", cue_path.to_string_lossy()));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("寫 .cue 失敗：{e}"))?;
+    // 暫存檔用只建新檔的方式寫，不覆蓋、不跟隨同名的既有檔案或連結
+    let tmp = (0..100).map(|n| PathBuf::from(format!("{}.{}-{n}.tmp", cue_path.to_string_lossy(), std::process::id())))
+        .find(|p| std::fs::symlink_metadata(p).is_err()).ok_or("寫 .cue 失敗：建不了暫存檔")?;
+    crate::safefs::write_new(&tmp, &bytes).map_err(|e| format!("寫 .cue 失敗：{e}"))?;
     std::fs::rename(&tmp, cue_path).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("寫 .cue 失敗：{e}") })?;
     Ok(backup)
 }
@@ -150,7 +160,13 @@ pub fn save(sheet: &CueSheet, cue_path: &Path) -> Result<Option<PathBuf>, String
 /// 讀既有的 .cue 並確認它指向 `audio_path`。
 pub fn load_for(cue_path: &Path, audio_path: &Path) -> Result<CueSheet, String> {
     // 解析器碰到好幾個 FILE 只留最後一個；這種 .cue 改了會弄丟其他檔案的對應，不改。
-    let raw = std::fs::read(cue_path).map_err(|e| format!("讀不了 {}：{e}", cue_path.display()))?;
+    // 跟解析器一樣有上限，不整份讀
+    let mut raw = Vec::new();
+    {
+        use std::io::Read;
+        std::fs::File::open(cue_path).and_then(|f| f.take(1024 * 1024 + 1).read_to_end(&mut raw)).map_err(|e| format!("讀不了 .cue：{e}"))?;
+    }
+    if raw.len() > 1024 * 1024 { return Err(".cue 檔太大".into()); }
     let files = String::from_utf8_lossy(&raw).lines().filter(|l| l.trim_start().to_ascii_uppercase().starts_with("FILE ")).count();
     if files > 1 {
         return Err(format!("{} 對應好幾個音檔，這裡只改單一音檔的 .cue", cue_path.display()));

@@ -77,6 +77,10 @@ const COMMANDS: &[&str] = &[
     "player_spectrum_enable_cmd", "player_spectrum_cmd",
     // midi
     "midi_info_cmd", "midi_set_soundfont_cmd", "pick_soundfont_cmd",
+    // convert
+    "pick_external_encoder_cmd",
+    // convert
+    "power_cancel_cmd",
 ];
 
 fn main() {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ConvertInfo, ConvertOptions, ConvertProgress, ConvertSummary, ExternalEncoder, Song } from '../types';
-import { browseFolder, convertCancel, convertInfo, convertStart, onConvertDone, onConvertProgress, setExternalEncoders, shutdownNow } from '../lib/api';
+import { browseFolder, pickExternalEncoder, powerCancel, convertCancel, convertInfo, convertStart, onConvertDone, onConvertProgress, setExternalEncoders, shutdownNow } from '../lib/api';
 
 const RATES = [44100, 48000, 88200, 96000, 192000, 32000, 22050];
 const SHUTDOWN_SECONDS = 60;
@@ -79,7 +79,7 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
     earlyRef.current = { progress: [], done: [] };
     startingRef.current = true;
     try {
-      const [b] = await convertStart(songs.filter((s) => s.id > 0).map((s) => s.id), o);
+      const [b] = await convertStart(songs.filter((s) => s.id > 0).map((s) => s.id), { ...o, shutdownAfter });
       batchRef.current = b; setBatch(b);
       const early = earlyRef.current;
       startingRef.current = false;
@@ -193,7 +193,7 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
       {countdown !== null && createPortal(
         <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 bg-[#1c1b18] border border-[#e23b2f] p-3 flex items-center gap-3 text-sm" role="alertdialog" aria-label="轉檔完成後關機">
           <span>批次轉檔完成，{countdown} 秒後關機。</span>
-          <button type="button" className="round w-auto px-4" onClick={() => { setCountdown(null); setShutdownAfter(false); }}>取消關機</button>
+          <button type="button" className="round w-auto px-4" onClick={() => { setCountdown(null); setShutdownAfter(false); powerCancel().catch(() => {}); }}>取消關機</button>
         </div>,
         document.body,
       )}
@@ -223,19 +223,24 @@ export function BatchConvert({ songs, beforeShutdown }: { songs: Song[]; beforeS
 
 function ExternalEditor({ list, onSave, onClose }: { list: ExternalEncoder[]; onSave: (l: ExternalEncoder[]) => void; onClose: () => void }) {
   const [rows, setRows] = useState<ExternalEncoder[]>(list.length ? list : [{ name: 'APE', ext: 'ape', path: '', args: '"%input%" "%output%" -c2000' }]);
-  const upd = (i: number, patch: Partial<ExternalEncoder>) => setRows(rows.map((r, k) => (k === i ? { ...r, ...patch } : r)));
+  const [err, setErr] = useState('');
+  const upd = (i: number, patch: Partial<ExternalEncoder>) => setRows((cur) => cur.map((r, k) => (k === i ? { ...r, ...patch } : r)));
   return (
     <div className="border border-[#3a3632] p-3 space-y-2">
-      <div className="text-xs text-[#8a847a]">ffmpeg 不能編碼的格式（APE、MPC…）可以交給你自己裝的命令列編碼器：先由 ffmpeg 解成 WAV，再執行這個程式。路徑要是完整路徑的 .exe，參數要有 %input% 與 %output%。這些程式會用你的權限執行，只填你信任的程式。</div>
+      <div className="text-xs text-[#8a847a]">ffmpeg 不能編碼的格式（APE、MPC…）可以交給你自己裝的命令列編碼器：先由 ffmpeg 解成 WAV，再執行這個程式。程式要用「選擇程式」挑，參數要有 %input% 與 %output%。命令列殼層（cmd、PowerShell 之類）不能用。這些程式會用你的權限執行，只填你信任的程式。</div>
       {rows.map((r, i) => (
         <div key={i} className="grid grid-cols-[80px_60px_1fr_1fr_auto] gap-2">
           <input className="field" placeholder="名稱" value={r.name} onChange={(e) => upd(i, { name: e.target.value })} />
           <input className="field" placeholder="副檔名" value={r.ext} onChange={(e) => upd(i, { ext: e.target.value })} />
-          <input className="field" placeholder="C:\tools\mac.exe" value={r.path} onChange={(e) => upd(i, { path: e.target.value })} />
+          {/* 程式只能用檔案對話框選（後端記住是你親手選的），不能直接打字或由網頁內容指定 */}
+          <button type="button" className="field text-left truncate" title={r.path || '選擇程式'} onClick={async () => {
+            try { const p = await pickExternalEncoder(); if (p) upd(i, { path: p }); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+          }}>{r.path || '選擇程式（.exe）…'}</button>
           <input className="field font-mono" placeholder="參數" value={r.args} onChange={(e) => upd(i, { args: e.target.value })} />
           <button type="button" className="text-xs text-[#8a847a]" onClick={() => setRows(rows.filter((_, k) => k !== i))}>刪除</button>
         </div>
       ))}
+      {err && <p className="text-xs text-[#e23b2f]">{err}</p>}
       <div className="flex gap-2">
         <button type="button" className="round w-auto px-3 text-xs" onClick={() => setRows([...rows, { name: '', ext: '', path: '', args: '"%input%" "%output%"' }])}>新增</button>
         <button type="button" className="round w-auto px-3 text-xs" onClick={() => onSave(rows)}>儲存</button>

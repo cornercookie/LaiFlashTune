@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkPlus, Lock, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec, ScheduleFire } from '../types';
 import {
-  cueAddSplit, playerSpectrumEnable, onScheduleFire, systemSuspend, shutdownNow, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
+  cueAddSplit, playerSpectrumEnable, onScheduleFire, systemSuspend, shutdownNow, powerCancel, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
   listPlaylistItems, listPlaylists, listRecent, onScanProgress, playerLoad, playerPause, updatePlaylist, updatePlaylistOrder,
   playerPlay, playerPrepare, playerSetNext, playerClearNext, playerSeek, playerSetCrossfade, playerSetEq, playerSetMode, playerSetNormalize, playerSetPreamp, playerSetEqEnabled, playerSetFx, playerSetVolume, playerStatus,
   removeFromPlaylist, revealInExplorer, saveConfig, saveLyrics, scanFolders, searchSongs, setLyricsOffset, songPlayed, songsByField,
@@ -2149,7 +2149,7 @@ export default function Shell() {
       {shutdownIn !== null && (
         <div className="shrink-0 border-t border-[#e23b2f] px-4 py-2 flex items-center gap-3 text-sm" role="alert">
           <span>排程：{shutdownIn} 秒後關機。</span>
-          <button type="button" className="round w-auto px-4" onClick={() => { setShutdownIn(null); setScan('已取消關機'); }}>取消關機</button>
+          <button type="button" className="round w-auto px-4" onClick={() => { setShutdownIn(null); setScan('已取消關機'); powerCancel().catch(() => {}); }}>取消關機</button>
         </div>
       )}
       <footer className="shrink-0 border-t border-[#2a2723] px-4 py-2">

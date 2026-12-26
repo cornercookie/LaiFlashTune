@@ -353,6 +353,8 @@ export interface ConvertInfo {
 }
 export interface ConvertOptions {
   format: string;
+  /** 做完後關機；後端記住，做完才允許關機 */
+  shutdownAfter?: boolean;
   bitrateKbps?: number | null;
   quality?: number | null;
   flacLevel?: number | null;

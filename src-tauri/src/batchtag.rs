@@ -104,9 +104,12 @@ pub fn sanitize_component(raw: &str) -> String {
     if s.is_empty() {
         return "_".into();
     }
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    // Windows 保留名稱：點前面的空白也會被忽略（「NUL .x」也是 NUL）；COM／LPT 後面可以是上標的 ¹²³
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let chars: Vec<char> = stem.chars().collect();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && chars.len() == 4
+            && (chars[3].is_ascii_digit() || matches!(chars[3], '¹' | '²' | '³')));
     if reserved {
         s.insert(0, '_');
     }
@@ -224,7 +227,10 @@ pub fn plan_rename(ctx: &Ctx, template: &str, base_dir: &str) -> Result<Vec<Prev
         if !b.is_absolute() || has_parent_component(b) {
             return Err("目的資料夾要是完整路徑".into());
         }
-        if !within_roots(b, ctx.roots) {
+        // 先確認是本機路徑（不是網路分享、不是指到遠端的連結），再用正規化後的路徑比曲庫界線：
+        // 只比字串的話，經過 junction 的資料夾可以把檔案搬到曲庫外面
+        crate::open_with::validate_local_path(b).or_else(|e| if b.exists() { Err(e) } else { Ok(()) })?;
+        if !within_roots(b, ctx.roots) || !crate::open_with::path_within_roots(b, ctx.roots, true) {
             return Err("目的資料夾要在曲庫資料夾裡，不然下次掃描會找不到這些歌".into());
         }
     }
@@ -250,13 +256,13 @@ pub fn plan_rename(ctx: &Ctx, template: &str, base_dir: &str) -> Result<Vec<Prev
         row.changes.push(("path".into(), song.path.clone(), to.to_string_lossy().into_owned()));
         if lower_key(&to) == lower_key(&from) && to.to_string_lossy() == from.to_string_lossy() {
             row.status = "same".into();
-        } else if !within_roots(&to, ctx.roots) {
+        } else if !within_roots(&to, ctx.roots) || !crate::open_with::path_within_roots(&to, ctx.roots, true) {
             row.status = "skip".into();
             row.reason = Some("新路徑不在曲庫資料夾裡".into());
         } else if to.to_string_lossy().encode_utf16().count() > 259 {
             row.status = "skip".into();
             row.reason = Some("新路徑超過 260 個字元".into());
-        } else if lower_key(&to) != lower_key(&from) && to.exists() {
+        } else if to.exists() && !crate::safefs::same_file(&to, &from) {
             row.status = "skip".into();
             row.reason = Some("新路徑已經有檔案，不覆蓋".into());
         } else if let Some(&other) = targets.get(&lower_key(&to)) {
@@ -507,7 +513,7 @@ pub fn plan_tags_with(ctx: &Ctx, op: &BatchOp, detect: impl Fn(&Song) -> Result<
 }
 
 /// 執行改檔名：逐首搬檔，同一交易更新 songs.path；資料庫失敗就搬回去。同名的 .lrc 一起搬。
-pub fn apply_rename(conn: &rusqlite::Connection, rows: &[PreviewRow]) -> BatchResult {
+pub fn apply_rename(conn: &rusqlite::Connection, rows: &[PreviewRow], roots: &[String]) -> BatchResult {
     let mut result = BatchResult::default();
     for row in rows {
         match row.status.as_str() {
@@ -523,13 +529,20 @@ pub fn apply_rename(conn: &rusqlite::Connection, rows: &[PreviewRow]) -> BatchRe
                 continue;
             }
         }
-        // 只差大小寫時 Windows 的 rename 可以直接改；其他情況再確認一次沒有檔案（預覽之後可能有人放了檔案）
-        if lower_key(&to) != lower_key(&from) && to.exists() {
-            result.failed.push(format!("{}：新路徑已經有檔案，不覆蓋", row.name));
+        // 建完資料夾再確認一次在曲庫裡（建資料夾的過程中可能經過 junction）
+        if !crate::open_with::path_within_roots(&to, roots, true) {
+            result.failed.push(format!("{}：新路徑不在曲庫資料夾裡", row.name));
             continue;
         }
-        if let Err(e) = std::fs::rename(&from, &to) {
-            result.failed.push(format!("{}：搬不動（{e}）", row.name));
+        // 只差大小寫＝同一個檔案，可以直接改；其他情況交給系統的「不覆蓋」改名，目的地有檔案就失敗
+        let moved = if to.exists() && crate::safefs::same_file(&to, &from) {
+            std::fs::rename(&from, &to)
+        } else {
+            crate::safefs::move_no_replace(&from, &to)
+        };
+        if let Err(e) = moved {
+            let why = if to.exists() { "新路徑已經有檔案，不覆蓋".to_string() } else { format!("搬不動（{e}）") };
+            result.failed.push(format!("{}：{why}", row.name));
             continue;
         }
         let db = conn.execute(
@@ -541,16 +554,18 @@ pub fn apply_rename(conn: &rusqlite::Connection, rows: &[PreviewRow]) -> BatchRe
                 result.changed += 1;
                 let lrc_from = from.with_extension("lrc");
                 let lrc_to = to.with_extension("lrc");
-                if lrc_from.is_file() && !lrc_to.exists() {
-                    let _ = std::fs::rename(&lrc_from, &lrc_to);
+                if lrc_from.is_file() {
+                    if let Err(e) = crate::safefs::move_no_replace(&lrc_from, &lrc_to) {
+                        result.failed.push(format!("{}：歌曲改好了，但歌詞檔（.lrc）沒有跟著改名（{e}）", row.name));
+                    }
                 }
             }
             other => {
-                let back = std::fs::rename(&to, &from);
+                let back = crate::safefs::move_no_replace(&to, &from);
                 let why = match other { Ok(_) => "資料庫裡的路徑已經變了".to_string(), Err(e) => e.to_string() };
                 result.failed.push(match back {
                     Ok(()) => format!("{}：資料庫沒更新（{why}），檔案已搬回原名", row.name),
-                    Err(e) => format!("{}：資料庫沒更新（{why}），檔案也搬不回去（{e}），現在在 {}", row.name, to.display()),
+                    Err(e) => format!("{}：資料庫沒更新（{why}），檔案也搬不回去（{e}），現在在 {}", row.name, crate::open_with::mask_local_path(&to.to_string_lossy())),
                 });
             }
         }
@@ -640,7 +655,7 @@ mod tests {
         assert!(rows.iter().all(|r| r.status == "change"), "{rows:?}");
         // 讓第 20 首的資料庫更新失敗：先把資料庫裡的路徑改掉（模擬預覽後被別的動作改過）
         conn.execute("UPDATE songs SET path = 'changed' WHERE id = 20", []).unwrap();
-        let r = apply_rename(&conn, &rows);
+        let r = apply_rename(&conn, &rows, &roots);
         assert_eq!(r.changed, 19, "{:?}", r.failed);
         assert_eq!(r.failed.len(), 1);
         assert!(r.failed[0].contains("搬回原名"), "{:?}", r.failed);

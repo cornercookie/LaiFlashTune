@@ -11,6 +11,6 @@
 | 全部測試 | node 13 檔全過；cargo test（Wine）403 passed、4 failed（junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
 | 沒測 | Windows 內建的 curl、真的網路電台、整條播放加錄音路徑（`radio_tests.rs` 的整合測試本來就標成 ignore，要 Windows 的 curl 與 ffmpeg） |
 
-## Design／實作審查
+## 實作審查（Spec → Code → Security）
 
-待進行。
+2026-12-24～26 做完，結果與每條的處理記在 `P3-tools/Review.md` 的「實作審查」。

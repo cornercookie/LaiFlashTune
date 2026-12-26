@@ -217,7 +217,7 @@ pub fn write_tags(path: &str, track: &Gain, album: Option<&Gain>) -> Result<(), 
         set(tag, ItemKey::Unknown("R128_TRACK_GAIN".into()), "R128_TRACK_GAIN", Some(q78(track.gain_db).to_string()));
         set(tag, ItemKey::Unknown("R128_ALBUM_GAIN".into()), "R128_ALBUM_GAIN", album.map(|a| q78(a.gain_db).to_string()));
     }
-    tagged.save_to_path(path).map_err(|e| format!("寫入失敗：{e}"))
+    crate::safefs::edit_in_copy(std::path::Path::new(path), |tmp| tagged.save_to_path(tmp).map_err(|e| e.to_string())).map_err(|e| format!("寫入失敗：{e}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

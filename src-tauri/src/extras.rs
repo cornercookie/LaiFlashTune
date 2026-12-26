@@ -292,8 +292,12 @@ pub fn export_cover(state: &DbState, song_id: i64, out_path: &str) -> Result<Str
         return Err("CUE 分軌沒有自己的封面".into());
     }
     let out = PathBuf::from(out_path.trim());
-    validate_local_path(&out)?;
+    if !out.is_absolute() {
+        return Err("路徑要是完整路徑".into());
+    }
     let parent = out.parent().ok_or("路徑不正確")?;
+    // 檢查資料夾（檔案還不存在，validate_local_path 檢查不了它）：本機、不是網路分享
+    validate_local_path(parent)?;
     if !parent.is_dir() {
         return Err("輸出資料夾不存在".into());
     }
@@ -352,7 +356,7 @@ pub fn add_cue_split(state: &DbState, song_id: i64, position_ms: i64, title: Opt
         (Some(fp), Some(cp)) => {
             let st = song.start_ms.max(0);
             let end = if song.end_ms > st { song.end_ms } else { st + song.duration_ms.max(0) };
-            (PathBuf::from(fp), PathBuf::from(cp), st + position_ms, end)
+            (PathBuf::from(fp), PathBuf::from(cp), st.checked_add(position_ms.max(0)).ok_or("播放位置不對")?, end)
         }
         (None, None) => {
             let audio = PathBuf::from(&song.path);
@@ -467,7 +471,7 @@ pub fn batch_apply(state: &DbState, req: &crate::batchtag::BatchRequest) -> Resu
         crate::batchtag::BatchOp::Rename { template, base_dir } => {
             let rows = crate::batchtag::plan_rename(&ctx, template, base_dir)?;
             let conn = db_lock(state);
-            Ok(crate::batchtag::apply_rename(&conn, &rows))
+            Ok(crate::batchtag::apply_rename(&conn, &rows, &roots))
         }
         op => {
             let plan = crate::batchtag::plan_tags_with(&ctx, op, detect_bpm_for)?;

@@ -10,6 +10,6 @@
 | 全部測試 | node 17 項全過；cargo test（Wine）410 passed、4 failed（junction，改動前就失敗）；release exe 建置成功；名稱檢查空的 |
 | 沒測 | 實際播放時的畫面、CPU 使用、音訊執行緒多一個原子變數讀取的影響 |
 
-## Design／實作審查
+## 實作審查（Spec → Code → Security）
 
-待進行。
+2026-12-24～26 做完，結果與每條的處理記在 `P3-tools/Review.md` 的「實作審查」。

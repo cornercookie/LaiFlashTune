@@ -81,6 +81,9 @@ pub struct ConvertOptions {
     #[serde(default)]
     pub channels: Option<u8>,
     pub output_dir: String,
+    /// 做完後要不要關機（後端記住，做完才允許前端呼叫關機；見 power.rs）
+    #[serde(default)]
+    pub shutdown_after: bool,
     /// 一對一模式的檔名範本（P3-1 的變數），空的＝原檔名
     #[serde(default)]
     pub template: String,
@@ -191,8 +194,15 @@ pub fn load_externals(conn: &rusqlite::Connection) -> Vec<ExternalEncoder> {
 pub fn save_externals(conn: &rusqlite::Connection, list: &[ExternalEncoder]) -> Result<(), String> {
     if list.len() > 16 { return Err("外部編碼器最多 16 個".into()); }
     let mut names = std::collections::HashSet::new();
+    // 程式路徑只能是已經存過的，或這次在檔案對話框親手選的：網頁內容（例如被注入的腳本）不能自己指定要執行什麼
+    let saved: std::collections::HashSet<String> = load_externals(conn).into_iter().map(|e| e.path.trim().to_lowercase()).collect();
+    let picked = picked().lock().unwrap_or_else(|e| e.into_inner()).clone();
     for e in list {
         check_external(e)?;
+        let key = e.path.trim().to_lowercase();
+        if !saved.contains(&key) && !picked.contains(&key) {
+            return Err(format!("「{}」的程式要用「選擇程式」挑選", e.name));
+        }
         if !names.insert(e.name.trim().to_lowercase()) { return Err(format!("名稱重複：{}", e.name)); }
         if e.args.len() > 512 || e.name.len() > 40 { return Err("名稱或參數太長".into()); }
     }
@@ -227,6 +237,24 @@ pub fn info(conn: &rusqlite::Connection) -> ConvertInfo {
     }
 }
 
+/// 這次執行期間使用者在檔案對話框親手選過的程式（小寫完整路徑）。
+fn picked() -> &'static Mutex<std::collections::HashSet<String>> {
+    static CELL: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(Default::default()))
+}
+
+/// 記下使用者在原生檔案對話框選的程式（只有後端的對話框會呼叫這個）。
+pub fn remember_picked(path: &str) {
+    picked().lock().unwrap_or_else(|e| e.into_inner()).insert(path.trim().to_lowercase());
+}
+
+/// 命令列殼層與直譯器：能拿參數執行任意指令，不能當外部編碼器。
+const REFUSED_PROGRAMS: &[&str] = &[
+    "cmd.exe", "powershell.exe", "pwsh.exe", "powershell_ise.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+    "rundll32.exe", "regsvr32.exe", "conhost.exe", "explorer.exe", "bash.exe", "wsl.exe", "sh.exe", "msiexec.exe",
+    "schtasks.exe", "reg.exe", "forfiles.exe", "certutil.exe", "bitsadmin.exe", "wmic.exe",
+];
+
 pub fn check_external(e: &ExternalEncoder) -> Result<(), String> {
     if e.name.trim().is_empty() || e.ext.trim().is_empty() || !e.ext.chars().all(|c| c.is_ascii_alphanumeric()) || e.ext.len() > 8 {
         return Err("外部編碼器要有名稱與副檔名（只能英數字）".into());
@@ -238,6 +266,12 @@ pub fn check_external(e: &ExternalEncoder) -> Result<(), String> {
     if !e.args.contains("%input%") || !e.args.contains("%output%") {
         return Err(format!("「{}」的參數範本要有 %input% 與 %output%", e.name));
     }
+    let file = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if REFUSED_PROGRAMS.contains(&file.as_str()) {
+        return Err(format!("「{}」是命令列殼層或直譯器，不能當外部編碼器", e.name));
+    }
+    // 本機磁碟上的檔案（不是網路分享、不是指到遠端的連結）
+    crate::open_with::validate_local_path(p).map_err(|_| format!("「{}」的程式要是本機磁碟上的檔案", e.name))?;
     Ok(())
 }
 
@@ -416,9 +450,11 @@ pub fn single_args(input: &Input, input_path: &str, output: &str, o: &ConvertOpt
 
 /// 合併的 ffmpeg 參數：每個輸入轉成同一個取樣率與聲道再串接。
 pub fn merge_args(inputs: &[(Input, String)], output: &str, o: &ConvertOptions) -> Vec<String> {
-    let mut a: Vec<String> = ["-nostdin", "-hide_banner", "-n", "-protocol_whitelist", "file,pipe", "-progress", "pipe:1", "-nostats"]
+    let mut a: Vec<String> = ["-nostdin", "-hide_banner", "-n", "-progress", "pipe:1", "-nostats"]
         .iter().map(|s| s.to_string()).collect();
     for (inp, path) in inputs {
+        // -protocol_whitelist 是「每個輸入」各自的選項：只放在最前面的話，第二個以後的輸入沒有白名單（審查實測）
+        a.extend(["-protocol_whitelist".into(), "file,pipe".into()]);
         if inp.start_ms > 0 { a.extend(["-ss".into(), format!("{:.3}", inp.start_ms as f64 / 1000.0)]); }
         if inp.len_ms > 0 { a.extend(["-t".into(), format!("{:.3}", inp.len_ms as f64 / 1000.0)]); }
         a.extend(["-i".into(), path.clone()]);
@@ -835,7 +871,7 @@ mod tests {
     fn opts(format: &str, dir: &str) -> ConvertOptions {
         ConvertOptions {
             format: format.into(), bitrate_kbps: None, quality: None, flac_level: None, sample_rate: None, bit_depth: None, channels: None,
-            output_dir: dir.into(), template: String::new(), mode: "single".into(), normalize: "none".into(), keep_tags: true, keep_cover: true, workers: None,
+            output_dir: dir.into(), shutdown_after: false, template: String::new(), mode: "single".into(), normalize: "none".into(), keep_tags: true, keep_cover: true, workers: None,
         }
     }
     fn song(id: i64, path: &str, album: &str) -> Song {
@@ -852,10 +888,23 @@ mod tests {
         assert!(check_options(&o, &[]).is_err(), "loudnorm 只能一對一");
         let mut o = opts("mp3", &d); o.bitrate_kbps = Some(1000);
         assert!(check_options(&o, &[]).is_err());
-        let ext = ExternalEncoder { name: "APE".into(), ext: "ape".into(), path: r"C:\tools\mac.exe".into(), args: "%input% %output% -c2000".into() };
+        let exe = std::path::Path::new(&d).join("mac.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let ext = ExternalEncoder { name: "APE".into(), ext: "ape".into(), path: exe.to_string_lossy().into_owned(), args: "%input% %output% -c2000".into() };
         assert!(check_options(&opts("ext:APE", &d), &[ext.clone()]).is_ok());
         assert!(check_external(&ExternalEncoder { args: "%input%".into(), ..ext.clone() }).is_err());
-        assert!(check_external(&ExternalEncoder { path: "mac.exe".into(), ..ext }).is_err());
+        assert!(check_external(&ExternalEncoder { path: "mac.exe".into(), ..ext.clone() }).is_err());
+        assert!(check_external(&ExternalEncoder { path: r"\\host\share\x.exe".into(), ..ext.clone() }).is_err(), "網路分享上的程式不行");
+        let cmd = std::path::Path::new(&d).join("CMD.EXE");
+        std::fs::write(&cmd, b"MZ").unwrap();
+        assert!(check_external(&ExternalEncoder { path: cmd.to_string_lossy().into_owned(), ..ext.clone() }).is_err(), "殼層不行");
+        // 存設定：程式要是存過的、或這次在檔案對話框選的
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        assert!(save_externals(&conn, &[ext.clone()]).unwrap_err().contains("選擇程式"));
+        remember_picked(&ext.path);
+        save_externals(&conn, &[ext.clone()]).unwrap();
+        assert_eq!(load_externals(&conn).len(), 1);
     }
 
     #[test]
@@ -905,6 +954,13 @@ mod tests {
         let mj = m.join(" ");
         assert!(mj.contains("[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a0];[1:a]aresample=44100"), "{mj}");
         assert!(mj.contains("[a0][a1]concat=n=2:v=0:a=1[out]"), "{mj}");
+        // 每個 -i 前面都要有自己的協議白名單
+        for (i, v) in m.iter().enumerate().filter(|(_, v)| v.as_str() == "-i") {
+            let _ = v;
+            let before = &m[..i];
+            let last_wl = before.iter().rposition(|x| x == "-protocol_whitelist").expect("沒有白名單");
+            assert!(!before[last_wl..].iter().any(|x| x == "-i"), "第 {i} 個參數的 -i 前面沒有自己的白名單：{mj}");
+        }
         assert_eq!(parse_progress_line("out_time_us=1500000"), Some(1_500_000));
         assert_eq!(parse_progress_line("out_time_us=N/A"), None);
         let stderr = "...\n[Parsed_loudnorm_0 @ x]\n{\n\t\"input_i\" : \"-20.31\",\n\t\"input_tp\" : \"-3.2\",\n\t\"input_lra\" : \"6.1\",\n\t\"input_thresh\" : \"-30.6\",\n\t\"output_i\" : \"-18.0\",\n\t\"target_offset\" : \"0.12\"\n}\n";

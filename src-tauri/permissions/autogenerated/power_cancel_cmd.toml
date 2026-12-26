@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-power-cancel-cmd"
+description = "Enables the power_cancel_cmd command without any pre-configured scope."
+commands.allow = ["power_cancel_cmd"]
+
+[[permission]]
+identifier = "deny-power-cancel-cmd"
+description = "Denies the power_cancel_cmd command without any pre-configured scope."
+commands.deny = ["power_cancel_cmd"]

@@ -464,6 +464,7 @@ pub fn delete_bookmark_cmd(state: State<'_, DbState>, id: i64) -> Result<(), Str
 #[tauri::command(async)]
 pub fn set_rating_cmd(state: State<'_, DbState>, song_ids: Vec<i64>, rating: Option<i32>) -> Result<crate::ratings::RatingResult, String> {
     if song_ids.is_empty() { return Err("沒有選到歌".into()); }
+    if song_ids.len() > crate::batchtag::MAX_SONGS { return Err(format!("一次最多 {} 首", crate::batchtag::MAX_SONGS)); }
     // 資料庫在一個交易裡一次改完（全成功或全不改），放掉鎖之後才寫檔，寫檔慢也不會卡住其他查詢。
     let (write_tags, songs) = {
         let mut conn = db_lock(&state);
@@ -551,12 +552,17 @@ pub fn set_external_encoders_cmd(state: State<'_, DbState>, encoders: Vec<crate:
 pub fn convert_start_cmd(app: AppHandle, state: State<'_, DbState>, song_ids: Vec<i64>, options: crate::convert::ConvertOptions) -> Result<(u64, usize), String> {
     let a1 = app.clone();
     let a2 = app;
+    let shutdown_after = options.shutdown_after;
     crate::extras::convert_start(
         &state,
         &song_ids,
         options,
         std::sync::Arc::new(move |p| { let _ = a1.emit("convert-progress", p); }),
-        std::sync::Arc::new(move |s| { let _ = a2.emit("convert-done", s); }),
+        std::sync::Arc::new(move |s| {
+            // 勾了「完成後關機」而且沒被取消：允許一次關機（前端倒數 60 秒後才呼叫）
+            if shutdown_after && !s.cancelled { crate::power::arm(crate::power::Kind::Shutdown); }
+            let _ = a2.emit("convert-done", s);
+        }),
     )
 }
 
@@ -570,9 +576,15 @@ pub fn convert_cancel_cmd(batch: u64) -> Result<bool, String> {
 /// 因為 `/t` 大於 0 會隱含 `/f` 強制關閉其他程式（預審 #1）。
 #[tauri::command]
 pub fn shutdown_now_cmd() -> Result<(), String> {
+    // 只有排程觸發的關機任務、或勾了「完成後關機」的轉檔做完，後端才會允許一次（見 power.rs）
+    if !crate::power::take(crate::power::Kind::Shutdown) {
+        return Err("現在沒有要關機的工作".into());
+    }
     #[cfg(windows)]
     {
-        let status = std::process::Command::new("shutdown")
+        // 用系統資料夾裡的 shutdown.exe 完整路徑，不讓執行檔旁邊同名的程式被先找到
+        let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("shutdown.exe");
+        let status = std::process::Command::new(exe)
             .args(["/s", "/t", "0"])
             .creation_flags(0x0800_0000)
             .status()
@@ -631,7 +643,19 @@ pub fn schedule_delete_cmd(state: State<'_, DbState>, id: i64) -> Result<(), Str
 /// 讓電腦睡眠（hibernate=false）或休眠（P3-4 排程動作）。前端先寫入工作階段再呼叫。
 #[tauri::command]
 pub fn system_suspend_cmd(hibernate: bool) -> Result<(), String> {
+    // 只有排程觸發的睡眠／休眠任務，後端才會允許一次（見 power.rs）
+    let kind = if hibernate { crate::power::Kind::Hibernate } else { crate::power::Kind::Sleep };
+    if !crate::power::take(kind) {
+        return Err("現在沒有要讓電腦睡眠的排程".into());
+    }
     crate::schedule::suspend(hibernate)
+}
+
+/// 使用者按了「取消關機」：清掉後端的關機許可（P3-2、P3-4）。
+#[tauri::command]
+pub fn power_cancel_cmd() -> Result<(), String> {
+    crate::power::disarm_all();
+    Ok(())
 }
 
 /// 開關頻譜取樣（P3-5）。關著的時候音訊執行緒只多讀一個原子變數。
@@ -710,6 +734,16 @@ pub fn midi_set_soundfont_cmd(state: State<'_, DbState>, path: Option<String>) -
     Ok(())
 }
 
+/// 選外部編碼器的程式（P3-2）。後端記住這是使用者親手選的，存設定時才接受這個路徑。按取消回 None。
+#[tauri::command]
+pub fn pick_external_encoder_cmd() -> Result<Option<String>, String> {
+    let picked = powershell_dialog("$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = '程式 (*.exe)|*.exe'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }")?;
+    if let Some(p) = &picked {
+        crate::convert::remember_picked(p);
+    }
+    Ok(picked)
+}
+
 /// 選音色檔（P3-6）。按取消回 None。
 #[tauri::command]
 pub fn pick_soundfont_cmd() -> Result<Option<String>, String> {
@@ -717,7 +751,9 @@ pub fn pick_soundfont_cmd() -> Result<Option<String>, String> {
 }
 
 fn powershell_dialog(script: &str) -> Result<Option<String>, String> {
-    let out = std::process::Command::new("powershell")
+    let ps = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let out = std::process::Command::new(ps)
         .args(["-NoProfile", "-STA", "-Command"])
         .arg(format!("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; {script}"))
         .creation_flags(0x0800_0000)
@@ -819,6 +855,8 @@ pub fn smart_playlist_songs_cmd(
     offset: i64,
 ) -> Result<Vec<Song>, String> {
     let conn = db_lock(&state);
+    // 一次最多 5000 首（跟畫面一樣），不讓一次把整個曲庫丟回前端
+    let (limit, offset) = (limit.clamp(1, 5000), offset.max(0));
     // P2-5：新版規格優先；舊版只有 smart_playlist_rules 的歌單換算成同樣的規格再查。
     let spec = crate::smart::spec_for(&conn, playlist_id).map_err(|e| e.to_string())?;
     crate::smart::query(&conn, &spec, limit, offset).map_err(|e| e.to_string())
@@ -836,6 +874,12 @@ pub fn get_smart_spec_cmd(state: State<'_, DbState>, playlist_id: i64) -> Result
 #[tauri::command]
 pub fn save_smart_spec_cmd(state: State<'_, DbState>, playlist_id: i64, spec: crate::smart::SmartSpec) -> Result<crate::smart::SmartSpec, String> {
     let mut conn = db_lock(&state);
+    // 只能改本來就是智慧歌單的、沒鎖定的歌單（不然一般歌單的項目會從畫面上消失，也改不回來）
+    let is_smart: i64 = conn.query_row("SELECT COALESCE(is_smart, 0) FROM playlists WHERE id = ?1", [playlist_id], |r| r.get(0)).map_err(|_| "找不到這個歌單".to_string())?;
+    if is_smart == 0 {
+        return Err("這不是智慧歌單".into());
+    }
+    crate::db::ensure_unlocked(&conn, playlist_id)?;
     crate::smart::save_spec(&mut *conn, playlist_id, &spec)
 }
 

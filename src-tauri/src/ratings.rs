@@ -110,7 +110,7 @@ pub fn write_rating_tag(path: &str, rating: Option<i32>) -> Result<(), String> {
         };
         tag.insert_item(item);
     }
-    tagged.save_to_path(path).map_err(|e| format!("寫入標籤失敗: {e}"))?;
+    crate::safefs::edit_in_copy(std::path::Path::new(path), |tmp| tagged.save_to_path(tmp).map_err(|e| e.to_string())).map_err(|e| format!("寫入標籤失敗: {e}"))?;
     Ok(())
 }
 

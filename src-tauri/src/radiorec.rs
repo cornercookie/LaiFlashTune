@@ -111,6 +111,24 @@ fn fetch_small(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// 網址的主機是不是本機或區網（只看字面：localhost、.local、私有／保留 IP）。用來擋外網清單導向內網。
+pub(crate) fn is_local_host(url: &str) -> bool {
+    let rest = url.split_once("://").map(|x| x.1).unwrap_or(url);
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let auth = auth.rsplit_once('@').map(|x| x.1).unwrap_or(auth);
+    let host = if let Some(h) = auth.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { auth.split(':').next().unwrap_or("") };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || !host.contains('.') && !host.contains(':') {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.octets()[0] == 0 || (a.octets()[0] == 100 && (a.octets()[1] & 0xC0) == 64),
+        Ok(std::net::IpAddr::V6(a)) => a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00 || (a.segments()[0] & 0xffc0) == 0xfe80
+            || a.to_ipv4_mapped().is_some_and(|v| v.is_private() || v.is_loopback()),
+        Err(_) => false,
+    }
+}
+
 /// 網址是播放清單就下載解析（最多兩層），回傳真正的串流網址；不是就原樣回傳。
 pub fn resolve(url: &str) -> Result<String, String> {
     let mut current = url.trim().to_string();
@@ -122,7 +140,13 @@ pub fn resolve(url: &str) -> Result<String, String> {
             return Ok(current);
         }
         match parse_playlist(&fetch_small(&current)?) {
-            Playlist::Streams(v) => current = v[0].clone(),
+            Playlist::Streams(v) => {
+                // 外網的播放清單不能把人導到本機或區網位址（例如路由器的管理頁）；本來就是區網的清單不限制
+                if !is_local_host(&current) && is_local_host(&v[0]) {
+                    return Err("播放清單指向本機或區網位址，不連過去".into());
+                }
+                current = v[0].clone()
+            }
             Playlist::Hls => return Err("這是 HLS 串流（m3u8），目前還不支援：要讓 ffmpeg 自己連網，跟現在的安全做法不合".into()),
             Playlist::NotPlaylist => return Err("播放清單裡找不到 http／https 串流網址".into()),
         }
@@ -292,7 +316,12 @@ pub struct RecordStatus {
     pub message: Option<String>,
 }
 
+/// 依曲目分檔時每個檔至少錄幾秒；一次錄音最多幾個檔。測試裡不等。
+const MIN_SPLIT_SECS: u64 = if cfg!(test) { 0 } else { 10 };
+const MAX_FILES: usize = 500;
+
 pub struct Recorder {
+    min_split_secs: u64,
     opts: RecordOptions,
     dir: PathBuf,
     ext: &'static str,
@@ -316,7 +345,12 @@ pub fn check_options(o: &RecordOptions) -> Result<(), String> {
         return Err("錄音格式只能是原樣保存、flac、ogg、mp3、wav、WavPack".into());
     }
     let d = Path::new(o.output_dir.trim());
-    if o.output_dir.trim().is_empty() || !d.is_absolute() || !d.is_dir() {
+    if o.output_dir.trim().is_empty() || !d.is_absolute() {
+        return Err("錄音資料夾不存在".into());
+    }
+    // 先確認是本機磁碟（validate_local_path 在碰檔案系統之前就擋掉網路分享），再看資料夾在不在
+    crate::open_with::validate_local_path(d).map_err(|_| "錄音資料夾要在本機磁碟上（不能是網路分享）".to_string())?;
+    if !d.is_dir() {
         return Err("錄音資料夾不存在".into());
     }
     Ok(())
@@ -325,6 +359,7 @@ pub fn check_options(o: &RecordOptions) -> Result<(), String> {
 impl Recorder {
     pub fn new(opts: RecordOptions, station: &str, content_type: Option<&str>, title: Option<String>) -> Self {
         Recorder {
+            min_split_secs: MIN_SPLIT_SECS,
             dir: PathBuf::from(opts.output_dir.trim()),
             opts,
             ext: ext_for(content_type),
@@ -368,7 +403,9 @@ impl Recorder {
     pub fn on_title(&mut self, title: &str) -> Result<(), String> {
         let changed = self.title.as_deref() != Some(title);
         self.title = Some(title.to_string());
-        if changed && self.opts.split == "title" && self.file.is_some() && self.can_split() {
+        // 標題換得太頻繁（惡意或出錯的電台）時不要切出一大堆小檔：每個檔至少錄 10 秒，總共最多 500 個檔
+        let long_enough = self.file_started.elapsed().as_secs() >= self.min_split_secs && self.files.len() < MAX_FILES;
+        if changed && self.opts.split == "title" && self.file.is_some() && self.can_split() && long_enough {
             self.open_new()?;
         }
         Ok(())
@@ -500,14 +537,20 @@ fn transcode(input: &str, format: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let ext = if format == "wavpack" { "wv" } else { format };
     let out = Path::new(input).with_extension(ext);
-    if out.exists() { return Err(format!("{} 已經有檔案", out.display())); }
     let ffmpeg = crate::tools::locate("ffmpeg.exe").map(|(p, _, _)| p).ok_or("找不到 ffmpeg")?;
+    // 先用「只建新檔」佔住輸出檔名：已經有檔案就不轉；失敗時刪的一定是自己建的檔，不會刪到別人剛放的同名檔
+    if crate::safefs::write_new(&out, b"").is_err() {
+        return Err(format!("{} 已經有檔案", out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    }
     let mut cmd = std::process::Command::new(ffmpeg);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let status = cmd.args(transcode_args(input, &out.to_string_lossy(), format)).stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
-    if status.success() && out.is_file() { Ok(out.to_string_lossy().into_owned()) } else { let _ = std::fs::remove_file(&out); Err("ffmpeg 轉檔失敗".into()) }
+    let mut args = transcode_args(input, &out.to_string_lossy(), format);
+    // 輸出檔是剛剛自己佔的空檔，要覆蓋它
+    if let Some(n) = args.iter().position(|a| a == "-n") { args[n] = "-y".into(); }
+    let status = cmd.args(args).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_err(|e| { let _ = std::fs::remove_file(&out); e.to_string() })?;
+    if status.success() && out.metadata().is_ok_and(|m| m.len() > 0) { Ok(out.to_string_lossy().into_owned()) } else { let _ = std::fs::remove_file(&out); Err("ffmpeg 轉檔失敗".into()) }
 }
 
 pub fn start_recording(opts: RecordOptions) -> Result<(), String> {
@@ -651,6 +694,16 @@ mod tests {
     }
 
     #[test]
+    fn local_hosts_are_recognised() {
+        for u in ["http://localhost:8000/", "http://192.168.1.1/admin", "http://10.0.0.5", "http://127.0.0.1:80/x", "http://[::1]/", "http://router/", "http://nas.local/", "http://u:p@172.16.0.1/", "http://169.254.1.1/", "http://[fd00::1]/"] {
+            assert!(is_local_host(u), "{u}");
+        }
+        for u in ["http://ice.example.com/live", "https://203.0.113.9:8443/s", "http://[2001:db8::1]/"] {
+            assert!(!is_local_host(u), "{u}");
+        }
+    }
+
+    #[test]
     fn headers_across_redirects_and_icy() {
         let raw = b"HTTP/1.1 302 Found\r\nLocation: http://b/\r\n\r\nICY 200 OK\r\nicy-name:\xe6\xb8\xac\xe8\xa9\xa6\r\ncontent-type: audio/mpeg\r\nicy-metaint: 8\r\n\r\nAUDIO";
         let (h, used) = split_headers(raw).unwrap().unwrap();
@@ -745,6 +798,10 @@ mod tests {
         m.write(b"x").unwrap();
         m.on_title("曲二").unwrap();
         assert_eq!(m.files().len(), 2, "MP3 照樣依曲目切");
+        // 標題換得太快（不到最短時間）就不切
+        m.min_split_secs = 3600;
+        m.on_title("曲三").unwrap();
+        assert_eq!(m.files().len(), 2, "太短不切");
         assert!(m.status().message.is_none());
         r.close();
         m.close();

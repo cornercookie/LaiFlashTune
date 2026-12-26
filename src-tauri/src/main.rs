@@ -34,6 +34,8 @@ mod schedule;
 mod spectrum;
 mod midi;
 mod id3edit;
+mod safefs;
+mod power;
 mod playback_pipeline;
 mod prefetch_stream;
 
@@ -250,6 +252,8 @@ fn main() {
                     get_config_cmd,
                     // 路徑
                     app_paths,
+                    commands::power_cancel_cmd,
+                    commands::pick_external_encoder_cmd,
                     commands::pick_soundfont_cmd,
                     commands::midi_set_soundfont_cmd,
                     commands::midi_info_cmd,

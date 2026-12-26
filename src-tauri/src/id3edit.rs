@@ -41,7 +41,8 @@ pub fn load(path: &str) -> Result<Option<ID3v2Tag>, String> {
 pub fn modify(path: &str, f: impl FnOnce(&mut ID3v2Tag) -> Result<(), String>) -> Result<(), String> {
     let mut tag = load(path)?.unwrap_or_default();
     f(&mut tag)?;
-    tag.save_to_path(path).map_err(|e| format!("寫入標籤失敗：{e}"))
+    // 寫在複本上，成功才換掉原檔（lofty 是截斷再整份寫回，中途失敗原檔會毀）
+    crate::safefs::edit_in_copy(std::path::Path::new(path), |tmp| tag.save_to_path(tmp).map_err(|e| format!("寫入標籤失敗：{e}")))
 }
 
 // ---------- 讀 ----------

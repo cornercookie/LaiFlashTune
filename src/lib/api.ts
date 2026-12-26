@@ -182,6 +182,8 @@ export const cueAddSplit = (songId: number, positionMs: number, title?: string) 
 export const replaygainCalc = (songIds: number[], album: boolean, write: boolean) =>
   invokeCmd<import('../types').RgRow[]>('replaygain_calc_cmd', { songIds, album, write });
 export const convertInfo = () => invokeCmd<import('../types').ConvertInfo>('convert_info_cmd');
+export const powerCancel = () => invokeCmd<void>('power_cancel_cmd');
+export const pickExternalEncoder = () => invokeCmd<string | null>('pick_external_encoder_cmd');
 export const setExternalEncoders = (encoders: import('../types').ExternalEncoder[]) => invokeCmd('set_external_encoders_cmd', { encoders });
 export const convertStart = (songIds: number[], options: import('../types').ConvertOptions) =>
   invokeCmd<[number, number]>('convert_start_cmd', { songIds, options });

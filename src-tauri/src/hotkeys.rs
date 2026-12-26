@@ -92,14 +92,30 @@ pub fn parse_global(combo: &str) -> Result<(u32, u32), String> {
     Ok((m, vk))
 }
 
+/// 不能設成全域快捷鍵的常用組合（複製、貼上、剪下、復原、全選、存檔、關閉視窗、切換視窗）。
+const RESERVED_GLOBAL: &[&str] = &[
+    "Ctrl+KeyC", "Ctrl+KeyV", "Ctrl+KeyX", "Ctrl+KeyZ", "Ctrl+KeyY", "Ctrl+KeyA", "Ctrl+KeyS", "Ctrl+KeyF", "Ctrl+KeyP",
+    "Ctrl+KeyW", "Ctrl+KeyT", "Ctrl+KeyN", "Alt+F4", "Alt+Tab", "Ctrl+Tab", "Ctrl+Escape", "Win+KeyL", "Win+KeyD", "Win+KeyE", "Win+KeyR",
+];
+
 /// 驗證一組全域綁定：動作要在清單裡、按鍵要合法、同一個按鍵不能綁兩個動作。
 pub fn validate(bindings: &[Binding]) -> (Vec<(String, u32, u32)>, Vec<String>) {
     let mut ok = Vec::new();
     let mut failed = Vec::new();
     let mut seen = std::collections::HashMap::new();
+    let mut per_action = std::collections::HashSet::new();
     for b in bindings {
         if !ACTIONS.contains(&b.action.as_str()) {
             failed.push(format!("{}：不認得的動作", b.action));
+            continue;
+        }
+        // 每個動作最多一個全域鍵（總數因此不會超過動作數），常用的系統組合鍵不能搶
+        if !per_action.insert(b.action.clone()) {
+            failed.push(format!("{}：每個動作只能有一個全域快捷鍵", b.action));
+            continue;
+        }
+        if RESERVED_GLOBAL.iter().any(|r| r.eq_ignore_ascii_case(b.combo.trim())) {
+            failed.push(format!("{}：{} 是系統或其他程式常用的組合鍵，不能設成全域快捷鍵", b.action, b.combo));
             continue;
         }
         match parse_global(&b.combo) {
@@ -254,5 +270,9 @@ mod tests {
         assert_eq!(ok[0].0, "play_pause");
         assert_eq!(failed.len(), 3, "{failed:?}");
         assert!(failed[0].contains("play_pause"), "同一個按鍵要點名衝突的動作：{failed:?}");
+        let (ok, failed) = validate(&[b("play_pause", "Ctrl+Alt+KeyP"), b("play_pause", "Ctrl+Alt+KeyO"), b("next", "Ctrl+KeyC")]);
+        assert_eq!(ok.len(), 1);
+        assert!(failed.iter().any(|f| f.contains("只能有一個")), "{failed:?}");
+        assert!(failed.iter().any(|f| f.contains("Ctrl+KeyC")), "複製鍵不能搶：{failed:?}");
     }
 }
