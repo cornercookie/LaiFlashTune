@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookmarkPlus, Lock, Menu, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, Repeat, Repeat1, Shuffle } from 'lucide-react';
-import { LOOKS, SCHEMES, accentFrom, applyLook, coverColor, parseLook, parseScheme, type Look, type Scheme } from './look';
+import { SCHEMES, applyScheme, parseScheme, type Scheme } from './look';
 import type { LyricLine, PlayMode, Playlist, Song, EngineSnapshot, SmartSpec, ScheduleFire } from '../types';
 import {
   cueAddSplit, playerSpectrumEnable, onScheduleFire, systemSuspend, shutdownNow, powerCancel, radioRecordStart, radioRecordStop, addSongToPlaylist, createPlaylist, deletePlaylist, getConfig, getLyrics, getSong, getSongs, libraryFacets,
@@ -159,20 +159,18 @@ export default function Shell() {
   const [acrossRows, setAcrossRows] = useState<Song[]>([]);
   const [collapsed, setCollapsed] = useState<Record<string, string[]>>({});
   const [covers, setCovers] = useState<Record<number, string | null>>({});
-  // 外觀（設計方向分支）：外觀 × 明暗
-  const [look, setLook] = useState<Look>(() => parseLook(localStorage.getItem('sl-look')));
+  // 外觀：深色、淺色或跟系統
   const [scheme, setScheme] = useState<Scheme>(() => parseScheme(localStorage.getItem('sl-scheme')));
   const [navOpen, setNavOpen] = useState(false);
   useEffect(() => {
-    applyLook(look, scheme);
-    localStorage.setItem('sl-look', look);
+    applyScheme(scheme);
     localStorage.setItem('sl-scheme', scheme);
     if (scheme !== 'system') return;
     const mq = window.matchMedia?.('(prefers-color-scheme: light)');
-    const on = () => applyLook(look, scheme);
+    const on = () => applyScheme(scheme);
     mq?.addEventListener?.('change', on);
     return () => mq?.removeEventListener?.('change', on);
-  }, [look, scheme]);
+  }, [scheme]);
   const coverPending = useRef(new Set<number>());
   const defaultViewRef = useRef<ViewConfig>(DEFAULT_VIEW);
   defaultViewRef.current = defaultView;
@@ -188,20 +186,6 @@ export default function Shell() {
   const [sortKey, setSortKey] = useState<SortKey>('title');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [activeId, setActiveId] = useState<number | null>(null);
-  // 「封面沉浸」：背景與強調色跟著正在播放的封面
-  const activeCover = activeId && activeId > 0 ? covers[activeId] ?? null : null;
-  useEffect(() => {
-    const el = document.documentElement;
-    let alive = true;
-    if (!activeCover) { el.style.removeProperty('--cover-rgb'); el.style.removeProperty('--accent-rgb'); el.style.removeProperty('--accent-rgb-light'); return; }
-    void coverColor(activeCover).then((rgb) => {
-      if (!alive || !rgb) return;
-      el.style.setProperty('--cover-rgb', rgb.join(' '));
-      el.style.setProperty('--accent-rgb', accentFrom(rgb, 0.68).join(' '));
-      el.style.setProperty('--accent-rgb-light', accentFrom(rgb, 0.4).join(' '));
-    });
-    return () => { alive = false; };
-  }, [activeCover]);
   // 正在播放區的封面（P3-1）：換封面後清掉快取，這裡會重抓。
   useEffect(() => {
     if (!activeId || activeId <= 0 || covers[activeId] !== undefined || coverPending.current.has(activeId)) return;
@@ -1839,14 +1823,6 @@ export default function Shell() {
             )}
           </div>
         </div>
-        <div className="hdr-lcd" aria-hidden="true">
-          <span className="big">{radioTitle ? 'LIVE' : fmt(position)}</span>
-          <span className="small">/ {radioTitle ? '--:--' : fmt(duration)}</span>
-          {/* 進度格：14 格依播放進度點亮（真實資料，不是假的音量表） */}
-          <span className="meter">{Array.from({ length: 14 }, (_, i) => (
-            <i key={i} className={!radioTitle && duration > 0 && i < Math.round((position / duration) * 14) ? '' : 'off'} style={{ height: `${6 + i * 1.4}px` }} />
-          ))}</span>
-        </div>
         <div className="hdr-side">
           <div className="hdr-total">
             <b>{fmt(totalMs)}</b>
@@ -2132,14 +2108,15 @@ export default function Shell() {
         {lyricsOpen && (
         <aside className="app-aside w-[260px] shrink-0 border-l border-[var(--line)] overflow-y-auto overflow-x-hidden">
           {(
-            <div className="px-5 py-4">
+            <div className="px-5 py-5">
+              {activeId && activeId > 0 && !radioTitle && covers[activeId] && <img src={covers[activeId] ?? undefined} alt="" className="aside-cover" />}
               <div className="text-[12px] tracking-widest text-[var(--accent)]">{catalog(activeId)}</div>
-              <h2 className="text-[16px] leading-snug font-bold mt-2 mb-2 break-words">{playingName}</h2>
-              {active?.path && <p className="text-[11px] leading-5 text-[var(--muted)] break-all mb-4">{active.path}</p>}
+              <h2 className="text-[18px] leading-snug font-bold mt-1 break-words">{playingName}</h2>
+              <p className="text-[12px] leading-5 text-[var(--muted)] mb-4 break-words" title={active?.path || ''}>{[active?.artist, active?.album, active?.year].filter(Boolean).join(' · ')}</p>
               {lines.length > 0 && (
                 <div className="flex flex-wrap gap-1 mb-3">
                   {[[-1000, '−1 秒'], [-100, '−0.1 秒'], [100, '+0.1 秒'], [1000, '+1 秒']].map(([delta, label]) => (
-                    <button key={label} type="button" className="round w-auto px-2 text-[11px]" onClick={async () => {
+                    <button key={label} type="button" className="chip" onClick={async () => {
                       if (!activeId) return;
                       const next = lyricOffset + Number(delta);
                       try {
@@ -2263,7 +2240,6 @@ export default function Shell() {
           }} title="這首播完不再播下一首">{stopAfterCurrent ? '結束後不播下一首 ✔' : '結束後不播下一首'}</button>
               <button type="button" className={`round w-auto px-3 text-xs shrink-0 ${spectrumOn ? 'text-[var(--accent)]' : ''}`} onClick={toggleSpectrum} title="在底部顯示頻譜（預設關）">{spectrumOn ? '頻譜 ✔' : '頻譜'}</button>
               <div className="mt-1 pt-2 border-t border-[var(--line)] text-[11px] text-[var(--muted)] px-1">外觀</div>
-              <div className="flex gap-1">{LOOKS.map(([k, label]) => <button key={k} type="button" className={`round w-auto px-3 text-xs ${look === k ? 'text-[var(--accent)]' : ''}`} onClick={() => setLook(k)}>{label}</button>)}</div>
               <div className="flex gap-1">{SCHEMES.map(([k, label]) => <button key={k} type="button" className={`round w-auto px-3 text-xs ${scheme === k ? 'text-[var(--accent)]' : ''}`} onClick={() => setScheme(k)}>{label}</button>)}</div>
             </div>
           </details>
